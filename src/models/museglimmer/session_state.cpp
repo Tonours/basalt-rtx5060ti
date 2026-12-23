@@ -2,7 +2,15 @@
 // global layers' cells, the KV pool's growth and trim.
 #include "models/museglimmer/session_internal.hpp"
 
+#include <algorithm>
+#include <cstring>
+
 namespace basalt::models::museglimmer {
+
+namespace {
+constexpr size_t kDraftRunHeadBytes = 2 * sizeof(int64_t);   // {pos, valid} span of DFlash 2 context below `pos`
+size_t draft_cell_bytes(const DraftGeometry& d) { return (size_t) d.n_kv * (size_t) d.hd * sizeof(uint16_t); }
+}  // namespace
 
 size_t Session::running_bytes() const {
     size_t n = 0;
@@ -12,6 +20,7 @@ size_t Session::running_bytes() const {
                 n += (size_t) g_.window * (size_t) caches_[(size_t) l].cs;
                 break;
             }
+    if (ds_) n += kDraftRunHeadBytes + 2u * (size_t) g_.draft.layers * (size_t) g_.draft.window * draft_cell_bytes(g_.draft);
     return n;
 }
 
@@ -20,6 +29,7 @@ size_t Session::running_bytes() const {
 bool Session::disk_identity_extra(std::string& out) const {
     out = "rings cut";
     for (int c = 1; c < m_.cut().cards(); ++c) out += " " + std::to_string(m_.cut().begin(c));
+    if (ds_) out += " dflash2";
     return true;
 }
 
@@ -28,6 +38,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save && (int64_t) hist_.size() - pos > kChunk)
         return {model::Status::Error, "museglimmer: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "museglimmer: a checkpoint past the session's position"};
+    st.head.clear();
+    st.regions.clear();
     st.peer_regions.clear();
     st.further.clear();
     for (int card = 0; card < m_.cut().cards(); ++card) {
@@ -67,14 +79,58 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
             st.further.push_back(std::move(later));
         }
     }
+    if (ds_) {
+        const int64_t W = std::min<int64_t>(g_.draft.window, ds_->cells);
+        if (save) {
+            // If decode moved past `pos`, ring slots below `ds_->end - ds_->cells` have already been overwritten.
+            const int64_t oldest = std::max(ds_->from, ds_->end - ds_->cells);
+            const int64_t valid = (pos >= oldest && pos <= ds_->end)
+                                      ? std::clamp<int64_t>(pos - oldest, 0, std::min<int64_t>(W, pos))
+                                      : 0;
+            const int64_t h[2] = {pos, valid};
+            st.head.insert(st.head.end(), reinterpret_cast<const uint8_t*>(h),
+                           reinterpret_cast<const uint8_t*>(h) + sizeof h);
+        } else {
+            st.head.insert(st.head.end(), kDraftRunHeadBytes, 0);
+        }
+        const size_t row = draft_cell_bytes(g_.draft);
+        for (int l = 0; l < g_.draft.layers; ++l) {
+            for (uint16_t* plane : {ds_->dk[(size_t) l], ds_->dv[(size_t) l]}) {
+                uint8_t* base = reinterpret_cast<uint8_t*>(plane);
+                if (pos < g_.draft.window) {
+                    st.regions.push_back({base, (size_t) pos * row});
+                } else {
+                    const int64_t w = g_.draft.window, first = ((pos - w) % ds_->cells + ds_->cells) % ds_->cells;
+                    const int64_t run = std::min(w, ds_->cells - first);
+                    st.regions.push_back({base + (size_t) first * row, (size_t) run * row});
+                    st.regions.push_back({base, (size_t) (w - run) * row});
+                }
+            }
+        }
+    }
     st.stream = stream_;
     return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     stale_ = false;
-    draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
+    if (ds_) {
+        if (!head) {
+            draft_reset(pos);
+            return {model::Status::Error, "museglimmer: restoring the drafter's state failed"};
+        }
+        int64_t h[2] = {};
+        std::memcpy(h, head, sizeof h);
+        const int64_t W = std::min<int64_t>(g_.draft.window, ds_->cells);
+        if (h[0] != pos || h[1] < 0 || h[1] > W || h[1] > pos) {
+            draft_reset(pos);
+            return {model::Status::Error, "museglimmer: restoring the drafter's state failed"};
+        }
+        ds_->from = pos - h[1];
+        ds_->end = pos;
+        ds_->pending = 0;
+    }
     return {};
 }
 

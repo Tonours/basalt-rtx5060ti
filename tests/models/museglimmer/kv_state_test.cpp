@@ -181,11 +181,22 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
     check(state.size() == s.running_bytes(), "the saved state of the wrapped rings is running_bytes() long" + at_kv);
     // the same number of bytes in another order over another cut: the disk tier tells the files apart by these words
     std::string layout;
-    check(s.disk_identity_extra(layout) && layout.starts_with("rings cut") && (layout == "rings cut") == !split,
+    const std::string solo_layout = drafter ? "rings cut dflash2" : "rings cut";
+    check(s.disk_identity_extra(layout) && layout.starts_with("rings cut") && (layout == solo_layout) == !split &&
+              (!drafter || layout.ends_with(" dflash2")),
           "the disk tier's words name how the cards hold the rings: \"" + layout + "\"" + at_kv);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
     check(save(s, at) == state, "saved again it has the same bytes" + at_kv);
+    if (drafter) {
+        int32_t ids2[32] = {};
+        float conf2[32] = {};
+        int nd2 = 0;
+        need(s.draft_begin(lead.back(), at, 15), "draft_begin after restore");
+        need(s.draft_end(ids2, conf2, 15, nd2, {}), "draft_end after restore");
+        check(nd2 == nd && std::memcmp(ids2, ids, (size_t) nd * sizeof(int32_t)) == 0,
+              "the drafter keeps its exact drafts after restoring the wrapped rings" + at_kv);
+    }
     check(greedy(s, lead.back(), at, 24) == first, "the same greedy tokens after restoring the wrapped rings" + at_kv);
     // the 13 global layers' cells parked and put back: their bytes are the format's cells, and the tokens do not change
     std::vector<core::ConversationKv> cells;
@@ -195,7 +206,21 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
     check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
           "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
     need(s.restore_cells(cells, at), "restore_cells");
-    check(restore(s, state, at) && greedy(s, lead.back(), at, 24) == first,
+    check(restore(s, state, at), "the wrapped state goes back after parking" + at_kv);
+    if (drafter) {
+        int32_t ids3[32] = {};
+        float conf3[32] = {};
+        int nd3 = 0;
+        need(s.draft_begin(lead.back(), at, 15), "draft_begin after park+restore");
+        need(s.draft_end(ids3, conf3, 15, nd3, {}), "draft_end after park+restore");
+        check(nd3 == nd && std::memcmp(ids3, ids, (size_t) nd * sizeof(int32_t)) == 0,
+              "the drafter keeps its exact drafts after parking and restoring" + at_kv);
+        std::vector<uint8_t> bad = state;
+        bad[0] ^= 0xff;
+        check(!restore(s, bad, at), "a corrupt drafter checkpoint header is rejected" + at_kv);
+        check(restore(s, state, at), "valid checkpoint still restores after rejecting corrupt header" + at_kv);
+    }
+    check(greedy(s, lead.back(), at, 24) == first,
           "the same greedy tokens after parking and restoring the global cells" + at_kv);
     // within 12 positions of the context end: fewer than a drafter block remain
     const int64_t next = at + 24, end = kContext - 12;
