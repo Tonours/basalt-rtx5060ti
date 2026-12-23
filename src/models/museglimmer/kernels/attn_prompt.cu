@@ -620,11 +620,18 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
     const int64_t k_cs = a.kv.cs ? a.kv.cs : cb;
     const int64_t v_cs = a.kv.vcs ? a.kv.vcs : cb;
     int64_t stage_cells = (int64_t) (p.stage_bytes / cell_bytes);
-    const bool slabbed = half_bytes > p.stage_bytes;
+    const size_t need = (size_t) rows * a.sh.n_head * 4 * 2 * sizeof(float);
+    constexpr bool kCanSlab = KF == (int) KvType::I8 || KF == (int) KvType::N4;
+    // Cap staged slabs to 16K keys (16 MiB FP16 K+V for 2 KV heads) so expanded slabs stay L2-resident across waves
+    // when continuation state is provided, while keeping single-pass staging for shorter contexts.
+    constexpr int64_t kL2SlabCells = 16384;
+    const bool can_l2_slab = kCanSlab && a.sh.window == 0 && cells == a.pos0 + rows && cells > kL2SlabCells &&
+                             p.stage_state != nullptr && p.stage_state_bytes >= need;
+    if (can_l2_slab && stage_cells > kL2SlabCells) stage_cells = kL2SlabCells;
+    const bool slabbed = half_bytes > p.stage_bytes || (can_l2_slab && cells > stage_cells);
     if (!slabbed) stage_cells = cells;
     else {
-        if constexpr (KF != (int) KvType::I8) return false;
-        const size_t need = (size_t) rows * a.sh.n_head * 4 * 2 * sizeof(float);
+        if constexpr (!kCanSlab) return false;
         stage_cells = stage_cells / kKeys * kKeys;
         if (a.sh.window > 0 || cells != a.pos0 + rows || stage_cells < kKeys || !p.stage_state || p.stage_state_bytes < need)
             return false;
@@ -642,7 +649,7 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
         // A partial read of a sliding ring still uses its physical capacity.
         a.kv.cs = a.kv.vcs = (int64_t) cell_bytes;
         // Keep the continuation bookkeeping out of calls that fit one plane.
-        if constexpr (KF == (int) KvType::I8) {
+        if constexpr (kCanSlab) {
             if (slabbed) {
                 a.kv.cap = count, a.key_begin = (int) begin, a.key_end = (int) begin + count;
                 launch<(int) KvType::F16, kKeys, kStages, 0, true>(a, rows, G, st);

@@ -179,7 +179,9 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
-    const int64_t cells = !m_->cut().split() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
+    const int64_t cells = !m_->cut().split() && m_->kv_type() != KvType::F16
+                              ? (!mx8 ? std::min<int64_t>(m_->context(), 16384) : m_->context())
+                              : 0;
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
@@ -340,10 +342,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;
-            if (first) {
-                // A split may need tmp_ for an earlier tap sum. The drafter unpacks each matrix on this stream
-                // just before use. The down product's packed input is free until this layer's feed-forward step.
-                if (wb_) {
+            if (a4d_ && (first || !m.cut().split())) {
+                // The down product's packed input is free until this layer's feed-forward step.
+                if (first && wb_) {
                     a.stage_k = wb_;
                     a.stage_bytes = std::min(stage_bytes_, (size_t) E * E * sizeof(*wb_));
                 }

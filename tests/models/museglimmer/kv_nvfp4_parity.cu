@@ -483,12 +483,19 @@ int main(int argc, char** argv) {
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 161, 97, 64, "global, 32-cell slabs", 32);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 1071, 944, 127, "global, partial block", 256);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 106513, 104465, 2048, "global, partial last stage", 106496);
+    prompt_staged_bitwise(mg::KvType::N4, "nvfp4", 0, 161, 97, 64, "global, 32-cell slabs", 32);
+    prompt_staged_bitwise(mg::KvType::N4, "nvfp4", 0, 1071, 944, 127, "global, partial block", 256);
+    prompt_staged_bitwise(mg::KvType::N4, "nvfp4", 0, 20480, 18432, 2048, "global, 16K L2 slabs", 16384);
     if (argc > 1 && std::string(argv[1]) == "--bench")
         for (const int64_t keys : {16384, 65536, 131072}) bench(mg::KvType::I8, "int8", keys), bench(mg::KvType::N4, "nvfp4", keys);
     if (argc > 1 && std::string(argv[1]) == "--bench-slabs") {
         for (const int64_t keys : {106496, 131072, 524288}) {
             bench(mg::KvType::I8, "int8", keys, -1);
             bench(mg::KvType::I8, "int8 staged", keys, 106496);
+        }
+        for (const int64_t keys : {65536, 98304, 131072}) {
+            bench(mg::KvType::N4, "nvfp4 inline", keys, -1);
+            bench(mg::KvType::N4, "nvfp4 16K slabs", keys, 16384);
         }
     }
     std::printf(fails ? "museglimmer nvfp4 kv parity: %d FAILED\n" : "museglimmer nvfp4 kv parity: ok\n", fails);
