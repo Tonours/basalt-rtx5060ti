@@ -136,8 +136,10 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const int W = sh.window;
     // RG rows of one segment a block (a warp a row), chunk ch of each: the tiles of their keys' union [kmin, kmax] staged
     // once, each warp computing its own row's tiles as a block of one row would
-    const int r0 = (blockIdx.y / sh.n_kv) * RG;
-    const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
+    const int n_rg = (rows + RG - 1) / RG;
+    const int h = (int) blockIdx.x / n_rg;
+    const int r0 = ((int) blockIdx.x % n_rg) * RG;
+    const int ch = (int) blockIdx.y;
     constexpr bool kHasTreeTail = (RG == kDecRows);
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, jhi[kHasTreeTail ? RG : 1];
     for (int j = 0; j < RG; ++j) {
@@ -447,22 +449,54 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     }
     if constexpr (kHasTreeTail) {
         const int keep = kmax;
-        for (int tile = max(t0, tl + 1); tile <= t1; ++tile)
-            for (int j = 0; j < RG; ++j) {
-                if (jhi[j] < tile * kKeys) continue;
-                tt = a.tree + (size_t) (r0 + j) * kTreeSlots, kmax = jhi[j];
+        __shared__ int64_t tail_cell[kKeys];
+        __shared__ uint32_t tail_match;
+        for (int tile = max(t0, tl + 1); tile <= t1; ++tile) {
+            uint32_t done = 0u;
+            for (int iter = 0; iter < RG; ++iter) {
+                int pick = -1, best_hi = tile * kKeys - 1;
+                for (int j = 0; j < RG; ++j) {
+                    if ((done & (1u << j)) == 0u && jhi[j] > best_hi) {
+                        best_hi = jhi[j];
+                        pick = j;
+                    }
+                }
+                if (pick < 0) break;
+                tt = a.tree + (size_t) (r0 + pick) * kTreeSlots, kmax = jhi[pick];
                 __syncthreads();
+                if (tid < kKeys) {
+                    const int key = tile * kKeys + tid;
+                    tail_cell[tid] = (key >= kmin && key <= kmax) ? cell_of(key) : -1;
+                }
+                if (tid == 0) tail_match = 0u;
                 if constexpr (kDirect) stage_tiles(tile, 0); else stage_raw(tile, 0);
                 cp_commit();
                 cp_wait<0>();
                 __syncthreads();
                 if constexpr (!kDirect) convert(0, 0), __syncthreads();
-                if (j != rg || !wact || tile < wt0 || tile > wt1) continue;
-                float s[kKeys / 8][4] = {};
-                const __half* Kt = reinterpret_cast<const __half*>(sm);
-                qk(Kt, s);
-                soft_pv(tile, s, Kt + kKeys * C::kLd);
+                const bool my_active = (done & (1u << rg)) == 0u && jhi[rg] >= tile * kKeys;
+                bool ok_key = true;
+                if (my_active && lane < kKeys) {
+                    const int key = tile * kKeys + lane;
+                    if (key >= wlo && key <= whi) {
+                        const int32_t* my_tt = a.tree + (size_t) (r0 + rg) * kTreeSlots;
+                        const int64_t c0 = (!my_tt || whi < my_tt[0]) ? key : tree_cell(my_tt, key);
+                        const int64_t cell = c0 < cache.cap ? c0 : (int64_t) ((unsigned) c0 % (unsigned) cache.cap);
+                        ok_key = (cell == tail_cell[lane]);
+                    }
+                }
+                const bool warp_match = my_active && (__ballot_sync(0xffffffffu, !ok_key) == 0u);
+                if (warp_match && lane == 0) atomicOr(&tail_match, 1u << rg);
+                __syncthreads();
+                done |= tail_match;
+                if (warp_match && wact && tile >= wt0 && tile <= wt1) {
+                    float s[kKeys / 8][4] = {};
+                    const __half* Kt = reinterpret_cast<const __half*>(sm);
+                    qk(Kt, s);
+                    soft_pv(tile, s, Kt + kKeys * C::kLd);
+                }
             }
+        }
         kmax = keep;
     }
 #pragma unroll
@@ -518,7 +552,7 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     };
     const int rg = rows >= 8 && !d.tree && aligned_segs(8) ? 8
                  : rows > 1 && aligned_segs(kDecRows) ? kDecRows : 1;
-    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
+    const dim3 grid((unsigned) ((rows + rg - 1) / rg * d.sh.n_kv), (unsigned) chunk_bound(keys));
     if (rg == 8) launch<8>(a, rows, grid, st);
     else if (rg == kDecRows) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);

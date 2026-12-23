@@ -188,16 +188,23 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             a.stq_T = rows;
         }
         attn_rows(a, qd, rows, st);
-        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        const bool fuse_o = !m_.pack().mx8 && w.stq_o.blob && w.stq_gate.blob && w.stq_up.blob;
+        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), fuse_o ? nullptr : x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
+        const bool next_stq_qgkv = (l + 1 < g_.n_layers && l + 1 < l1 && m_.layer(l + 1).stq_qgkv.blob);
+        bool fused_down = false;
         // the post-attention norm and residual, then the MLP's input (fused into STQ Hadamard+scale when STQ MLP)
         if (!m_.pack().mx8 && w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            add_norm_stq(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps,
-                         w.stq_gate.suh(), w.stq_up.suh(), x.stq.act_hi, x.stq.act_inv, rows, E, st);
-            stq_dense_mlp_prepped(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.mlp, E, rows, x.stq, st);
+            add_norm_stq(x.x, fuse_o ? x.stq.inner_u : x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps,
+                         w.stq_gate.suh(), w.stq_up.suh(), x.stq.act_hi, x.stq.act_inv, rows, E, st,
+                         fuse_o ? w.stq_o.svh() : nullptr);
+            fused_down = next_stq_qgkv;
+            stq_dense_mlp_prepped(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down),
+                                  fused_down ? nullptr : x.mlp, E, rows, x.stq, st);
         } else if (!m_.pack().mx8 && w.stq_gate.blob && w.stq_up.blob) {
-            add_norm_stq(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps,
-                         w.stq_gate.suh(), w.stq_up.suh(), x.stq.act_hi, x.stq.act_inv, rows, E, st);
+            add_norm_stq(x.x, fuse_o ? x.stq.inner_u : x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps,
+                         w.stq_gate.suh(), w.stq_up.suh(), x.stq.act_hi, x.stq.act_inv, rows, E, st,
+                         fuse_o ? w.stq_o.svh() : nullptr);
             stq_dense_swiglu_prepped(dense_of(w.stq_gate), dense_of(w.stq_up), static_cast<uint16_t*>(x.act_h),
                                      nullptr, rows, x.stq, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
@@ -220,7 +227,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             }
         }
         FfnEnd fe;
-        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+        fe.x = x.x, fe.mlp = fused_down ? x.stq.inner_u : x.mlp, fe.mlp_svh = fused_down ? w.stq_down.svh() : nullptr;
+        fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
             fe.next_w = m_.layer(l + 1).attn_norm;
             if (l + 1 < l1 && m_.layer(l + 1).stq_qgkv.blob) {

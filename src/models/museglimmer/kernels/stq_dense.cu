@@ -520,9 +520,11 @@ void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T,
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
     launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
-    bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (((m.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st, sc.inner_u,
-                   m.svh, y, (int) m.rows, ld_y);
-    check_cuda("stq_dense_out_prepped");
+    if (y) {
+        bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (((m.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st, sc.inner_u,
+                       m.svh, y, (int) m.rows, ld_y);
+        check_cuda("stq_dense_out_prepped");
+    }
 }
 
 void stq_dense_swiglu_prepped(const StqDenseMat& gate, const StqDenseMat& up, uint16_t* act_h, float* y_f32, int T,
@@ -580,10 +582,12 @@ void stq_dense_mlp_prepped(const StqDenseMat& gate, const StqDenseMat& up, const
         launch_rows(make_rows_args(down, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
     }
     {
+        if (y) {
         bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (((down.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st,
-                       sc.inner_u, down.svh, y, (int) down.rows, ld_y);
+                           sc.inner_u, down.svh, y, (int) down.rows, ld_y);
+        }
+        check_cuda("stq_dense_down_out_prepped");
     }
-    check_cuda("stq_dense_down_out_prepped");
 }
 
 }  // namespace basalt::models::museglimmer

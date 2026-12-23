@@ -23,7 +23,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 
@@ -577,6 +579,32 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
+    if (has_drafter() && !pack_.mx8 && !cut_.split() && head_.w && head_.scale &&
+        nvfp4_head_screen_supported(head_.K, head_.rows) && !std::getenv("BASALT_NO_HEAD_SCREEN")) {
+        const size_t sb = nvfp4_head_screen_bytes(head_.rows, head_.K);
+        const core::OnDevice on(device_);
+        const uint64_t floor_graphs =
+            kv_floor_ != 0 && sessions.size() > 1 ? (uint64_t) (sessions.size() - 1) * kSessionGraphs : 0;
+        const uint64_t need_pool =
+            std::max<uint64_t>(one_conv(0) + floor_extras_[0] + floor_graphs,
+                               (uint64_t) sessions.size() * (least_ + kSessionGraphs + 16 * kMiB));
+        if (pool_room(0) >= need_pool + sb + 64 * kMiB) {
+            load_dev_ = device_;
+            if (void* buf = device_buf(sb)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                nvfp4_head_screen_pack(head_.w, head_.scale, head_.rows, head_.K, buf, head_screen_, clear_streams_[0]);
+                if (cudaStreamSynchronize(clear_streams_[0]) == cudaSuccess) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    basalt::log::info("basalt museglimmer",
+                                      "draft head screen: 2-bit per-128 INT8-MMA (%.1f MiB, packed in %.0f ms)",
+                                      (double) sb / (double) kMiB, ms);
+                } else {
+                    cudaGetLastError();
+                    head_screen_ = Nvfp4HeadScreen{};
+                }
+            }
+        }
+    }
     std::vector<core::KvFloorCheck> floors;
     uint64_t all = 0;
     const uint64_t active_slots = std::max<uint64_t>((uint64_t) sessions.size(), 1);

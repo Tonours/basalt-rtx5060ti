@@ -67,9 +67,11 @@ struct DraftScratch {
     float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
     void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
+    void* head_scr = nullptr;                ///< 2-bit per-128 draft head screener scratch
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
     int64_t att_cells = 0;
+    int lp_rows = 0;
 };
 
 /// A session's drafter: its rings, what they hold, and its last block's drafts.
@@ -240,8 +242,11 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.act = a((size_t) B * std::max(E, qd) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
     s.sel = f(B * d.rank);
-    s.lp = f(kRows * kernels::kLogprobStride);
+    const int64_t lp_rows = std::max<int64_t>(kRows, B);
+    s.lp_rows = (int) lp_rows;
+    s.lp = f(lp_rows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
+    s.head_scr = a(nvfp4_head_screen_scratch_bytes((int) lp_rows, g.vocab_rows(), g.n_embd));
     s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
     s.tok = i(B), s.bpos = i(B * 3);
 }

@@ -210,10 +210,6 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
-    const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
-    float pv[kMaxChunks];
-#pragma unroll
-    for (int c = 0; c < kMaxChunks; ++c) pv[c] = c < sp.chunks ? part[(size_t) c * hd + d] : 0.f;
     float m = -INFINITY;
     if (d < kMaxChunks && d < sp.chunks) {
         const float2 v = *reinterpret_cast<const float2*>(ml + 2 * d);
@@ -237,9 +233,8 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     }
     __syncthreads();
     float A = 0.f;
-#pragma unroll
-    for (int c = 0; c < kMaxChunks; ++c)
-        if (c < sp.chunks) A += pv[c] * wt[c];
+    for (int c = 0; c < sp.chunks; ++c) A = fmaf(part[(size_t) c * hd + d], wt[c], A);
+    const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
     const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
     if (a.stq_suh) {
         const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * hd + d]));

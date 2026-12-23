@@ -11,6 +11,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/models/museglimmer/head_screen.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
@@ -32,9 +33,10 @@ constexpr int kChunk = 2304;
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
-    if (!(req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.mx8 && !split))
+    if (!(req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.mx8 && !split))
         return kRows;
-    return pack.has_stq ? 2 * kRows : kLookupRows;
+    if (pack.has_stq) return req.sessions <= 2 ? 2 * kRows : kRows;
+    return req.sessions <= 1 ? kLookupRows : kRows;
 }
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
@@ -106,6 +108,8 @@ public:
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
     bool has_drafter() const { return draft_ != nullptr; }
     const DraftWeights& drafter() const { return *draft_; }
+    bool has_head_screen() const { return head_screen_.codes != nullptr; }
+    const Nvfp4HeadScreen& head_screen() const { return head_screen_; }
     /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     /// Each layer's projection bytes on the card (the server's weight map).
@@ -161,6 +165,7 @@ private:
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
+    Nvfp4HeadScreen head_screen_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
     RopeTab rope_full_;

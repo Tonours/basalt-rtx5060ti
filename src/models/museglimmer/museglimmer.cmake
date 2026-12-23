@@ -8,7 +8,8 @@ add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu sr
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
   src/models/museglimmer/kernels/stq_dense_ws_spec.cu
-  src/models/museglimmer/kernels/stq_prompt.cu)
+  src/models/museglimmer/kernels/stq_prompt.cu
+  src/models/museglimmer/kernels/nvfp4_head_screen.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 ${_gpu_runtime_target})
@@ -95,4 +96,9 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_stq_prompt_parity PRIVATE museglimmer_kernels kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_stq_prompt_parity COMMAND museglimmer_stq_prompt_parity)
   set_tests_properties(museglimmer_stq_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # 2-bit per-128 NVFP4 draft head screener: pack, multi-tile screening, exact rescore, CUDA graph replay (GPU, synthetic)
+  add_executable(museglimmer_head_screen_test tests/models/museglimmer/head_screen_test.cu)
+  target_link_libraries(museglimmer_head_screen_test PRIVATE museglimmer_kernels kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_head_screen COMMAND museglimmer_head_screen_test)
+  set_tests_properties(museglimmer_head_screen PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()

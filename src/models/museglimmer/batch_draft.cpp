@@ -93,6 +93,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             seg[0].pos_dev = solo_ds->pos_dev;
         }
         bool did_logprobs = false;
+        bool did_tree = false;
         auto run_body = [&](bool with_logprobs) {
             bk::PdlScope pdl(true, true);
             embed_tokens(m_, d.tok, R, d.x, s, false);
@@ -114,14 +115,26 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             if (combine && end < act.size()) return;
             const Mat& hm = m_.head();
-            product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+            const bool use_screen = m_.has_head_screen() && d.head_scr != nullptr && Rh <= d.lp_rows;
             wg::Call cs;
             cs.fmt = wg::Format::Bf16;
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, packed, Rh, sh.ws, s);
-            if (with_logprobs) {
-                bk::row_logprobs(sh.hraw, B - 1, (int) V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+            if (use_screen) {
+                nvfp4_head_screen_logprobs(m_.head_screen(), hm.w, hm.scale, packed, Rh, (int) V, nullptr, dg.top_k, d.lp,
+                                           d.head_scr, s);
+            } else {
+                product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+                if (with_logprobs) {
+                    bk::row_logprobs(sh.hraw, B - 1, (int) V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+                }
+            }
+            if (with_logprobs && solo_ds != nullptr) {
+                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, solo_ds->anchor, B - 1,
+                                   std::min(ss[act[a0].slot]->max_window(), kTreeNodes), solo_ds->tree, s,
+                                   solo_ds->tree_scale, solo_ds->tree_scale + kTreeNodes, d.pairs);
+                cudaMemcpyAsync(solo_ds->tree_h, solo_ds->tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
             }
         };
         if (can_graph) {
@@ -141,25 +154,30 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 solo_ds->draft_graph = std::move(gr);
             }
             did_logprobs = true;
+            did_tree = true;
         } else {
             run_body(false);
             if (combine && end < act.size()) continue;
+            if (m_.has_head_screen() && d.head_scr != nullptr && Rh <= d.lp_rows) did_logprobs = true;
         }
         for (size_t a = combine ? 0 : a0; a < end; ++a) {
             const Block& b = act[a];
             DraftState& ds = *ss[b.slot]->ds_;
             const int row = b.row - base;
             const int depth = tree ? B - 1 : b.drafts;
+            const float* lp_row = did_logprobs ? (d.lp + (size_t) row * bk::kLogprobStride) : d.lp;
             if (!did_logprobs) {
                 bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
                                  d.lp_scratch, s, m_.head().rows);
             }
             if (tree) {
-                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
-                                   std::min(ss[b.slot]->max_window(), kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
-                cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
+                if (!did_tree) {
+                    bk::candidate_tree(lp_row, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
+                                       std::min(ss[b.slot]->max_window(), kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
+                    cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
+                }
             } else {
-                bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
+                bk::candidate_path(lp_row, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
                                    ds.anchor, depth, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
                 cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
