@@ -73,8 +73,8 @@ __global__ void ref_ffn_end(mg::FfnEnd f, int width) {
         if (f.xn) f.xn[(size_t) r * width + i] = v;
     }
 }
-// the merge as thread 0 walking the chunks (kMaxChunks 64, chunk_len as attn_split.cuh)
-constexpr int kChunks = 64;
+// the merge as thread 0 walking the chunks (kMaxChunks 36, chunk_len as attn_split.cuh)
+constexpr int kChunks = 36;
 __global__ void ref_merge(const float* scratch, const int32_t* pos, const float* gate, int64_t ld_gate, int n_head, int window,
                           uint16_t* act) {
     __shared__ float wt[kChunks];

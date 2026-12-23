@@ -12,7 +12,7 @@
 
 namespace basalt::models::museglimmer {
 
-constexpr int kMaxChunks = 64;     // chunks a row's keys split into at most
+constexpr int kMaxChunks = 36;     // chunks a row's keys split into at most: matches 36-SM waves across 1, 8, 16 and 32 rows
 constexpr int kMinChunk = 16;      // keys a chunk holds at least
 
 // Where a call of `rows` rows keeps its chunks' (max, sum) pairs in the scratch, in floats.
