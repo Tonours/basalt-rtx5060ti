@@ -374,6 +374,7 @@ int main(int argc, char** argv) {
     }
     // swiglu_f32: swiglu's values unrounded, so rounded to BF16 they are swiglu's rows bitwise
     bool f32_same = false, q_same = false;
+    std::vector<uint16_t> full_gate;
     {
         float* yf;
         ck(cudaMalloc(&yf, (size_t) T * R * 4), "malloc yf");
@@ -381,7 +382,8 @@ int main(int argc, char** argv) {
         fd::swiglu_f32(dwg, dwu, dsc, dsc + 1, R, K, act, gs, T, yf, R, nullptr);
         ck(cudaDeviceSynchronize(), "sync swiglu_f32");
         const auto hf = host_copy(yf, (size_t) T * R);
-        const auto hh = host_copy(yh, (size_t) T * R);
+        full_gate = host_copy(yh, (size_t) T * R);
+        const auto& hh = full_gate;
         f32_same = true;
         for (size_t i = 0; i < hf.size() && f32_same; ++i) {
             uint32_t b;
@@ -453,7 +455,7 @@ int main(int argc, char** argv) {
         const auto plain = host_copy(y2, (size_t) n * R);
         const auto gate = host_copy(yh, (size_t) n * R);
         if (std::memcmp(hy.data() + start * R, plain.data(), plain.size() * sizeof(float)) ||
-            std::memcmp(hh.data() + start * R, gate.data(), gate.size() * sizeof(uint16_t))) {
+            std::memcmp(full_gate.data() + start * R, gate.data(), gate.size() * sizeof(uint16_t))) {
             std::printf("fp4 dense: row differs after moving %d tokens to a new tile\n", n);
             return 1;
         }
