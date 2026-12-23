@@ -579,7 +579,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
-    if (has_drafter() && !pack_.mx8 && !cut_.split() && head_.w && head_.scale &&
+    if (!pack_.mx8 && !cut_.split() && head_.w && head_.scale &&
         nvfp4_head_screen_supported(head_.K, head_.rows) && !std::getenv("BASALT_NO_HEAD_SCREEN")) {
         const size_t sb = nvfp4_head_screen_bytes(head_.rows, head_.K);
         const core::OnDevice on(device_);
@@ -596,7 +596,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                 if (cudaStreamSynchronize(clear_streams_[0]) == cudaSuccess) {
                     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                     basalt::log::info("basalt museglimmer",
-                                      "draft head screen: 2-bit per-128 INT8-MMA (%.1f MiB, packed in %.0f ms)",
+                                      "head screen: 2-bit per-128 INT8-MMA draft+verify (%.1f MiB, packed in %.0f ms)",
                                       (double) sb / (double) kMiB, ms);
                 } else {
                     cudaGetLastError();

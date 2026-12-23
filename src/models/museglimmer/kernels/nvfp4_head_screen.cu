@@ -566,6 +566,81 @@ __global__ void __launch_bounds__(128) rescore_nvfp4_kernel(const uint8_t* __res
     bk::pdl_launch_dependents();
 }
 
+__global__ void __launch_bounds__(256) fill_neg_inf_kernel(float* __restrict__ out, int n_vocab) {
+    bk::pdl_wait();
+    const int r = (int) blockIdx.y;
+    float* row = out + (size_t) r * (size_t) n_vocab;
+    const float neg_inf = -INFINITY;
+    if ((n_vocab & 3) == 0 && (((uintptr_t) row) & 15) == 0) {
+        const float4 v4 = make_float4(neg_inf, neg_inf, neg_inf, neg_inf);
+        const int n4 = n_vocab >> 2;
+        for (int i = (int) blockIdx.x * 256 + (int) threadIdx.x; i < n4; i += (int) gridDim.x * 256)
+            reinterpret_cast<float4*>(row)[i] = v4;
+    } else {
+        for (int i = (int) blockIdx.x * 256 + (int) threadIdx.x; i < n_vocab; i += (int) gridDim.x * 256)
+            row[i] = neg_inf;
+    }
+    bk::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(128) rescore_nvfp4_verify_kernel(const uint8_t* __restrict__ head_codes,
+                                                                   const uint8_t* __restrict__ head_scales,
+                                                                   const float* __restrict__ head_gscale,
+                                                                   const __nv_bfloat16* __restrict__ x_bf16,
+                                                                   int K, int n_vocab, float out_mult, float softcap,
+                                                                   const RowCandState* __restrict__ state,
+                                                                   float* __restrict__ out_logits) {
+    bk::pdl_wait();
+    const int c = (int) blockIdx.x;
+    const int r = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int32_t tok = state[r].id[c];
+    if (tok < 0 || tok >= n_vocab) {
+        bk::pdl_launch_dependents();
+        return;
+    }
+    const int ng = K >> 4;
+    const uint8_t* row_codes = head_codes + (size_t) tok * (size_t) (K >> 1);
+    const uint32_t* xr2 = reinterpret_cast<const uint32_t*>(x_bf16 + (size_t) r * (size_t) K);
+
+    float acc = 0.f;
+    for (int g = tid; g < ng; g += 128) {
+        const float sc = ue4m3_f32(__ldg(head_scales + nv4::scale_index(tok, g, K)));
+        const uint2 c8 = __ldg(reinterpret_cast<const uint2*>(row_codes + g * 8));
+        const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(xr2 + g * 8));
+        const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(xr2 + g * 8 + 4));
+
+        auto dot_pair = [](uint8_t byte, uint32_t xbf2, float s) -> float {
+            const float2 w = e2m1x2_f32(byte);
+            const __nv_bfloat162 xb = *reinterpret_cast<const __nv_bfloat162*>(&xbf2);
+            const float2 xf = __bfloat1622float2(xb);
+            return fmaf(w.y, xf.y, fmaf(w.x, xf.x, s));
+        };
+        float s = 0.f;
+        s = dot_pair((uint8_t) (c8.x),       x0.x, s);
+        s = dot_pair((uint8_t) (c8.x >> 8),  x0.y, s);
+        s = dot_pair((uint8_t) (c8.x >> 16), x0.z, s);
+        s = dot_pair((uint8_t) (c8.x >> 24), x0.w, s);
+        s = dot_pair((uint8_t) (c8.y),       x1.x, s);
+        s = dot_pair((uint8_t) (c8.y >> 8),  x1.y, s);
+        s = dot_pair((uint8_t) (c8.y >> 16), x1.z, s);
+        s = dot_pair((uint8_t) (c8.y >> 24), x1.w, s);
+        acc = fmaf(s, sc, acc);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    __shared__ float red[4];
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        const float tot = (red[0] + red[1] + red[2] + red[3]) * (*head_gscale);
+        const float val = softcap > 0.f ? softcap * tanhf(tot * out_mult * (1.0f / softcap)) : tot * out_mult;
+        out_logits[(size_t) r * (size_t) n_vocab + (size_t) tok] = val;
+    }
+    bk::pdl_launch_dependents();
+}
+
 __global__ void __launch_bounds__(128) finalize_logprobs_kernel(const RowCandState* __restrict__ state,
                                                                 int top_k, float* __restrict__ out_lp) {
     bk::pdl_wait();
@@ -738,6 +813,51 @@ void nvfp4_head_screen_logprobs(const Nvfp4HeadScreen& screen, const void* head_
         bk::launch_pdl(finalize_logprobs_kernel, dim3((unsigned) nr), dim3(128), 0, st, state, top_k, lpr);
     }
     check("logprobs");
+}
+
+void nvfp4_head_screen_verify(const Nvfp4HeadScreen& screen, const void* head_planes, const float* head_scale,
+                              const void* x_bf16, int n_rows, int n_vocab, float out_mult, float softcap,
+                              float* out_logits, void* scratch, void* stream) {
+    if (n_rows <= 0) return;
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int K = (int) screen.K;
+    const size_t nb = (size_t) (K / 128);
+    const int n_chunks = (int) (screen.V_pad / kChunkRows);
+
+    uint8_t* base = static_cast<uint8_t*>(scratch);
+    const size_t xb_bytes = ((nb * 4u * 2u * 32u * sizeof(uint2) + 255u) & ~255u);
+    const size_t xsc_bytes = ((nb * 16u * sizeof(float) + 255u) & ~255u);
+    const size_t chunk_bytes = (((size_t) kTileT * (size_t) n_chunks * sizeof(ChunkRowOut) + 255u) & ~255u);
+    const size_t hot_bytes = (((size_t) kTileT * (size_t) kHotChunks * sizeof(HotChunkExtra) + 255u) & ~255u);
+
+    uint2* x_b = reinterpret_cast<uint2*>(base);
+    float* x_sc = reinterpret_cast<float*>(base + xb_bytes);
+    float* x_bias = reinterpret_cast<float*>(base + xb_bytes + xsc_bytes);
+    ChunkRowOut* chunk_out = reinterpret_cast<ChunkRowOut*>(base + xb_bytes + 2u * xsc_bytes);
+    HotChunkExtra* hot_out = reinterpret_cast<HotChunkExtra*>(base + xb_bytes + 2u * xsc_bytes + chunk_bytes);
+    RowCandState* state = reinterpret_cast<RowCandState*>(base + xb_bytes + 2u * xsc_bytes + chunk_bytes + hot_bytes);
+
+    const uint8_t* h_codes = static_cast<const uint8_t*>(head_planes);
+    const uint8_t* h_scales = h_codes + nv4::scale_offset(screen.V_pad, screen.K);
+
+    // Clear full [n_rows][n_vocab] output to -INFINITY first so non-candidate rows never compete in top-k / greedy.
+    bk::launch_pdl(fill_neg_inf_kernel, dim3(64, (unsigned) n_rows), dim3(256), 0, st, out_logits, n_vocab);
+
+    for (int r0 = 0; r0 < n_rows; r0 += kTileT) {
+        const int nr = std::min(kTileT, n_rows - r0);
+        const __nv_bfloat16* xr = static_cast<const __nv_bfloat16*>(x_bf16) + (size_t) r0 * (size_t) K;
+        float* lr = out_logits + (size_t) r0 * (size_t) n_vocab;
+
+        bk::launch_pdl(quant_act_i8_kernel, dim3((unsigned) nb), dim3(128), 0, st, xr, nr, K, x_b, x_sc, x_bias);
+        bk::launch_pdl(screen_score_mma_kernel, dim3((unsigned) n_chunks), dim3(256), 0, st,
+                       reinterpret_cast<const uint4*>(screen.codes), reinterpret_cast<const uint32_t*>(screen.scales),
+                       x_b, x_sc, x_bias, nr, n_vocab, K, chunk_out, hot_out);
+        bk::launch_pdl(collect_topk_kernel, dim3((unsigned) nr), dim3(256), 0, st, chunk_out, hot_out,
+                       (const int32_t*) nullptr, n_chunks, n_vocab, state);
+        bk::launch_pdl(rescore_nvfp4_verify_kernel, dim3((unsigned) kRescoreK, (unsigned) nr), dim3(128), 0, st,
+                       h_codes, h_scales, head_scale, xr, K, n_vocab, out_mult, softcap, state, lr);
+    }
+    check("verify");
 }
 
 }  // namespace basalt::models::museglimmer

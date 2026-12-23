@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const int h = (int) blockIdx.x / n_rg;
     const int r0 = ((int) blockIdx.x % n_rg) * RG;
     const int ch = (int) blockIdx.y;
-    constexpr bool kHasTreeTail = (RG == kDecRows);
+    constexpr bool kHasTreeTail = (RG > 1);
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, jhi[kHasTreeTail ? RG : 1];
     for (int j = 0; j < RG; ++j) {
         if constexpr (kHasTreeTail) jhi[j] = -1;
@@ -513,21 +513,21 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     }
 }
 
-template <int RG, int KF>
+template <int RG, int KF, int kKeys = kDecKeys>
 void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
-    using C = Cfg<RG, kDecKeys>;
-    const auto kernel = attn_mma_kernel<RG, KF>;
-    const size_t smem = C::smem(KF == (int) KvType::F16, RawLayout<RG, KF, kDecKeys>::kFrag);
+    using C = Cfg<RG, kKeys>;
+    const auto kernel = attn_mma_kernel<RG, KF, kKeys>;
+    const size_t smem = C::smem(KF == (int) KvType::F16, RawLayout<RG, KF, kKeys>::kFrag);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
 }
 
-template <int RG>
+template <int RG, int kKeys = kDecKeys>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
-    if (a.kv_type == KvType::N4) launch_kf<RG, (int) KvType::N4>(a, rows, grid, st);
-    else if (a.kv_type == KvType::F8) launch_kf<RG, (int) KvType::F8>(a, rows, grid, st);
-    else if (a.kv_type == KvType::I8) launch_kf<RG, (int) KvType::I8>(a, rows, grid, st);
-    else launch_kf<RG, (int) KvType::F16>(a, rows, grid, st);
+    if (a.kv_type == KvType::N4) launch_kf<RG, (int) KvType::N4, kKeys>(a, rows, grid, st);
+    else if (a.kv_type == KvType::F8) launch_kf<RG, (int) KvType::F8, kKeys>(a, rows, grid, st);
+    else if (a.kv_type == KvType::I8) launch_kf<RG, (int) KvType::I8, kKeys>(a, rows, grid, st);
+    else launch_kf<RG, (int) KvType::F16, kKeys>(a, rows, grid, st);
 }
 
 void check_shape(const LayerShape& sh) {
@@ -550,7 +550,7 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
             if (d.kv.at.row0[k] % g != 0) return false;
         return true;
     };
-    const int rg = rows >= 8 && !d.tree && aligned_segs(8) ? 8
+    const int rg = rows >= 8 && aligned_segs(8) ? 8
                  : rows > 1 && aligned_segs(kDecRows) ? kDecRows : 1;
     const dim3 grid((unsigned) ((rows + rg - 1) / rg * d.sh.n_kv), (unsigned) chunk_bound(keys));
     if (rg == 8) launch<8>(a, rows, grid, st);

@@ -30,4 +30,12 @@ void nvfp4_head_screen_logprobs(const Nvfp4HeadScreen& screen, const void* head_
                                 const void* x_bf16, int n_rows, int n_vocab, const int32_t* picks, int top_k,
                                 float* out_lp, void* scratch, void* stream);
 
+/// Two-stage verify head: screens all `n_vocab` rows for `n_rows` BF16 activations `x_bf16[n_rows][K]`, rescores
+/// top-128 candidates per row with exact `head_planes`/`head_scale`, applies `out_mult` + `softcap`, and writes
+/// `[n_rows][n_vocab]` logits (`-INFINITY` outside rescored candidates, exact softcapped logits inside).
+/// Safe for greedy and `top_k <= 64` sampling without modifiers/masks/penalties. 100% CUDA-graph capturable.
+void nvfp4_head_screen_verify(const Nvfp4HeadScreen& screen, const void* head_planes, const float* head_scale,
+                              const void* x_bf16, int n_rows, int n_vocab, float out_mult, float softcap,
+                              float* out_logits, void* scratch, void* stream);
+
 }  // namespace basalt::models::museglimmer

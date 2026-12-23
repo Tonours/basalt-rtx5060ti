@@ -188,6 +188,64 @@ void run_case(int V, int V_pad, int K, int n_rows, int top_k, bool with_picks, b
         cudaGraphDestroy(graph);
     }
 
+    // Also test two-stage verify head (nvfp4_head_screen_verify): top-4 exact + exact softcapped values + graph parity
+    {
+        const float out_mult = 1.0f, softcap = 30.0f;
+        float* d_logits = nullptr;
+        cudaMalloc(&d_logits, (size_t) n_rows * (size_t) V * sizeof(float));
+        {
+            bk::PdlScope pdl(true, true);
+            mg::nvfp4_head_screen_verify(scr, d_planes, d_gs, d_x, n_rows, V, out_mult, softcap, d_logits, d_scratch, st);
+        }
+        cudaStreamSynchronize(st);
+        std::vector<float> h_log((size_t) n_rows * (size_t) V);
+        cudaMemcpy(h_log.data(), d_logits, h_log.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+        bool v_top4_ok = true;
+        float v_max_err = 0.f;
+        for (int r = 0; r < n_rows; ++r) {
+            std::vector<std::pair<float, int32_t>> got((size_t) V);
+            for (int v = 0; v < V; ++v) got[(size_t) v] = {h_log[(size_t) r * (size_t) V + (size_t) v], v};
+            std::partial_sort(got.begin(), got.begin() + 4, got.end(), [](auto a, auto b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            for (int k = 0; k < 4; ++k) {
+                if (got[(size_t) k].second != ref_top4[(size_t) r * 4 + (size_t) k]) v_top4_ok = false;
+                double acc = 0.0;
+                const int32_t tok = got[(size_t) k].second;
+                for (int kk = 0; kk < K; ++kk)
+                    acc += (double) W[(size_t) tok * (size_t) K + (size_t) kk] * (double) x_f[(size_t) r * (size_t) K + (size_t) kk];
+                const float ref_sc = softcap * std::tanh((float) acc * out_mult / softcap);
+                v_max_err = std::max(v_max_err, std::fabs(got[(size_t) k].first - ref_sc));
+            }
+        }
+        char vlabel[128];
+        std::snprintf(vlabel, sizeof vlabel, "verify V=%d/%d K=%d rows=%d: top4 exact, max_err=%.5f", V, V_pad, K, n_rows, v_max_err);
+        check(v_top4_ok && v_max_err < 1e-3f, vlabel);
+
+        if (test_graph) {
+            cudaGraph_t vg = nullptr;
+            cudaGraphExec_t ve = nullptr;
+            cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+            {
+                bk::PdlScope pdl(true, true);
+                mg::nvfp4_head_screen_verify(scr, d_planes, d_gs, d_x, n_rows, V, out_mult, softcap, d_logits, d_scratch, st);
+            }
+            cudaStreamEndCapture(st, &vg);
+            cudaGraphInstantiate(&ve, vg, nullptr, nullptr, 0);
+            cudaMemsetAsync(d_logits, 0, h_log.size() * sizeof(float), st);
+            cudaGraphLaunch(ve, st);
+            cudaStreamSynchronize(st);
+            std::vector<float> g_log(h_log.size());
+            cudaMemcpy(g_log.data(), d_logits, g_log.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            check(std::memcmp(h_log.data(), g_log.data(), h_log.size() * sizeof(float)) == 0,
+                  "verify CUDA graph capture/replay matches eager run bit-for-bit");
+            cudaGraphExecDestroy(ve);
+            cudaGraphDestroy(vg);
+        }
+        cudaFree(d_logits);
+    }
+
     cudaFree(d_planes);
     cudaFree(d_gs);
     cudaFree(d_x);

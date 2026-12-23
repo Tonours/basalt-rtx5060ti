@@ -26,21 +26,25 @@ void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
-                      bool tree) {
+                      bool tree, bool vhead) {
+    const bool use_vhead = vhead && head > 0 && !m_.cut().split() && !m_.pack().mx8 && m_.has_head_screen() &&
+                           x_->head_scr != nullptr && vhead_x_ != nullptr;
     stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
-    const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) head << 8) | (uint64_t) rows;
+    const uint64_t key =
+        ((uint64_t) tree << 62) | ((uint64_t) use_vhead << 61) | ((uint64_t) head << 8) | (uint64_t) rows;
+    head_exact_ = head == 0 || !use_vhead;
     if (m_.cut().split()) return split_window(rows, head, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
-        body(rows, head, logits_, tree);
+        body(rows, head, logits_, tree, use_vhead);
         return check(err);
     }
     core::CapturedGraph gr;
     if (!gr.begin(stream_, err)) return false;
-    body(rows, head, logits_, tree);
+    body(rows, head, logits_, tree, use_vhead);
     if (!gr.end(stream_, err)) return false;
     if (!gr.launch(stream_, err)) return false;
     graphs_.emplace(key, std::move(gr));
@@ -126,7 +130,7 @@ void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStre
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
-void Session::body(int rows, int head, float* logits, bool tree) {
+void Session::body(int rows, int head, float* logits, bool tree, bool vhead) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
@@ -137,8 +141,28 @@ void Session::body(int rows, int head, float* logits, bool tree) {
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
+    if (vhead && !m_.pack().mx8 && m_.has_head_screen() && x.head_scr && vhead_x_) {
+        cudaMemcpyAsync(vhead_x_, x.act, (size_t) head * (size_t) E * 2, cudaMemcpyDeviceToDevice, stream_);
+        nvfp4_head_screen_verify(m_.head_screen(), hm.w, hm.scale, x.act, head, (int) g_.n_vocab, g_.out_mult,
+                                 g_.softcap, logits, x.head_scr, stream_);
+        return;
+    }
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+}
+
+bool Session::ensure_exact_logits(std::string& err) {
+    if (head_exact_ || head_rows_ <= 0) return true;
+    if (!vhead_x_) {
+        err = "the window's states are gone";
+        return false;
+    }
+    const Mat& hm = m_.head();
+    product(*x_, hm, x_->hraw, hm.rows, head_rows_, vhead_x_, stream_);
+    softcap_rows(x_->hraw, hm.rows, head_rows_, g_.n_vocab, g_.out_mult, g_.softcap, logits_, stream_);
+    head_exact_ = check(err) && cudaStreamSynchronize(stream_) == cudaSuccess;
+    if (!head_exact_ && err.empty()) err = "the head failed";
+    return head_exact_;
 }
 
 // the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global
