@@ -13,21 +13,28 @@ bool verify_head_screen_disabled() {
     return off;
 }
 
-bool verify_head_safe(const model::DecodeRequest& r, bool want, bool want_logits, const float* session_bias) {
-    if (!want || want_logits || session_bias != nullptr || verify_head_screen_disabled()) return false;
+struct VerifyHeadMode {
+    bool screen = false;
+    bool greedy = false;
+};
+
+VerifyHeadMode verify_head_mode(const model::DecodeRequest& r, bool want, bool want_logits, const float* session_bias) {
+    if (!want || want_logits || session_bias != nullptr || verify_head_screen_disabled()) return {};
     const bool no_modifiers =
         r.sampling == nullptr ||
         (r.sampling->logit_bias == nullptr && r.sampling->allow_mask == nullptr && r.sampling->top_ids == nullptr &&
          (r.sampling->penalty_last_n == 0 ||
           (r.sampling->penalty_repeat == 1.0f && r.sampling->penalty_freq == 0.0f &&
            r.sampling->penalty_present == 0.0f)));
-    if (!no_modifiers) return false;
+    if (!no_modifiers) return {};
     const bool greedy =
         (r.history == nullptr || r.history_len == 0) &&
         (r.sampling == nullptr ||
          ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f));
-    if (greedy) return true;
-    return r.sampling != nullptr && r.sampling->top_k > 0 && r.sampling->top_k <= bk::kSamplerNarrowMax;
+    if (greedy) return {true, true};
+    if (r.sampling != nullptr && r.sampling->top_k > 0 && r.sampling->top_k <= bk::kSamplerNarrowMax)
+        return {true, false};
+    return {};
 }
 
 }  // namespace
@@ -46,14 +53,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        const bool vhead = verify_head_safe(r, want, last && r.logits != nullptr, draws_.bias());
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, vhead))
+        const VerifyHeadMode vh = verify_head_mode(r, want, last && r.logits != nullptr, draws_.bias());
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, vh.screen, vh.greedy))
             return {model::Status::Error, "museglimmer: " + err};
         draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
         if (!want) continue;
-        const int32_t* p = draw(r, t0, head, err, stream_);
+        const int32_t* p = draw(r, t0, head, err, stream_, nullptr, !head_exact_ && vh.greedy);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
@@ -102,13 +109,13 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
     }
     std::string err;
-    const bool vhead = verify_head_safe(r, true, r.logits != nullptr, draws_.bias());
-    if (!forward(tok, N, r.pos, N, err, pos, true, vhead)) {
+    const VerifyHeadMode vh = verify_head_mode(r, true, r.logits != nullptr, draws_.bias());
+    if (!forward(tok, N, r.pos, N, err, pos, true, vh.screen, vh.greedy)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
     }
     head_rows_ = N;
-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kTreeNodes * kTreeSlots);
+    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kTreeNodes * kTreeSlots, !head_exact_ && vh.greedy);
     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
@@ -141,8 +148,9 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {
                 cudaMemcpyAsync(dacc + (size_t) k * E, dacc + (size_t) tc.path[k] * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-                cudaMemcpyAsync(logits_ + (size_t) k * V, logits_ + (size_t) tc.path[k] * V, (size_t) V * 4, cudaMemcpyDeviceToDevice,
-                                stream_);
+                if (head_exact_)
+                    cudaMemcpyAsync(logits_ + (size_t) k * V, logits_ + (size_t) tc.path[k] * V, (size_t) V * 4, cudaMemcpyDeviceToDevice,
+                                    stream_);
                 if (!head_exact_ && vhead_x_)
                     cudaMemcpyAsync(vhead_x_ + (size_t) k * E, vhead_x_ + (size_t) tc.path[k] * E, (size_t) E * 2,
                                     cudaMemcpyDeviceToDevice, stream_);

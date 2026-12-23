@@ -158,7 +158,7 @@ public:
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() >= kRows ? m_.verify_rows() : max_window(); }
-    bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
+    bool draft_on_admission() const override { return ds_ && !m_.cut().split(); }
     bool skip_draft_for_series(int rows) const override {
         return (rows == 2 * kRows || rows == kLookupRows) && rows <= max_lookup_window();
     }
@@ -222,14 +222,15 @@ private:
     void stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     /// `vhead`: use two-stage 2-bit screened verify head (exact top-128 softcapped logits, safe for greedy & top_k <= 64)
+    /// `vhead_greedy`: compute greedy argmax directly into `pick_` inside the screened head, skipping the full logits buffer
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
-                 bool tree = false, bool vhead = false);
+                 bool tree = false, bool vhead = false, bool vhead_greedy = false);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
-    void body(int rows, int head, float* logits, bool tree = false, bool vhead = false);
+    void body(int rows, int head, float* logits, bool tree = false, bool vhead = false, bool vhead_greedy = false);
     bool ensure_exact_logits(std::string& err);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
@@ -243,8 +244,9 @@ private:
     // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
     bool alone() const { return m_.sessions() == 1; }
     // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index
+    // `pre_picked`: true when `pick_` was already populated by the screened greedy head inside forward()
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
-                        const int32_t* offsets = nullptr);
+                        const int32_t* offsets = nullptr, bool pre_picked = false);
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
     void draft_reset(int64_t pos);

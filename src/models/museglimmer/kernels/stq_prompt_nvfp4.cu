@@ -488,7 +488,6 @@ __device__ __forceinline__ void store_row32(const DequantNv4Args& a, int row, in
 
 template<class Policy>
 __global__ void __launch_bounds__(128, 6) stq_dequant_pair1_nvfp4_kernel(DequantNv4Args a) {
-    bk::pdl_wait();
     using LW = typename Policy::LW;
     const int n = Policy::rate_n(a);
     const int W = n >> 1;
@@ -504,21 +503,46 @@ __global__ void __launch_bounds__(128, 6) stq_dequant_pair1_nvfp4_kernel(Dequant
     const uint32_t* t0_base = base + (size_t) (2 * bk) * (size_t) n;
     const uint32_t* t1_base = base + (size_t) (2 * bk + 1) * (size_t) n;
 
+    // Load constant STQ weights and decode both 16-row halves before waiting on the previous strip's GEMM.
+    // All 32 lanes execute every __shfl_sync uniformly to avoid warp divergence.
+    const uint2 p0 = lane < W ? __ldg(reinterpret_cast<const uint2*>(t0_base) + lane) : make_uint2(0u, 0u);
+    const uint2 p1 = lane < W ? __ldg(reinterpret_cast<const uint2*>(t1_base) + lane) : make_uint2(0u, 0u);
+    const int l0 = lane >> 1;
+    const int i1 = W + lane;
+    const int l1 = min(i1 >> 1, 31);
+    const uint32_t u0x = __shfl_sync(0xffffffffu, p0.x, l0);
+    const uint32_t u0y = __shfl_sync(0xffffffffu, p0.y, l0);
+    const uint32_t u0 = (lane & 1) ? u0y : u0x;
+    const uint32_t u1x = __shfl_sync(0xffffffffu, p0.x, l1);
+    const uint32_t u1y = __shfl_sync(0xffffffffu, p0.y, l1);
+    const uint32_t u1 = lane < W ? ((i1 & 1) ? u1y : u1x) : 0u;
+    const uint32_t v0x = __shfl_sync(0xffffffffu, p1.x, l0);
+    const uint32_t v0y = __shfl_sync(0xffffffffu, p1.y, l0);
+    const uint32_t v0 = (lane & 1) ? v0y : v0x;
+    const uint32_t v1x = __shfl_sync(0xffffffffu, p1.x, l1);
+    const uint32_t v1y = __shfl_sync(0xffffffffu, p1.y, l1);
+    const uint32_t v1 = lane < W ? ((i1 & 1) ? v1y : v1x) : 0u;
+
+    uint32_t af0[2][4], af1[2][4];
 #pragma unroll
     for (int bd = 0; bd < 2; ++bd) {
-        const uint32_t u = lane < W ? __ldg(t0_base + bd * W + lane) : 0;
-        const uint32_t v = lane < W ? __ldg(t1_base + bd * W + lane) : 0;
-        uint32_t w0[LW::NW], w1[LW::NW], af0[4], af1[4];
+        const uint32_t u = bd == 0 ? u0 : u1;
+        const uint32_t v = bd == 0 ? v0 : v1;
+        uint32_t w0[LW::NW], w1[LW::NW];
 #pragma unroll
         for (int j = 0; j < LW::NW; ++j) {
             w0[j] = __shfl_sync(0xffffffffu, u, lw.idx[j]);
             w1[j] = __shfl_sync(0xffffffffu, v, lw.idx[j]);
         }
-        Policy::frag(lw, w0, a, af0);
-        Policy::frag(lw, w1, a, af1);
+        Policy::frag(lw, w0, a, af0[bd]);
+        Policy::frag(lw, w1, a, af1[bd]);
+    }
+    bk::pdl_wait();
+#pragma unroll
+    for (int bd = 0; bd < 2; ++bd) {
         const int row = 32 * pb_local + 16 * bd + gid;
-        store_row32(a, row, bk, tig, af0[0], af0[2], af1[0], af1[2]);
-        store_row32(a, row + 8, bk, tig, af0[1], af0[3], af1[1], af1[3]);
+        store_row32(a, row, bk, tig, af0[bd][0], af0[bd][2], af1[bd][0], af1[bd][2]);
+        store_row32(a, row + 8, bk, tig, af0[bd][1], af0[bd][3], af1[bd][1], af1[bd][3]);
     }
     bk::pdl_launch_dependents();
 }

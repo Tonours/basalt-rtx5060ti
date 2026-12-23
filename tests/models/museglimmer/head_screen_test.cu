@@ -223,6 +223,21 @@ void run_case(int V, int V_pad, int K, int n_rows, int top_k, bool with_picks, b
         std::snprintf(vlabel, sizeof vlabel, "verify V=%d/%d K=%d rows=%d: top4 exact, max_err=%.5f", V, V_pad, K, n_rows, v_max_err);
         check(v_top4_ok && v_max_err < 1e-3f, vlabel);
 
+        int32_t* d_greedy = nullptr;
+        cudaMalloc(&d_greedy, (size_t) n_rows * sizeof(int32_t));
+        cudaMemsetAsync(d_greedy, 0xff, (size_t) n_rows * sizeof(int32_t), st);
+        {
+            bk::PdlScope pdl(true, true);
+            mg::nvfp4_head_screen_verify(scr, d_planes, d_gs, d_x, n_rows, V, out_mult, softcap, nullptr, d_scratch, st, d_greedy);
+        }
+        cudaStreamSynchronize(st);
+        std::vector<int32_t> h_greedy((size_t) n_rows);
+        cudaMemcpy(h_greedy.data(), d_greedy, (size_t) n_rows * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        bool v_greedy_ok = true;
+        for (int r = 0; r < n_rows; ++r)
+            if (h_greedy[(size_t) r] != ref_top4[(size_t) r * 4]) v_greedy_ok = false;
+        check(v_greedy_ok, "verify greedy argmax matches exact top-1 without full logits");
+
         if (test_graph) {
             cudaGraph_t vg = nullptr;
             cudaGraphExec_t ve = nullptr;
@@ -242,7 +257,26 @@ void run_case(int V, int V_pad, int K, int n_rows, int top_k, bool with_picks, b
                   "verify CUDA graph capture/replay matches eager run bit-for-bit");
             cudaGraphExecDestroy(ve);
             cudaGraphDestroy(vg);
+
+            cudaGraph_t gg = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+            {
+                bk::PdlScope pdl(true, true);
+                mg::nvfp4_head_screen_verify(scr, d_planes, d_gs, d_x, n_rows, V, out_mult, softcap, nullptr, d_scratch, st, d_greedy);
+            }
+            cudaStreamEndCapture(st, &gg);
+            cudaGraphInstantiate(&ge, gg, nullptr, nullptr, 0);
+            cudaMemsetAsync(d_greedy, 0xff, (size_t) n_rows * sizeof(int32_t), st);
+            cudaGraphLaunch(ge, st);
+            cudaStreamSynchronize(st);
+            std::vector<int32_t> g_greedy((size_t) n_rows);
+            cudaMemcpy(g_greedy.data(), d_greedy, (size_t) n_rows * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            check(g_greedy == h_greedy, "verify greedy CUDA graph capture/replay matches eager run bit-for-bit");
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(gg);
         }
+        cudaFree(d_greedy);
         cudaFree(d_logits);
     }
 

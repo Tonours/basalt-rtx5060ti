@@ -87,7 +87,8 @@ struct DraftState {
     int64_t from = 0;                ///< the lowest position the rings hold for this conversation
     int64_t end = 0;                 ///< the position after the last committed row
     int32_t* anchor = nullptr;       ///< device: the block's anchor
-    int32_t* pos_dev = nullptr;      ///< device: captured solo block's starting position
+    int32_t* pos_dev = nullptr;      ///< device [2]: captured solo block's starting position and clamped min_pos
+    int32_t* graph_pos_h = nullptr;  ///< pinned [2]: staging for pos_dev[0..1]
     int32_t* ids = nullptr;          ///< device [kRows]: the drafts
     float* conf = nullptr;           ///< device [kRows]: their chances
     int32_t* ids_h = nullptr;        ///< pinned copies

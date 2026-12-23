@@ -96,6 +96,7 @@ struct Seg {
     int64_t cap = 0;
     int64_t min_pos = 0;
     const int32_t* pos_dev = nullptr;   ///< a captured pass's position on the device (pos at capture), else null
+    const int32_t* min_pos_dev = nullptr;   ///< optional device min_pos for captured passes
 };
 
 /// Whether `Ops` runs the glue fused (see the top) for a residual of X.
@@ -159,8 +160,9 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
             gs[k].hi = g.pos + g.B;
             gs[k].window = sh.window;
             gs[k].cap = g.cap;
-            gs[k].min_pos = std::clamp<int64_t>(g.min_pos, 0, g.pos);   // context below min_pos is gone
+            gs[k].min_pos = g.min_pos_dev ? 0 : std::clamp<int64_t>(g.min_pos, 0, g.pos);   // context below min_pos is gone
             gs[k].pos_dev = g.pos_dev;
+            gs[k].min_pos_dev = g.min_pos_dev;
         }
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
         if constexpr (fused) {

@@ -505,10 +505,10 @@ bool launch_dense_ws_spec(const DenseRowsArgs& a, cudaStream_t st) {
                                         : dispatch_gu_pair<3, 24, 3, true, false>(a, st);
         if (a.T <= 32) return a.T == 32 ? dispatch_gu_pair<4, 32, 3, true, true>(a, st)
                                         : dispatch_gu_pair<4, 32, 3, true, false>(a, st);
-        if (a.T <= 48) return a.T == 48 ? dispatch_gu_pair<6, 48, 4, false, true>(a, st)
-                                        : dispatch_gu_pair<6, 48, 4, false, false>(a, st);
-        return a.T == 64 ? dispatch_gu_pair<8, 64, 3, false, true>(a, st)
-                         : dispatch_gu_pair<8, 64, 3, false, false>(a, st);
+        if (a.T <= 48) return a.T == 48 ? dispatch_gu_pair<6, 48, 4, false, true, false>(a, st)
+                                        : dispatch_gu_pair<6, 48, 4, false, false, false>(a, st);
+        return a.T == 64 ? dispatch_gu_pair<8, 64, 3, false, true, false>(a, st)
+                         : dispatch_gu_pair<8, 64, 3, false, false, false>(a, st);
     }
     if (a.n_mat == 1 && a.rows == 6656 && a.K == 19968) {
         if (a.T <= 8) return dispatch_down<1, 8, 4, true, false>(a, st);

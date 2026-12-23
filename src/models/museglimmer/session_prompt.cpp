@@ -37,7 +37,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int left = r.n_tokens - t0 - n;
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end_pos);
-            const bool kv_only = at + n < end_pos;
+            const bool kv_only = true;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next, drafted, kv_only);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, drafted, kv_only);

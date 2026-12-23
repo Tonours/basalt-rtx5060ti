@@ -241,7 +241,6 @@ __global__ void __launch_bounds__(256, 2) screen_score_mma_kernel(const uint4* _
                                                                   int n_rows, int n_vocab, int K,
                                                                   ChunkRowOut* __restrict__ chunk_out,
                                                                   HotChunkExtra* __restrict__ hot_out) {
-    bk::pdl_wait();
     const int chunk = (int) blockIdx.x;
     const int n_chunks = (int) gridDim.x;
     const int warp = (int) (threadIdx.x >> 5);
@@ -252,10 +251,13 @@ __global__ void __launch_bounds__(256, 2) screen_score_mma_kernel(const uint4* _
 
     float acc[2][4] = {};
     const size_t base_tile = (size_t) tile16 * (size_t) nb;
+    const uint4 w_first = __ldg(w_codes + base_tile * 32u + (size_t) lane);
+    const uint32_t ws_first = __ldg(w_scales + base_tile * 8u + (size_t) gid);
+    bk::pdl_wait();
 
     for (int blk = 0; blk < nb; ++blk) {
-        const uint4 w = __ldg(w_codes + (base_tile + (size_t) blk) * 32u + (size_t) lane);
-        const uint32_t ws_raw = __ldg(w_scales + (base_tile + (size_t) blk) * 8u + (size_t) gid);
+        const uint4 w = blk == 0 ? w_first : __ldg(w_codes + (base_tile + (size_t) blk) * 32u + (size_t) lane);
+        const uint32_t ws_raw = blk == 0 ? ws_first : __ldg(w_scales + (base_tile + (size_t) blk) * 8u + (size_t) gid);
         const float2 ws = __half22float2(*reinterpret_cast<const __half2*>(&ws_raw));
         int32_t id0[4] = {0, 0, 0, 0};
         int32_t id1[4] = {0, 0, 0, 0};
@@ -588,7 +590,7 @@ __global__ void __launch_bounds__(128) rescore_nvfp4_verify_kernel(const uint8_t
                                                                    const float* __restrict__ head_gscale,
                                                                    const __nv_bfloat16* __restrict__ x_bf16,
                                                                    int K, int n_vocab, float out_mult, float softcap,
-                                                                   const RowCandState* __restrict__ state,
+                                                                   RowCandState* __restrict__ state,
                                                                    float* __restrict__ out_logits) {
     bk::pdl_wait();
     const int c = (int) blockIdx.x;
@@ -597,6 +599,7 @@ __global__ void __launch_bounds__(128) rescore_nvfp4_verify_kernel(const uint8_t
     const int warp = tid >> 5, lane = tid & 31;
     const int32_t tok = state[r].id[c];
     if (tok < 0 || tok >= n_vocab) {
+        if (tid == 0) state[r].exact[c] = -INFINITY;
         bk::pdl_launch_dependents();
         return;
     }
@@ -636,7 +639,41 @@ __global__ void __launch_bounds__(128) rescore_nvfp4_verify_kernel(const uint8_t
     if (tid == 0) {
         const float tot = (red[0] + red[1] + red[2] + red[3]) * (*head_gscale);
         const float val = softcap > 0.f ? softcap * tanhf(tot * out_mult * (1.0f / softcap)) : tot * out_mult;
-        out_logits[(size_t) r * (size_t) n_vocab + (size_t) tok] = val;
+        state[r].exact[c] = val;
+        if (out_logits) out_logits[(size_t) r * (size_t) n_vocab + (size_t) tok] = val;
+    }
+    bk::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(128) verify_argmax_kernel(const RowCandState* __restrict__ state,
+                                                            int32_t* __restrict__ out_greedy) {
+    bk::pdl_wait();
+    const int r = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const RowCandState& st = state[r];
+    int32_t bi = st.id[tid];
+    float bm = bi >= 0 ? st.exact[tid] : -INFINITY;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, bm, o);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (om > bm || (om == bm && oi >= 0 && (bi < 0 || oi < bi))) { bm = om; bi = oi; }
+    }
+    __shared__ float sm_f[4];
+    __shared__ int32_t sm_i[4];
+    if (lane == 0) { sm_f[warp] = bm; sm_i[warp] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float wm = sm_f[0];
+        int32_t wi = sm_i[0];
+        for (int w = 1; w < 4; ++w) {
+            if (sm_f[w] > wm || (sm_f[w] == wm && sm_i[w] >= 0 && (wi < 0 || sm_i[w] < wi))) {
+                wm = sm_f[w];
+                wi = sm_i[w];
+            }
+        }
+        out_greedy[r] = wi >= 0 ? wi : 0;
     }
     bk::pdl_launch_dependents();
 }
@@ -817,7 +854,7 @@ void nvfp4_head_screen_logprobs(const Nvfp4HeadScreen& screen, const void* head_
 
 void nvfp4_head_screen_verify(const Nvfp4HeadScreen& screen, const void* head_planes, const float* head_scale,
                               const void* x_bf16, int n_rows, int n_vocab, float out_mult, float softcap,
-                              float* out_logits, void* scratch, void* stream) {
+                              float* out_logits, void* scratch, void* stream, int32_t* out_greedy) {
     if (n_rows <= 0) return;
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int K = (int) screen.K;
@@ -840,13 +877,14 @@ void nvfp4_head_screen_verify(const Nvfp4HeadScreen& screen, const void* head_pl
     const uint8_t* h_codes = static_cast<const uint8_t*>(head_planes);
     const uint8_t* h_scales = h_codes + nv4::scale_offset(screen.V_pad, screen.K);
 
-    // Clear full [n_rows][n_vocab] output to -INFINITY first so non-candidate rows never compete in top-k / greedy.
-    bk::launch_pdl(fill_neg_inf_kernel, dim3(64, (unsigned) n_rows), dim3(256), 0, st, out_logits, n_vocab);
+    // Clear full [n_rows][n_vocab] output to -INFINITY only when materializing logits for non-greedy sampling.
+    if (!out_greedy)
+        bk::launch_pdl(fill_neg_inf_kernel, dim3(64, (unsigned) n_rows), dim3(256), 0, st, out_logits, n_vocab);
 
     for (int r0 = 0; r0 < n_rows; r0 += kTileT) {
         const int nr = std::min(kTileT, n_rows - r0);
         const __nv_bfloat16* xr = static_cast<const __nv_bfloat16*>(x_bf16) + (size_t) r0 * (size_t) K;
-        float* lr = out_logits + (size_t) r0 * (size_t) n_vocab;
+        float* lr = out_greedy ? nullptr : out_logits + (size_t) r0 * (size_t) n_vocab;
 
         bk::launch_pdl(quant_act_i8_kernel, dim3((unsigned) nb), dim3(128), 0, st, xr, nr, K, x_b, x_sc, x_bias);
         bk::launch_pdl(screen_score_mma_kernel, dim3((unsigned) n_chunks), dim3(256), 0, st,
@@ -856,6 +894,8 @@ void nvfp4_head_screen_verify(const Nvfp4HeadScreen& screen, const void* head_pl
                        (const int32_t*) nullptr, n_chunks, n_vocab, state);
         bk::launch_pdl(rescore_nvfp4_verify_kernel, dim3((unsigned) kRescoreK, (unsigned) nr), dim3(128), 0, st,
                        h_codes, h_scales, head_scale, xr, K, n_vocab, out_mult, softcap, state, lr);
+        if (out_greedy)
+            bk::launch_pdl(verify_argmax_kernel, dim3((unsigned) nr), dim3(128), 0, st, state, out_greedy + r0);
     }
     check("verify");
 }

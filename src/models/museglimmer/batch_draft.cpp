@@ -86,11 +86,14 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         const int Rh = limit - base;
         const bool solo_tree = (tree && S == 1 && !combine && act.size() == 1);
         DraftState* solo_ds = solo_tree ? ss[act[a0].slot]->ds_.get() : nullptr;
-        const bool can_graph = solo_tree && solo_ds->from == 0;
+        const bool can_graph = solo_tree;
         if (can_graph) {
-            cudaMemcpyAsync(solo_ds->pos_dev, solo_ds->pos_h, 4, cudaMemcpyHostToDevice, s);
+            solo_ds->graph_pos_h[0] = (int32_t) seg[0].pos;
+            solo_ds->graph_pos_h[1] = (int32_t) std::clamp<int64_t>(solo_ds->from, 0, seg[0].pos);
+            cudaMemcpyAsync(solo_ds->pos_dev, solo_ds->graph_pos_h, 8, cudaMemcpyHostToDevice, s);
             seg[0].min_pos = 0;
             seg[0].pos_dev = solo_ds->pos_dev;
+            seg[0].min_pos_dev = solo_ds->pos_dev + 1;
         }
         bool did_logprobs = false;
         bool did_tree = false;
