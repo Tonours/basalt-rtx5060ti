@@ -29,7 +29,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
                       bool tree) {
     stage(tokens, rows, pos0, positions);
     if (tree)
-        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
@@ -149,11 +149,17 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
-    for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
+    bool qgkv_prepped = false;
+    for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act (or x.stq when qgkv_prepped)
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
-        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        if (w.stq_qgkv.blob) {
+            if (qgkv_prepped) stq_dense_gemm_prepped(dense_of(w.stq_qgkv), x.qg, QG, rows, x.stq, st);
+            else stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        } else {
+            product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        }
+        qgkv_prepped = false;
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -184,35 +190,47 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         attn_rows(a, qd, rows, st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
-        // the post-attention norm and residual, then the MLP's input
-        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
-        // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
-        if (m_.pack().mx8) {
-            mx8_mlp(x, w, rows, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
-                          x.stq, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob) {
-            stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
-                             nullptr, rows, x.stq, st);
+        // the post-attention norm and residual, then the MLP's input (fused into STQ Hadamard+scale when STQ MLP)
+        if (!m_.pack().mx8 && w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+            add_norm_stq(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps,
+                         w.stq_gate.suh(), w.stq_up.suh(), x.stq.act_hi, x.stq.act_inv, rows, E, st);
+            stq_dense_mlp_prepped(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.mlp, E, rows, x.stq, st);
+        } else if (!m_.pack().mx8 && w.stq_gate.blob && w.stq_up.blob) {
+            add_norm_stq(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps,
+                         w.stq_gate.suh(), w.stq_up.suh(), x.stq.act_hi, x.stq.act_inv, rows, E, st);
+            stq_dense_swiglu_prepped(dense_of(w.stq_gate), dense_of(w.stq_up), static_cast<uint16_t*>(x.act_h),
+                                     nullptr, rows, x.stq, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else {
-            wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
-            c.K = E;
-            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
-            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
-            c.n = 2;
-            c.epi = wg::Epilogue::SwiGLU;
-            c.act_out = x.act_h;
-            wg::gemm(c, x.act, rows, x.ws, st);
-            if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
-            else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+            if (m_.pack().mx8) {
+                mx8_mlp(x, w, rows, st);
+            } else {
+                wg::Call c;
+                c.fmt = wg::Format::Nvfp4;
+                c.K = E;
+                c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
+                c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
+                c.n = 2;
+                c.epi = wg::Epilogue::SwiGLU;
+                c.act_out = x.act_h;
+                wg::gemm(c, x.act, rows, x.ws, st);
+                if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
+                else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            }
         }
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            fe.next_w = m_.layer(l + 1).attn_norm;
+            if (l + 1 < l1 && m_.layer(l + 1).stq_qgkv.blob) {
+                fe.stq_suh = m_.layer(l + 1).stq_qgkv.suh();
+                fe.stq_hi = x.stq.act_hi;
+                fe.stq_inv = x.stq.act_inv;
+                qgkv_prepped = true;
+            } else {
+                fe.act = x.act;
+            }
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }

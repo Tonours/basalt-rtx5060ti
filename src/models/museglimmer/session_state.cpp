@@ -168,6 +168,10 @@ void Session::kv_trim(int64_t positions) {
         graphs_.clear();
         direct_.clear();
         split_graphs_.clear();
+        if (ds_) {
+            ds_->draft_graph = core::CapturedGraph{};
+            ds_->draft_graph_warm = false;
+        }
         draft_reset(0);   // the drafter's rings go with the fixed region
     }
     for (int c = 0; c < m_.cut().cards(); ++c) {

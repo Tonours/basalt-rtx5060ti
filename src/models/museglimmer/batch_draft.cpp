@@ -39,12 +39,14 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         ds.pending = 0;
         ds.tree_ready = false;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
-        if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
+        const int kv_need = tree ? std::max(B, x.max_window()) : B;
+        if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + kv_need, m_.context())); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
             return b;
         }
         // A batch needs only the requested prefix. A solo tree scores the whole block.
-        int drafts = (int) std::min<int64_t>({B - 1, x.max_window() - 1, m_.context() - pos[i] - 1});
+        const int d_cap = tree ? (x.max_window() - 1) : (B - 1);
+        int drafts = (int) std::min<int64_t>({d_cap, x.max_window() - 1, m_.context() - pos[i] - 1});
         if (count > 1) drafts = std::min(drafts, n[i]);
         act.push_back({i, drafts, total});
         total += tree ? B - 1 : drafts;
@@ -82,7 +84,16 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         const int limit = end == act.size() ? total : act[end].row;
         const int base = combine ? 0 : start;
         const int Rh = limit - base;
-        {
+        const bool solo_tree = (tree && S == 1 && !combine && act.size() == 1);
+        DraftState* solo_ds = solo_tree ? ss[act[a0].slot]->ds_.get() : nullptr;
+        const bool can_graph = solo_tree && solo_ds->from == 0;
+        if (can_graph) {
+            cudaMemcpyAsync(solo_ds->pos_dev, solo_ds->pos_h, 4, cudaMemcpyHostToDevice, s);
+            seg[0].min_pos = 0;
+            seg[0].pos_dev = solo_ds->pos_dev;
+        }
+        bool did_logprobs = false;
+        auto run_body = [&](bool with_logprobs) {
             bk::PdlScope pdl(true, true);
             embed_tokens(m_, d.tok, R, d.x, s, false);
             spec::dflash2::Scratch<float> sc;
@@ -90,7 +101,6 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
             DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
-            // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
             if (S > 1) {
                 for (int k = 0; k < S; ++k) {
@@ -102,31 +112,51 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             }
             auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
-            if (combine && end < act.size()) continue;
+            if (combine && end < act.size()) return;
             const Mat& hm = m_.head();
             product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
-            // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
-            // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
-            // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
-            // logprobs read them in place, their first n_vocab of each row
             wg::Call cs;
             cs.fmt = wg::Format::Bf16;
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, packed, Rh, sh.ws, s);
+            if (with_logprobs) {
+                bk::row_logprobs(sh.hraw, B - 1, (int) V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+            }
+        };
+        if (can_graph) {
+            std::string gerr;
+            if (solo_ds->draft_graph.valid()) {
+                if (!solo_ds->draft_graph.launch(s, gerr))
+                    return {model::Status::Error, "museglimmer: draft graph launch: " + gerr};
+            } else if (!solo_ds->draft_graph_warm) {
+                solo_ds->draft_graph_warm = true;
+                run_body(true);
+            } else {
+                core::CapturedGraph gr;
+                if (!gr.begin(s, gerr)) return {model::Status::Error, "museglimmer: draft graph begin: " + gerr};
+                run_body(true);
+                if (!gr.end(s, gerr)) return {model::Status::Error, "museglimmer: draft graph end: " + gerr};
+                if (!gr.launch(s, gerr)) return {model::Status::Error, "museglimmer: draft graph launch: " + gerr};
+                solo_ds->draft_graph = std::move(gr);
+            }
+            did_logprobs = true;
+        } else {
+            run_body(false);
+            if (combine && end < act.size()) continue;
         }
         for (size_t a = combine ? 0 : a0; a < end; ++a) {
             const Block& b = act[a];
             DraftState& ds = *ss[b.slot]->ds_;
             const int row = b.row - base;
             const int depth = tree ? B - 1 : b.drafts;
-            // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
-                             d.lp_scratch, s, m_.head().rows);
+            if (!did_logprobs) {
+                bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
+                                 d.lp_scratch, s, m_.head().rows);
+            }
             if (tree) {
-                // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
-                                   std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
+                                   std::min(ss[b.slot]->max_window(), kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
             } else {
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,

@@ -210,7 +210,7 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
-                       int l1) {
+                       int l1, bool taps, bool kv_only) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);
@@ -223,7 +223,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaEventRecord(staged_, st);
     embed_tokens(m, io_, rows, x_, st);
     const int32_t* pos = io_ + kChunk;
-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
+    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, taps, kv_only);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -246,7 +246,7 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
-                         cudaStream_t st, bool paced) {
+                         cudaStream_t st, bool paced, bool taps, bool kv_only) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const bool mx8 = m.pack().mx8;
@@ -257,11 +257,26 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     // of a pipelined split so tmp_ can hold the previous chunk's tap sum throughout the next chunk.
     float* const out = l0 == 0 && m.has_drafter() && split_ahead(m.pack(), m.cut(), true) ? mlp_ : tmp_;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
+    const auto layer_fuses = [&](int l) -> bool {
+        if (mx8) return false;
+        const LayerWeights& w = m.layer(l);
+        if (!w.stq_qgkv.blob || !w.stq_o.blob || !w.stq_gate.blob || !w.stq_up.blob || !w.stq_down.blob) return false;
+        return stq_prompt_fuses(dense_of(w.stq_qgkv), dense_of(w.stq_o), dense_of(w.stq_gate), dense_of(w.stq_up),
+                                dense_of(w.stq_down), rows, stq_);
+    };
     const auto attn_input = [&](int l) {
         if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
-    if (l0 == 0) attn_input(0);
+    bool prepped = false;
+    if (l0 == 0) {
+        if (layer_fuses(0)) {
+            stq_prompt_prep_in(dense_of(m.layer(0).stq_qgkv), x_, m.layer(0).attn_norm, g.rms_eps, rows, stq_, st);
+            prepped = true;
+        } else {
+            attn_input(0);
+        }
+    }
     // an 8-bit pack: the rows of this call as the one dense matrix of the block-scaled product, its plan written when
     // the rows change
     if (mx8 && rows != plan_rows_) {
@@ -285,19 +300,35 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
+        const bool fused = layer_fuses(l);
         if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             mx::Product p = one(w.qgkv, mxa_);
             p.dst = qg_, p.ld_dst = QG;
             mx::run(p, st);
-        } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
-        else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        } else if (prepped) {
+            stq_prompt_gemm_prepped(dense_of(w.stq_qgkv), qg_, QG, rows, stq_, st);
+        } else if (w.stq_qgkv.blob) {
+            stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
+        } else {
+            fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        }
+        prepped = false;
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
+        if (kv_only && l + 1 == g.n_layers) {
+            bool need_tap = false;
+            for (int j = 0; taps && j < kTaps; ++j)
+                if (kTapLayers[j] == l) need_tap = true;
+            if (!need_tap) {
+                if (paced) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+                break;
+            }
+        }
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
@@ -321,45 +352,77 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             }
         }
         attn_prompt(a, rows, st);
-        if (mx8) {
-            mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
-            mx::Product p = one(w.o, mxa_);
-            p.dst = out, p.ld_dst = E;
-            mx::run(p, st);
-        } else if (w.stq_o.blob) {
-            stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
+        if (fused) {
+            StqPromptResidual res_o{};
+            res_o.x = x_;
+            res_o.post_w = w.post_attn;
+            res_o.post_eps = g.post_eps;
+            res_o.next_w = w.ffn_norm;
+            res_o.next_eps = g.rms_eps;
+            res_o.next_suh0 = w.stq_gate.suh();
+            res_o.next_suh1 = w.stq_up.suh();
+            stq_prompt_gemm_residual(dense_of(w.stq_o), att_, res_o, rows, stq_, st);
+
+            const bool next_in_range = (l + 1 < l1);
+            const bool next_fused = next_in_range && layer_fuses(l + 1);
+            const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
+            StqPromptResidual res_mlp{};
+            res_mlp.x = x_;
+            res_mlp.post_w = w.post_ffw;
+            res_mlp.post_eps = g.post_eps;
+            if (next_fused) {
+                res_mlp.next_w = m.layer(l + 1).attn_norm;
+                res_mlp.next_eps = g.rms_eps;
+                res_mlp.next_suh0 = m.layer(l + 1).stq_qgkv.suh();
+            } else if (next_stq) {
+                res_mlp.next_w = m.layer(l + 1).attn_norm;
+                res_mlp.next_eps = g.rms_eps;
+                res_mlp.next_xn = tmp_;
+            }
+            stq_prompt_mlp_residual(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), res_mlp, rows, stq_, st);
+            prepped = next_fused;
+            if (l + 1 < g.n_layers && !next_fused && !next_stq) attn_input(l + 1);
         } else {
-            fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
+            if (mx8) {
+                mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
+                mx::Product p = one(w.o, mxa_);
+                p.dst = out, p.ld_dst = E;
+                mx::run(p, st);
+            } else if (w.stq_o.blob) {
+                stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
+            } else {
+                fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+                fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
+            }
+            add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
+            if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
+                stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
+                mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
+                mx::Product gu = one(w.gate_up, mxa_);
+                gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
+                mx::run(gu, st);
+                mx::quantize_f16(h16_, rows, F, F, mxh_, st);
+                mx::Product dn = one(w.down, mxh_);
+                dn.dst = mlp_, dn.ld_dst = E;
+                mx::run(dn, st);
+            } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+                stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
+                                    g.rms_eps, mlp_, E, rows, stq_, st);
+            } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
+                fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+                fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+                fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+            } else {
+                throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
+            }
+            FfnEnd fe;
+            fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+            const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
+            if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+            ffn_end(fe, rows, E, st);
+            if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
         }
-        add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
-        if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
-            stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
-            mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product gu = one(w.gate_up, mxa_);
-            gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
-            mx::run(gu, st);
-            mx::quantize_f16(h16_, rows, F, F, mxh_, st);
-            mx::Product dn = one(w.down, mxh_);
-            dn.dst = mlp_, dn.ld_dst = E;
-            mx::run(dn, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
-                                g.rms_eps, mlp_, E, rows, stq_, st);
-        } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
-            fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
-            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
-        } else {
-            throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
-        }
-        FfnEnd fe;
-        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-        const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
-        if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
-        ffn_end(fe, rows, E, st);
-        if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
-        for (int j = 0; j < kTaps; ++j)
+        for (int j = 0; taps && j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }

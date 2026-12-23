@@ -14,6 +14,13 @@ namespace basalt::models::museglimmer::stq_detail {
 
 constexpr int kDecodeWarps = 4;
 
+// Each group of four lanes writes four token pairs for one row.
+// XOR the two bits that select the pair into the row's
+// high bits: both fragment stores and full 32-row reduction loads use all banks.
+__device__ __forceinline__ int partial_col(int token, int row) {
+    return row ^ ((token & 6) << 2);
+}
+
 /// Cached SM count of the current CUDA device (lock-free, safe inside CUDA Graph capture).
 inline int current_device_sm_count() {
     static std::atomic<int> cache[32]{};
@@ -53,5 +60,25 @@ struct PairParams {
 
 /// Launches the T = 9..64 weight-stationary dense STQ decode kernels (implemented in stq_dense_ws.cu).
 void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st);
+
+/// Cached max shared memory per SM of the current CUDA device (lock-free, safe inside CUDA Graph capture).
+inline int current_device_smem_per_sm() {
+    static std::atomic<int> cache[32]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) return 102400;
+    int smem = cache[dev].load(std::memory_order_relaxed);
+    if (smem > 0) return smem;
+    if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess || smem <= 0)
+        smem = 102400;
+    cache[dev].store(smem, std::memory_order_relaxed);
+    return smem;
+}
+
+/// Returns true if (gate_n, up_n) has a double-static specialized kernel for (rows=19968, K=6656).
+bool has_spec_gate_up_pair(int ng, int nu);
+
+/// Specialized constant-dimension weight-stationary dispatcher for Muse Glimmer shapes (returns true if handled).
+bool launch_dense_ws_spec(const DenseRowsArgs& a, cudaStream_t st);
+
 
 }  // namespace basalt::models::museglimmer::stq_detail

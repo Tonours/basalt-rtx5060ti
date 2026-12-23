@@ -265,7 +265,7 @@ __device__ __forceinline__ void pack_row_mxfp8(uint32_t h0, uint32_t h1, uint32_
         (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(f2.x * inv, f2.y * inv), __NV_SATFINITE, __NV_E4M3);
     *reinterpret_cast<uint16_t*>(dst32 + 24 + 2 * tig) =
         (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(f3.x * inv, f3.y * inv), __NV_SATFINITE, __NV_E4M3);
-    if (tig == 0) sb_out = sb;
+    if (tig == 0) sb_out = amax > 0.0f ? (uint8_t) (sb + 12u) : 0u;
 }
 
 template<class Policy>

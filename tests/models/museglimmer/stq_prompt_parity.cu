@@ -8,6 +8,7 @@
 //   - optional --bench microbenchmark (M = 64, 512, 2048, TFLOP/s)
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
 
 #include <cuda_runtime.h>
@@ -280,6 +281,124 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
     cudaFree(d_y);
 }
 
+
+void test_prompt_fused_layer(const mg::StqPromptScratch& sc, cudaStream_t st) {
+    // Compare fused NVFP4 layer (prep_in + gemm_prepped + gemm_residual + mlp_residual)
+    // against unfused NVFP4 (stq_rms_norm_f32 + gemm + add_norm + norm_mlp + ffn_end) at
+    // both unaligned (M=77) and tile-aligned (M=256) batch sizes.
+    const int64_t E = 512, QG = 512, OK = 256, F = 1024;
+    HostStqMat qgkv, o, gate, up, down;
+    qgkv.fill_random(QG, E, 48, 7101);
+    o.fill_random(E, OK, 48, 7102);
+    gate.fill_random(F, E, 48, 7103);
+    up.fill_random(F, E, 48, 7104);
+    down.fill_random(E, F, 48, 7105);
+    qgkv.upload(); o.upload(); gate.upload(); up.upload(); down.upload();
+
+    const mg::StqPromptMode prev = mg::stq_prompt_mode();
+    mg::stq_set_prompt_mode(mg::StqPromptMode::Nvfp4All);
+
+    for (int M : {77, 256}) {
+        if (!mg::stq_prompt_fuses(qgkv.dev(), o.dev(), gate.dev(), up.dev(), down.dev(), M, sc)) {
+            std::printf("FAIL: fused_layer M=%d: stq_prompt_fuses returned false\n", M);
+            ++g_failures;
+            continue;
+        }
+        std::mt19937 rng(8100 + M);
+        std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+        std::uniform_real_distribution<float> wdist(0.7f, 1.3f);
+        std::vector<float> h_x((size_t) M * E), h_att((size_t) M * OK);
+        std::vector<float> h_an(E), h_pa(E), h_fn(E), h_pf(E), h_na(E);
+        for (float& v : h_x) v = dist(rng);
+        for (float& v : h_att) v = dist(rng);
+        for (int i = 0; i < E; ++i) {
+            h_an[i] = wdist(rng); h_pa[i] = wdist(rng);
+            h_fn[i] = wdist(rng); h_pf[i] = wdist(rng); h_na[i] = wdist(rng);
+        }
+
+        float *d_x_ref = nullptr, *d_x_fus = nullptr, *d_att = nullptr;
+        float *d_qg_ref = nullptr, *d_qg_fus = nullptr, *d_tmp = nullptr, *d_mlp = nullptr;
+        float *d_xn_ref = nullptr, *d_xn_fus = nullptr;
+        float *d_an = nullptr, *d_pa = nullptr, *d_fn = nullptr, *d_pf = nullptr, *d_na = nullptr;
+        need_cuda(cudaMalloc(&d_x_ref, h_x.size() * 4), "x_ref");
+        need_cuda(cudaMalloc(&d_x_fus, h_x.size() * 4), "x_fus");
+        need_cuda(cudaMalloc(&d_att, h_att.size() * 4), "att");
+        need_cuda(cudaMalloc(&d_qg_ref, (size_t) M * QG * 4), "qg_ref");
+        need_cuda(cudaMalloc(&d_qg_fus, (size_t) M * QG * 4), "qg_fus");
+        need_cuda(cudaMalloc(&d_tmp, (size_t) M * E * 4), "tmp");
+        need_cuda(cudaMalloc(&d_mlp, (size_t) M * E * 4), "mlp");
+        need_cuda(cudaMalloc(&d_xn_ref, (size_t) M * E * 4), "xn_ref");
+        need_cuda(cudaMalloc(&d_xn_fus, (size_t) M * E * 4), "xn_fus");
+        need_cuda(cudaMalloc(&d_an, (size_t) E * 4), "an");
+        need_cuda(cudaMalloc(&d_pa, (size_t) E * 4), "pa");
+        need_cuda(cudaMalloc(&d_fn, (size_t) E * 4), "fn");
+        need_cuda(cudaMalloc(&d_pf, (size_t) E * 4), "pf");
+        need_cuda(cudaMalloc(&d_na, (size_t) E * 4), "na");
+        need_cuda(cudaMemcpy(d_x_ref, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice), "cp x_ref");
+        need_cuda(cudaMemcpy(d_x_fus, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice), "cp x_fus");
+        need_cuda(cudaMemcpy(d_att, h_att.data(), h_att.size() * 4, cudaMemcpyHostToDevice), "cp att");
+        need_cuda(cudaMemcpy(d_an, h_an.data(), (size_t) E * 4, cudaMemcpyHostToDevice), "cp an");
+        need_cuda(cudaMemcpy(d_pa, h_pa.data(), (size_t) E * 4, cudaMemcpyHostToDevice), "cp pa");
+        need_cuda(cudaMemcpy(d_fn, h_fn.data(), (size_t) E * 4, cudaMemcpyHostToDevice), "cp fn");
+        need_cuda(cudaMemcpy(d_pf, h_pf.data(), (size_t) E * 4, cudaMemcpyHostToDevice), "cp pf");
+        need_cuda(cudaMemcpy(d_na, h_na.data(), (size_t) E * 4, cudaMemcpyHostToDevice), "cp na");
+
+        const float eps = 1e-6f;
+        // Unfused reference
+        mg::stq_rms_norm_f32(d_x_ref, d_an, eps, M, (int) E, d_tmp, st);
+        mg::stq_prompt_gemm(qgkv.dev(), d_tmp, false, d_qg_ref, QG, M, sc, st);
+        mg::stq_prompt_gemm(o.dev(), d_att, false, d_tmp, E, M, sc, st);
+        mg::add_norm(d_x_ref, d_tmp, d_pa, eps, M, (int) E, st);
+        mg::stq_prompt_norm_mlp(gate.dev(), up.dev(), down.dev(), d_x_ref, d_fn, eps, d_mlp, E, M, sc, st);
+        mg::FfnEnd fe{};
+        fe.x = d_x_ref; fe.mlp = d_mlp; fe.n_post = d_pf; fe.eps_post = eps; fe.eps = eps;
+        fe.next_w = d_na; fe.xn = d_xn_ref;
+        mg::ffn_end(fe, M, (int) E, st);
+
+        // Fused NVFP4 path
+        mg::stq_prompt_prep_in(qgkv.dev(), d_x_fus, d_an, eps, M, sc, st);
+        mg::stq_prompt_gemm_prepped(qgkv.dev(), d_qg_fus, QG, M, sc, st);
+        mg::StqPromptResidual res_o{};
+        res_o.x = d_x_fus; res_o.post_w = d_pa; res_o.post_eps = eps;
+        res_o.next_w = d_fn; res_o.next_eps = eps;
+        res_o.next_suh0 = gate.dev().suh; res_o.next_suh1 = up.dev().suh;
+        mg::stq_prompt_gemm_residual(o.dev(), d_att, res_o, M, sc, st);
+        mg::StqPromptResidual res_mlp{};
+        res_mlp.x = d_x_fus; res_mlp.post_w = d_pf; res_mlp.post_eps = eps;
+        res_mlp.next_w = d_na; res_mlp.next_eps = eps; res_mlp.next_xn = d_xn_fus;
+        mg::stq_prompt_mlp_residual(gate.dev(), up.dev(), down.dev(), res_mlp, M, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync fused");
+
+        auto check_rel = [&](const char* tag, const float* d_a, const float* d_b, size_t n, double tol) {
+            std::vector<float> a(n), b(n);
+            need_cuda(cudaMemcpy(a.data(), d_a, n * 4, cudaMemcpyDeviceToHost), "cp a");
+            need_cuda(cudaMemcpy(b.data(), d_b, n * 4, cudaMemcpyDeviceToHost), "cp b");
+            double err2 = 0.0, ref2 = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const double d = (double) a[i] - (double) b[i];
+                err2 += d * d;
+                ref2 += (double) a[i] * (double) a[i];
+            }
+            const double rel = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+            if (!(rel <= tol)) {
+                std::printf("FAIL: fused_layer M=%d %s rel=%.6f > %.6f\n", M, tag, rel, tol);
+                ++g_failures;
+            } else {
+                std::printf("ok:   fused_layer M=%d %s rel=%.6f\n", M, tag, rel);
+            }
+        };
+        check_rel("qgkv", d_qg_ref, d_qg_fus, (size_t) M * QG, 1e-4);
+        check_rel("x   ", d_x_ref, d_x_fus, (size_t) M * E, 5e-3);
+        check_rel("xn  ", d_xn_ref, d_xn_fus, (size_t) M * E, 5e-3);
+
+        cudaFree(d_x_ref); cudaFree(d_x_fus); cudaFree(d_att);
+        cudaFree(d_qg_ref); cudaFree(d_qg_fus); cudaFree(d_tmp); cudaFree(d_mlp);
+        cudaFree(d_xn_ref); cudaFree(d_xn_fus);
+        cudaFree(d_an); cudaFree(d_pa); cudaFree(d_fn); cudaFree(d_pf); cudaFree(d_na);
+    }
+    mg::stq_set_prompt_mode(prev);
+}
+
 void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
     std::printf("\n=== Dense STQ PAIR1 Prompt GEMM Microbenchmark (FP16->FP32 vs FP16->FP16 vs MXFP8 mxf8f6f4) ===\n");
     struct Case {
@@ -293,8 +412,8 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
         {"ffn_down  6656x19968", 6656, 19968},
     };
     const int Ms[] = {64, 512, 2048};
-    const mg::StqPromptMode modes[] = {mg::StqPromptMode::Fp16, mg::StqPromptMode::Hybrid, mg::StqPromptMode::Mxfp8All};
-    const char* mnames[] = {"fp16->f32", "fp16->f16", "mxfp8    "};
+    const mg::StqPromptMode modes[] = {mg::StqPromptMode::Fp16, mg::StqPromptMode::Hybrid, mg::StqPromptMode::Mxfp8All, mg::StqPromptMode::Nvfp4All};
+    const char* mnames[] = {"fp16->f32", "fp16->f16", "mxfp8    ", "nvfp4    "};
     float *d_x = nullptr, *d_y = nullptr;
     need_cuda(cudaMalloc(&d_x, (size_t) 2048 * 19968 * 4), "bench x");
     need_cuda(cudaMalloc(&d_y, (size_t) 2048 * 19968 * 4), "bench y");
@@ -311,7 +430,7 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
         std::printf("\n%s (n=48 / 3.0 bpw):\n", c.name);
         for (int M : Ms) {
             std::printf("  M=%4d:", M);
-            for (int mi = 0; mi < 3; ++mi) {
+            for (int mi = 0; mi < 4; ++mi) {
                 mg::stq_set_prompt_mode(modes[mi]);
                 for (int w = 0; w < 3; ++w) mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, c.rows, M, sc, st);
                 need_cuda(cudaStreamSynchronize(st), "warm");
@@ -366,6 +485,13 @@ int main(int argc, char** argv) {
     test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
+    // The W4A4 path rounds both operands to E2M1 per 16 values. Its error
+    // budget against unquantized FP64 includes three projections for the MLP.
+    // The row, chunk and fused-normalization gates remain the same.
+    test_all_rates(sc, st, mg::StqPromptMode::Nvfp4All, "nvfp4", 0.20);
+    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Nvfp4All, "nvfp4", 0.20);
+    test_prompt_mlp(sc, st, mg::StqPromptMode::Nvfp4All, "nvfp4", 0.35);
+    test_prompt_fused_layer(sc, st);
     if (bench) run_bench(sc, st);
 
     cudaFree(sc_buf);

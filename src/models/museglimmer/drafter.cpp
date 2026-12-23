@@ -108,14 +108,20 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
             p.product(w.layers[(size_t) l].v, v, kd, a, n, s);
         }
     };
+    if (rows <= 0) return;
+    // Clamp commit to the drafter ring capacity so chunk rows (up to kChunk = 2304) never collide on wrapped cells.
+    const int skip = rows > ds.cells ? rows - ds.cells : 0;
+    const int keep = rows - skip;
+    const int64_t p0 = pos0 + skip;
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
     Ops ops{*this, w, kd, st};
-    upload_positions(cpos_h_, cpos_, rows, pos0, st);
+    upload_positions(cpos_h_, cpos_, keep, p0, st);
     // The norm consumes the earlier sum before the context layers reuse its rows.
-    wg::norm_pack(earlier ? tmp_ : dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
-    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
-                                  ds.dv.data(), pos0, ds.cells, st);
-    note_commit(ds, pos0, rows);
+    wg::norm_pack((earlier ? tmp_ : dacc_) + (size_t) skip * (size_t) g.n_embd, w.hidden_norm, w.g.eps, g.n_embd, keep, dact_, nullptr, st);
+    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) keep * kd, cpos_, keep, ds.dk.data(),
+                                  ds.dv.data(), p0, ds.cells, st);
+    if (skip > 0) note_skip(ds, pos0, skip);
+    note_commit(ds, p0, keep);
 }
 
 void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s) {

@@ -26,15 +26,15 @@ namespace basalt::models::museglimmer {
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 2048;
+constexpr int kChunk = 2304;
 
 /// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
-    const bool nvfp4 = !pack.has_stq && !pack.mx8;   // an STQ or 8-bit pack keeps the block width
-    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 && !split
-               ? kLookupRows : kRows;
+    if (!(req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.mx8 && !split))
+        return kRows;
+    return pack.has_stq ? 2 * kRows : kLookupRows;
 }
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
@@ -132,7 +132,7 @@ public:
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
-    bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err, bool host = false);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
@@ -164,6 +164,8 @@ private:
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
     RopeTab rope_full_;
+    void* embd_host_ = nullptr;
+    uint64_t host_embd_bytes_ = 0;
     uint64_t weight_bytes_ = 0;
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;

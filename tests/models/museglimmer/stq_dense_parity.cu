@@ -508,6 +508,122 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
     cudaFree(d_pos);
 }
 
+// Regression test for fused add_norm_stq + stq_dense_mlp_prepped and ffn_end(stq_suh) + stq_dense_gemm_prepped:
+// parity vs unfused BF16 path, residual bitwise identity, and row-invariance across T=1, 16, 33.
+void test_glue_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+    constexpr int E = 6656, F = 4096, QG = 8704, T_MAX = 33;
+    HostStqMat mqg, mgate, mup, mdown;
+    mqg.fill_random(QG, E, 56, 7101);
+    mgate.fill_random(F, E, 48, 7102);
+    mup.fill_random(F, E, 48, 7103);
+    mdown.fill_random(E, F, 48, 7104);
+    mqg.upload();
+    mgate.upload();
+    mup.upload();
+    mdown.upload();
+
+    const std::vector<float> h_x0 = make_inputs(T_MAX, E, 7201);
+    const std::vector<float> h_y = make_inputs(T_MAX, E, 7202);
+    const std::vector<float> h_w = make_inputs(1, E, 7203);
+    const std::vector<float> h_wn = make_inputs(1, E, 7204);
+
+    float *d_x = nullptr, *d_y = nullptr, *d_w = nullptr, *d_wn = nullptr, *d_out = nullptr;
+    uint16_t* d_act = nullptr;
+    need_cuda(cudaMalloc(&d_x, h_x0.size() * 4), "g_x");
+    need_cuda(cudaMalloc(&d_y, h_y.size() * 4), "g_y");
+    need_cuda(cudaMalloc(&d_w, h_w.size() * 4), "g_w");
+    need_cuda(cudaMalloc(&d_wn, h_wn.size() * 4), "g_wn");
+    need_cuda(cudaMalloc(&d_out, (size_t) T_MAX * QG * 4), "g_out");
+    need_cuda(cudaMalloc(&d_act, h_x0.size() * 2), "g_act");
+    need_cuda(cudaMemcpy(d_y, h_y.data(), h_y.size() * 4, cudaMemcpyHostToDevice), "cp g_y");
+    need_cuda(cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice), "cp g_w");
+    need_cuda(cudaMemcpy(d_wn, h_wn.data(), h_wn.size() * 4, cudaMemcpyHostToDevice), "cp g_wn");
+
+    // 1. add_norm_stq + stq_dense_mlp_prepped vs add_norm_pack + stq_dense_mlp
+    auto run_mlp = [&](int T, bool fused, int row_off, std::vector<float>& x_after) {
+        need_cuda(cudaMemcpy(d_x, h_x0.data() + (size_t) row_off * E, (size_t) T * E * 4, cudaMemcpyHostToDevice), "cp x");
+        const float* y_in = d_y + (size_t) row_off * E;
+        if (fused) {
+            mg::add_norm_stq(d_x, y_in, d_w, 1e-8f, d_wn, 1e-5f, mgate.d_suh, mup.d_suh, sc.act_hi, sc.act_inv, T, E, st);
+            mg::stq_dense_mlp_prepped(mgate.dev(), mup.dev(), mdown.dev(), d_out, E, T, sc, st);
+        } else {
+            mg::add_norm_pack(d_x, y_in, d_w, 1e-8f, d_wn, 1e-5f, d_act, T, E, st);
+            mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_act, true, d_out, E, T, sc, st);
+        }
+        need_cuda(cudaStreamSynchronize(st), "sync mlp");
+        x_after.resize((size_t) T * E);
+        std::vector<float> out((size_t) T * E);
+        need_cuda(cudaMemcpy(x_after.data(), d_x, x_after.size() * 4, cudaMemcpyDeviceToHost), "cp xa");
+        need_cuda(cudaMemcpy(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost), "cp out");
+        return out;
+    };
+    std::vector<float> xa_ref, xa_fus, xa_tmp;
+    const std::vector<float> mlp_ref = run_mlp(T_MAX, false, 0, xa_ref);
+    const std::vector<float> mlp_fus = run_mlp(T_MAX, true, 0, xa_fus);
+    const std::vector<float> mlp_16 = run_mlp(16, true, 0, xa_tmp);
+    check(std::memcmp(xa_ref.data(), xa_fus.data(), xa_ref.size() * 4) == 0,
+          "add_norm_stq residual x bitwise identical to add_norm_pack");
+    const ErrorStats es_mlp = compare_vecs(mlp_fus.data(), mlp_ref.data(), mlp_ref.size());
+    check(es_mlp.agg_rel < 4.0e-3,
+          "add_norm_stq+stq_dense_mlp_prepped parity vs unfused BF16 at T=33 (agg_rel=" + std::to_string(es_mlp.agg_rel) + ")");
+    bool mlp_bit = std::memcmp(mlp_16.data(), mlp_fus.data(), (size_t) 16 * E * 4) == 0;
+    for (int t = 0; t < T_MAX && mlp_bit; ++t) {
+        const std::vector<float> solo = run_mlp(1, true, t, xa_tmp);
+        if (std::memcmp(solo.data(), mlp_fus.data() + (size_t) t * E, (size_t) E * 4) != 0) mlp_bit = false;
+    }
+    check(mlp_bit, "add_norm_stq+stq_dense_mlp_prepped bitwise row identity across T=1, 16, 33");
+
+    // 2. ffn_end(stq_suh) + stq_dense_gemm_prepped vs ffn_end(act) + stq_dense_gemm
+    auto run_ffn = [&](int T, bool fused, int row_off, std::vector<float>& x_after) {
+        need_cuda(cudaMemcpy(d_x, h_x0.data() + (size_t) row_off * E, (size_t) T * E * 4, cudaMemcpyHostToDevice), "cp x");
+        mg::FfnEnd fe;
+        fe.x = d_x;
+        fe.mlp = d_y + (size_t) row_off * E;
+        fe.n_post = d_w;
+        fe.eps_post = 1e-8f;
+        fe.eps = 1e-5f;
+        fe.next_w = d_wn;
+        if (fused) {
+            fe.stq_suh = mqg.d_suh;
+            fe.stq_hi = sc.act_hi;
+            fe.stq_inv = sc.act_inv;
+            mg::ffn_end(fe, T, E, st);
+            mg::stq_dense_gemm_prepped(mqg.dev(), d_out, QG, T, sc, st);
+        } else {
+            fe.act = d_act;
+            mg::ffn_end(fe, T, E, st);
+            mg::stq_dense_gemm(mqg.dev(), d_act, true, d_out, QG, T, sc, st);
+        }
+        need_cuda(cudaStreamSynchronize(st), "sync ffn");
+        x_after.resize((size_t) T * E);
+        std::vector<float> out((size_t) T * QG);
+        need_cuda(cudaMemcpy(x_after.data(), d_x, x_after.size() * 4, cudaMemcpyDeviceToHost), "cp xa");
+        need_cuda(cudaMemcpy(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost), "cp out");
+        return out;
+    };
+    const std::vector<float> ffn_ref = run_ffn(T_MAX, false, 0, xa_ref);
+    const std::vector<float> ffn_fus = run_ffn(T_MAX, true, 0, xa_fus);
+    const std::vector<float> ffn_16 = run_ffn(16, true, 0, xa_tmp);
+    check(std::memcmp(xa_ref.data(), xa_fus.data(), xa_ref.size() * 4) == 0,
+          "ffn_end(stq_suh) residual x bitwise identical to ffn_end(act)");
+    const ErrorStats es_ffn = compare_vecs(ffn_fus.data(), ffn_ref.data(), ffn_ref.size());
+    check(es_ffn.agg_rel < 4.0e-3,
+          "ffn_end(stq_suh)+stq_dense_gemm_prepped parity vs unfused BF16 at T=33 (agg_rel=" + std::to_string(es_ffn.agg_rel) + ")");
+    bool ffn_bit = std::memcmp(ffn_16.data(), ffn_fus.data(), (size_t) 16 * QG * 4) == 0;
+    for (int t = 0; t < T_MAX && ffn_bit; ++t) {
+        const std::vector<float> solo = run_ffn(1, true, t, xa_tmp);
+        if (std::memcmp(solo.data(), ffn_fus.data() + (size_t) t * QG, (size_t) QG * 4) != 0) ffn_bit = false;
+    }
+    check(ffn_bit, "ffn_end(stq_suh)+stq_dense_gemm_prepped bitwise row identity across T=1, 16, 33");
+
+    cudaFree(d_x);
+    cudaFree(d_y);
+    cudaFree(d_w);
+    cudaFree(d_wn);
+    cudaFree(d_out);
+    cudaFree(d_act);
+}
+
 void run_bench(const mg::StqDecodeScratch& sc, cudaStream_t st) {
     std::printf("\n=== Dense STQ PAIR1 Decode Microbenchmark (vs NVFP4 wgemm) ===\n");
     struct Case {
@@ -634,6 +750,7 @@ int main(int argc, char** argv) {
     test_swiglu_mlp_and_graph(sc, st);
     test_mixed_rate_mlp(sc, st);
     test_attn_merge_stq_fusion(sc, st);
+    test_glue_stq_fusion(sc, st);
     if (bench) run_bench(sc, st);
 
     cudaFree(sc_buf);

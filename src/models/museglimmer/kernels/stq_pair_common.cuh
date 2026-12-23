@@ -50,6 +50,10 @@ __host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
 }
 __host__ __device__ constexpr int pair_step_end(int n, int t) { return ((t + 1) * n) >> 4; }
 
+// Returns raw PAIR1 weights scaled by 2^-12 (note: ~17-18% of raw weights are FP16 subnormals, which
+// sm_120 .f16 MMA preserves; CPU FP64 parity tests guard this behavior against future GPU/driver changes).
+// Callers absorb the exact power-of-2 factor 2^12 (4096) into activation packing or dequant scales,
+// eliminating 32 HMUL2 instructions per K-block across every decode and prompt kernel.
 __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
     const uint32_t h0 = product & mask0;
@@ -57,8 +61,18 @@ __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, u
     const uint32_t lo = __byte_perm(h0, h1, 0x5410);
     const uint32_t hi = __byte_perm(h0, h1, 0x7632);
     const __half2 sum = __hadd2(*(const __half2*) &lo, *(const __half2*) &hi);
-    const __half2 scale = __halves2half2(__ushort_as_half(0x6c00u), __ushort_as_half(0x6c00u));
-    const __half2 w = __hmul2(sum, scale);
+    return *(const uint32_t*) &sum;
+}
+
+// Bit-identical decode variant with one fewer byte permute for WS decode kernels (verified over all 21 x 65536 states).
+__device__ __forceinline__ uint32_t pair_bits_rot3_light(uint32_t cw, uint32_t mult, uint32_t mask0,
+                                                         uint32_t mask1_rot3) {
+    const uint32_t product = cw * mult;
+    const uint32_t h0 = product & mask0;
+    const uint32_t h1 = __funnelshift_l(product, product, 3) & mask1_rot3;
+    const __half2 a = *(const __half2*) &h0;
+    const __half2 b = *(const __half2*) &h1;
+    const __half2 w = __halves2half2(__hadd(a.x, a.y), __hadd(b.x, b.y));
     return *(const uint32_t*) &w;
 }
 
@@ -71,8 +85,8 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // 2x GeForce sm_120 rate FP16-accumulate MMA (used for per-128-K-block partial sums folded into FP32 outer accum).
 __device__ __forceinline__ void mma16816_f16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-                 : "+r"(d[0]), "+r"(d[1])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        : "+r"(d[0]), "+r"(d[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
 // Fold one FP16 pair-accumulated 16x8 block into FP32 outer accumulators with identical rounding order in every
@@ -131,6 +145,7 @@ struct StaticPairWin {
         if (o == 16) return v >> 16;
         return (v >> o) & 0xffffu;
     }
+    template<bool kLight = false>
     __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t (&a)[4]) const {
         constexpr PairRow p = pair_row(N);
         constexpr uint32_t m1 = pair_mask1_rot3(p);
@@ -149,10 +164,17 @@ struct StaticPairWin {
             st5 = ext16(v1, pair_step_end(N, 7) - pair_step_end(N, 5));
             st7 = v1 & 0xffffu;
         }
-        a[0] = pair_bits_rot3(st1, p.mult, p.mask0, m1);
-        a[1] = pair_bits_rot3(st5, p.mult, p.mask0, m1);
-        a[2] = pair_bits_rot3(st3, p.mult, p.mask0, m1);
-        a[3] = pair_bits_rot3(st7, p.mult, p.mask0, m1);
+        if constexpr (kLight) {
+            a[0] = pair_bits_rot3_light(st1, p.mult, p.mask0, m1);
+            a[1] = pair_bits_rot3_light(st5, p.mult, p.mask0, m1);
+            a[2] = pair_bits_rot3_light(st3, p.mult, p.mask0, m1);
+            a[3] = pair_bits_rot3_light(st7, p.mult, p.mask0, m1);
+        } else {
+            a[0] = pair_bits_rot3(st1, p.mult, p.mask0, m1);
+            a[1] = pair_bits_rot3(st5, p.mult, p.mask0, m1);
+            a[2] = pair_bits_rot3(st3, p.mult, p.mask0, m1);
+            a[3] = pair_bits_rot3(st7, p.mult, p.mask0, m1);
+        }
     }
 };
 
@@ -216,14 +238,15 @@ __device__ __forceinline__ float fwht128(float v, float* sm, int i) {
         const float o = __shfl_xor_sync(0xffffffffu, v, len);
         v = (i & len) ? o - v : v + o;
     }
-#pragma unroll
-    for (int len = 32; len < kHad; len <<= 1) {
-        sm[i] = v;
-        __syncthreads();
-        const float o = sm[i ^ len];
-        v = (i & len) ? o - v : v + o;
-        __syncthreads();
-    }
+    // Read the three partners once. Rebuild the other half's distance-32 butterfly
+    // locally so both final stages use one shared exchange, in the same arithmetic order.
+    sm[i] = v;
+    __syncthreads();
+    const float a = sm[i ^ 32], b = sm[i ^ 64], c = sm[i ^ 96];
+    __syncthreads();  // the next transform may reuse sm
+    const float here = (i & 32) ? a - v : v + a;
+    const float there = (i & 32) ? c - b : b + c;
+    v = (i & 64) ? there - here : here + there;
     return v * 0.08838834764831845f;
 }
 
@@ -237,26 +260,29 @@ __device__ __forceinline__ int frag_pos(int i) {
 // layout hi[((m * (n/16) + kt) * T + t) * 16 + frag_pos16] and inv[(m * (n/128) + blk) * T + t] so every warp's
 // 8-token LDG.E.64 reads 2 contiguous 128-byte cache lines instead of 8 scattered rows.
 __device__ __forceinline__ void split128_hi(float v, float* smax, __half* hi, float* inv,
-                                            int m, int t, int T, int n, int blk, unsigned tx) {
+                                            int m, int t, int T, int n, int blk, unsigned tx,
+                                            bool active = true) {
     const int warp = tx >> 5, lane = tx & 31;
-    float mx = fabsf(v);
+    float mx = active ? fabsf(v) : 0.f;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     if (lane == 0) smax[warp] = mx;
     __syncthreads();
     const float amax = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
+    __syncthreads();
+    if (!active) return;
     const bool live = amax >= 0x1p-100f;
-    const int ex = live ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
     // Scale amax to <= 2^6 = 64 so a 128-element partial dot product with PAIR1 weights (|w| <= 4) is bounded by
     // 32768 < 65504 (overflow-proof for FP16-accumulate MMA) while retaining 20 binary orders of normal FP16 range.
-    const float s = live ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
+    const float s = live ? __uint_as_float((uint32_t) (127 + 15 - ((int) ((__float_as_uint(amax) >> 23) & 0xff) - 126)) << 23) : 0.f;
+    const int ex = live ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
     const size_t kt = (size_t) blk * 8u + (size_t) (tx >> 4);
     const size_t p = (((size_t) m * (size_t) (n >> 4) + kt) * (size_t) T + (size_t) t) * 16u +
                      (size_t) frag_pos((int) (tx & 15u));
     hi[p] = __float2half_rn(v * s);
     if (tx == 0) {
         inv[((size_t) m * (size_t) (n / kHad) + (size_t) blk) * (size_t) T + (size_t) t] =
-            live ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 0.f;
+            live ? __uint_as_float((uint32_t) (127 + ex - 3) << 23) : 0.f;
     }
 }
 
@@ -276,7 +302,7 @@ __device__ __forceinline__ void split128_hi_t(float v, float* smax, __half* hi, 
     // Scale amax to <= 2^6 = 64 so a 128-element partial dot product with PAIR1 weights (|w| <= 4) is bounded by
     // 32768 < 65504 (overflow-proof for FP16-accumulate MMA) while retaining 20 binary orders of normal FP16 range.
     const int ex = live ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
-    const float s = live ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
+    const float s = live ? __uint_as_float((uint32_t) (127 + 15 - ex) << 23) : 0.f;
     const __half h = __float2half_rn(v * s);
     const size_t row = (size_t) mat * (size_t) M + (size_t) t;
     const size_t p = row * (size_t) n + (size_t) blk * kHad + frag_pos((int) tx);
@@ -284,7 +310,57 @@ __device__ __forceinline__ void split128_hi_t(float v, float* smax, __half* hi, 
     if (tx == 0) {
         const size_t nb = (size_t) (n / kHad);
         inv[((size_t) mat * nb + (size_t) blk) * (size_t) M + (size_t) t] =
-            live ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 0.f;
+            live ? __uint_as_float((uint32_t) (127 + ex - 3) << 23) : 0.f;
+    }
+}
+
+
+// Warp-level 128-point Sylvester-Hadamard transform (bit-identical to fwht128):
+// each lane holds 4 contiguous elements [4*lane .. 4*lane+3], zero SMEM, zero __syncthreads().
+__device__ __forceinline__ float4 fwht128warp(float4 v, int lane) {
+    const float a = v.x + v.y, c = v.x - v.y;
+    const float d = v.z + v.w, e = v.z - v.w;
+    float f[4] = {a + d, c + e, a - d, c - e};
+#pragma unroll
+    for (int h = 1; h <= 16; h <<= 1) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float z = __shfl_xor_sync(0xffffffffu, f[q], h);
+            f[q] = (lane & h) ? (z - f[q]) : (f[q] + z);
+        }
+    }
+    return make_float4(f[0] * 0.08838834764831845f, f[1] * 0.08838834764831845f,
+                       f[2] * 0.08838834764831845f, f[3] * 0.08838834764831845f);
+}
+
+// Warp-level suh multiply + 128-point Hadamard + power-of-two FP16 block scaling (bit-identical to fwht128 + split128_hi).
+__device__ __forceinline__ void pack128warp(float4 v, const uint16_t* __restrict__ suh,
+                                            __half* __restrict__ hi, float* __restrict__ inv,
+                                            int m, int row, int T, int width, int b, int lane) {
+    const uint2 raw_s = *reinterpret_cast<const uint2*>(suh + b * kHad + 4 * lane);
+    const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&raw_s.x));
+    const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(&raw_s.y));
+    // Explicit __fmul_rn prevents FMA contraction with the first butterfly add/sub, guaranteeing bit-identity.
+    const float4 scaled = make_float4(__fmul_rn(v.x, s0.x), __fmul_rn(v.y, s0.y),
+                                      __fmul_rn(v.z, s1.x), __fmul_rn(v.w, s1.y));
+    const float4 hv = fwht128warp(scaled, lane);
+    const float mx = fmaxf(fmaxf(fabsf(hv.x), fabsf(hv.y)), fmaxf(fabsf(hv.z), fabsf(hv.w)));
+    const float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(mx)));
+    const bool live = amax >= 0x1p-100f;
+    const int ex = live ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
+    const float sc = live ? __uint_as_float((uint32_t) (127 + 15 - ex) << 23) : 0.f;
+    const __half2 h01 = __halves2half2(__float2half_rn(hv.x * sc), __float2half_rn(hv.y * sc));
+    const __half2 h23 = __halves2half2(__float2half_rn(hv.z * sc), __float2half_rn(hv.w * sc));
+    const unsigned p0 = *reinterpret_cast<const unsigned*>(&h01);
+    const unsigned q0 = *reinterpret_cast<const unsigned*>(&h23);
+    const unsigned z0 = __shfl_xor_sync(0xffffffffu, (lane & 2) ? p0 : q0, 2);
+    const int slot = ((lane & 1) << 1) | ((lane >> 1) & 1);
+    const size_t kt = (size_t) m * (size_t) (width >> 4) + (size_t) b * 8u + (size_t) (lane >> 2);
+    reinterpret_cast<uint2*>(hi)[(kt * (size_t) T + (size_t) row) * 4u + (size_t) slot] =
+        (lane & 2) ? make_uint2(z0, q0) : make_uint2(p0, z0);
+    if (lane == 0) {
+        inv[((size_t) m * (size_t) (width / kHad) + (size_t) b) * (size_t) T + (size_t) row] =
+            live ? __uint_as_float((uint32_t) (127 + ex - 3) << 23) : 0.f;
     }
 }
 

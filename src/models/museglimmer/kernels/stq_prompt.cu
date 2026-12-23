@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -28,7 +30,7 @@ void check_cuda(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
-std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
+std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Nvfp4All)};
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 
@@ -142,12 +144,12 @@ __global__ void __launch_bounds__(kNormThreads) stq_prompt_norm_fp16_in_kernel(
                 const float amax = fmaxf(fmaxf(smax[grp][0], smax[grp][1]), fmaxf(smax[grp][2], smax[grp][3]));
                 const bool nz = amax >= 0x1p-100f;
                 const int ex = nz ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
-                const float s = nz ? __uint_as_float((uint32_t) (127 + 6 - ex) << 23) : 0.f;
+                const float s = nz ? __uint_as_float((uint32_t) (127 + 15 - ex) << 23) : 0.f;
                 const size_t row = (size_t) m * (size_t) M + (size_t) t;
                 hi[row * (size_t) K + (size_t) blk * kHad + frag_pos(i128)] = __float2half_rn(vh * s);
                 if (i128 == 0) {
                     inv[((size_t) m * (size_t) nb + (size_t) blk) * (size_t) M + (size_t) t] =
-                        nz ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 0.f;
+                        nz ? __uint_as_float((uint32_t) (127 + ex - 3) << 23) : 0.f;
                 }
             }
             __syncthreads();
@@ -520,6 +522,16 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
 }  // namespace
 
 StqPromptMode stq_prompt_mode() {
+    static std::atomic<bool> inited{false};
+    if (!inited.load(std::memory_order_acquire)) {
+        if (const char* env = std::getenv("BASALT_STQ_PROMPT_MODE")) {
+            if (std::strcmp(env, "nvfp4") == 0) g_prompt_mode.store((int) StqPromptMode::Nvfp4All, std::memory_order_release);
+            else if (std::strcmp(env, "mxfp8") == 0) g_prompt_mode.store((int) StqPromptMode::Mxfp8All, std::memory_order_release);
+            else if (std::strcmp(env, "fp16") == 0) g_prompt_mode.store((int) StqPromptMode::Fp16, std::memory_order_release);
+            else if (std::strcmp(env, "hybrid") == 0) g_prompt_mode.store((int) StqPromptMode::Hybrid, std::memory_order_release);
+        }
+        inited.store(true, std::memory_order_release);
+    }
     return static_cast<StqPromptMode>(g_prompt_mode.load(std::memory_order_acquire));
 }
 
@@ -540,6 +552,10 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
     validate_prompt_mat(m, M, sc);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const StqPromptMode mode = stq_prompt_mode();
+    if (mode == StqPromptMode::Nvfp4All) {
+        stq_prompt_nvfp4_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
+        return;
+    }
     if (mode == StqPromptMode::Mxfp8All) {
         stq_prompt_mxfp8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
         return;
@@ -583,6 +599,10 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || gate.K > sc.max_e || down.K > sc.max_f)
         throw std::invalid_argument("stq_prompt_mlp: gate/up/down shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (stq_prompt_mode() == StqPromptMode::Nvfp4All) {
+        stq_prompt_nvfp4_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
+        return;
+    }
     if (stq_prompt_mode() != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
         return;
@@ -606,6 +626,10 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
         gate.K > kNormHeld * kNormThreads)
         throw std::invalid_argument("stq_prompt_norm_mlp: shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (stq_prompt_mode() == StqPromptMode::Nvfp4All) {
+        stq_prompt_nvfp4_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
+        return;
+    }
     if (stq_prompt_mode() != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
         return;
@@ -616,6 +640,32 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);
     check_cuda("stq_prompt_norm_down_out");
+}
+
+bool stq_prompt_fuses(const StqDenseMat& qgkv, const StqDenseMat& o, const StqDenseMat& gate,
+                      const StqDenseMat& up, const StqDenseMat& down, int M, const StqPromptScratch& sc) {
+    if (stq_prompt_mode() != StqPromptMode::Nvfp4All) return false;
+    return stq_prompt_nvfp4_fuses(qgkv, o, gate, up, down, M, sc);
+}
+
+void stq_prompt_prep_in(const StqDenseMat& m, const float* x, const float* norm_w, float eps, int M,
+                        const StqPromptScratch& sc, void* stream) {
+    stq_prompt_nvfp4_prep_in(m, x, norm_w, eps, M, sc, static_cast<cudaStream_t>(stream));
+}
+
+void stq_prompt_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int M,
+                             const StqPromptScratch& sc, void* stream) {
+    stq_prompt_nvfp4_gemm_prepped(m, y, ld_y, M, sc, static_cast<cudaStream_t>(stream));
+}
+
+void stq_prompt_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
+                              const StqPromptScratch& sc, void* stream) {
+    stq_prompt_nvfp4_gemm_residual(m, x, res, M, sc, static_cast<cudaStream_t>(stream));
+}
+
+void stq_prompt_mlp_residual(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,
+                             const StqPromptResidual& res, int M, const StqPromptScratch& sc, void* stream) {
+    stq_prompt_nvfp4_mlp_residual(gate, up, down, res, M, sc, static_cast<cudaStream_t>(stream));
 }
 
 }  // namespace basalt::models::museglimmer

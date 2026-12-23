@@ -214,8 +214,14 @@ void add_norm(float* x, const float* y, const float* w, float eps, int rows, int
 /// by wgemm::norm_pack, in one kernel.
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
                    int width, void* stream);
+/// add_norm, then rms(x[r]) * w_next (eps_next) fused with STQ input Hadamard-128 + per-128-block FP16 scaling into
+/// `stq_hi`/`stq_inv` for one (`suh1 == nullptr`) or two (`suh0` = gate, `suh1` = up) matrices without a BF16 roundtrip.
+void add_norm_stq(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next,
+                  const uint16_t* suh0, const uint16_t* suh1, uint16_t* stq_hi, float* stq_inv, int rows,
+                  int width, void* stream);
 /// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `next_w`, then the next step's input
-/// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows into `xn`.
+/// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, as fp32 rows into `xn`, or fused STQ Hadamard+scale
+/// into `stq_hi`/`stq_inv` when `stq_suh` is non-null.
 struct FfnEnd {
     float* x = nullptr;
     const float* mlp = nullptr;
@@ -224,10 +230,14 @@ struct FfnEnd {
     const float* next_w = nullptr;
     void* act = nullptr;
     float* xn = nullptr;
+    const uint16_t* stq_suh = nullptr;
+    uint16_t* stq_hi = nullptr;
+    float* stq_inv = nullptr;
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
 /// into the logits (`n` apart).
+
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
 
 }  // namespace basalt::models::museglimmer

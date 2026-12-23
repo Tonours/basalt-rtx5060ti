@@ -51,13 +51,13 @@ struct DynWsPolicy {
 
 template<int T_MAX>
 union Ws4Smem {
-    uint32_t wsmem[kDecodeWarps][2][256];    // 8 KiB (live during the K-loop)
-    float part[2][kDecodeWarps][T_MAX][16];  // 8 KiB (ws16) or 16 KiB (ws32), live after the K-loop
+    uint32_t wsmem[2][256];   // 2 KiB per warp during the K-loop
+    float part[T_MAX][32];     // 2 or 4 KiB per warp after the K-loop
 };
 
 template<int G_MAX, int T_MAX, class Policy>
 __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, unsigned by, int warp, int lane,
-                                          Ws4Smem<T_MAX>& sm) {
+                                          Ws4Smem<T_MAX>* sm) {
     using LW = typename Policy::LW;
     const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
     const int tok0 = (G_MAX == 2) ? 0 : (int) by * T_MAX;
@@ -71,7 +71,7 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
 
     auto issue_half = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
-        uint4* dst4 = (uint4*) sm.wsmem[warp][stage];
+        uint4* dst4 = (uint4*) sm[warp].wsmem[stage];
         if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
         if constexpr (!Policy::kStatic || Policy::kN > 32) {
             if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
@@ -105,9 +105,9 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
-                const uint32_t* cur = sm.wsmem[warp][stage];
+                const uint32_t* cur = sm[warp].wsmem[stage];
                 const uint2* xh_i = hi_m + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
-#pragma unroll 1
+#pragma unroll (G_MAX == 2 ? 2 : 1)
                 for (int i = 0; i < 4; ++i) {
                     uint2 hv[G_MAX];
 #pragma unroll
@@ -141,45 +141,63 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     }
     // Signal dependents only after the K-loop: launching them earlier parks their blocks on SM slots while they wait.
     bk::pdl_launch_dependents();
-    __syncthreads();
+    // Each warp reuses only its own finished staging buffers (last iteration ends in syncwarp).
     const int n_tok = min(T_MAX, a.T - tok0);
 #pragma unroll
     for (int g = 0; g < G_MAX; ++g) {
         const int lc0 = 8 * g + 2 * tig, lc1 = lc0 + 1;
         if (lc0 < n_tok) {
-            sm.part[0][warp][lc0][gid] = rh0[g][0];
-            sm.part[0][warp][lc0][gid + 8] = rh0[g][2];
-            sm.part[1][warp][lc0][gid] = rh1[g][0];
-            sm.part[1][warp][lc0][gid + 8] = rh1[g][2];
+            sm[warp].part[lc0][partial_col(lc0, gid)] = rh0[g][0];
+            sm[warp].part[lc0][partial_col(lc0, gid + 8)] = rh0[g][2];
+            sm[warp].part[lc0][partial_col(lc0, gid + 16)] = rh1[g][0];
+            sm[warp].part[lc0][partial_col(lc0, gid + 24)] = rh1[g][2];
         }
         if (lc1 < n_tok) {
-            sm.part[0][warp][lc1][gid] = rh0[g][1];
-            sm.part[0][warp][lc1][gid + 8] = rh0[g][3];
-            sm.part[1][warp][lc1][gid] = rh1[g][1];
-            sm.part[1][warp][lc1][gid + 8] = rh1[g][3];
+            sm[warp].part[lc1][partial_col(lc1, gid)] = rh0[g][1];
+            sm[warp].part[lc1][partial_col(lc1, gid + 8)] = rh0[g][3];
+            sm[warp].part[lc1][partial_col(lc1, gid + 16)] = rh1[g][1];
+            sm[warp].part[lc1][partial_col(lc1, gid + 24)] = rh1[g][3];
         }
     }
     __syncthreads();
     float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
     for (int idx = (int) threadIdx.x; idx < 32 * n_tok; idx += 32 * kDecodeWarps) {
-        const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
-        float v = sm.part[s2][0][c][o16];
+        const int c = idx >> 5, o = idx & 31, col = partial_col(c, o);
+        float v = sm[0].part[c][col];
 #pragma unroll
-        for (int w = 1; w < kDecodeWarps; ++w) v += sm.part[s2][w][c][o16];
+        for (int w = 1; w < kDecodeWarps; ++w) v += sm[w].part[c][col];
         om[(size_t) (tok0 + c) * (size_t) a.rows + 32 * pb + o] = v;
     }
 }
 
 template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_ws16_kernel(DenseRowsArgs a) {
-    alignas(16) __shared__ Ws4Smem<16> sm;
+    alignas(16) __shared__ Ws4Smem<16> sm[kDecodeWarps];
     ws4_stage<2, 16, Policy>(a, blockIdx.x, 0u, threadIdx.x >> 5, threadIdx.x & 31, sm);
 }
 
 template<class Policy>
+__global__ void __launch_bounds__(32 * kDecodeWarps, 5) stq_dense_ws24_kernel(DenseRowsArgs a) {
+    alignas(16) __shared__ Ws4Smem<24> sm[kDecodeWarps];
+    ws4_stage<3, 24, Policy>(a, blockIdx.x, 0u, threadIdx.x >> 5, threadIdx.x & 31, sm);
+}
+
+template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws32_kernel(DenseRowsArgs a) {
-    alignas(16) __shared__ Ws4Smem<32> sm;
+    alignas(16) __shared__ Ws4Smem<32> sm[kDecodeWarps];
     ws4_stage<4, 32, Policy>(a, blockIdx.x, blockIdx.y, threadIdx.x >> 5, threadIdx.x & 31, sm);
+}
+
+template<class Policy>
+__global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws48_kernel(DenseRowsArgs a) {
+    alignas(16) __shared__ Ws4Smem<48> sm[kDecodeWarps];
+    ws4_stage<6, 48, Policy>(a, blockIdx.x, 0u, threadIdx.x >> 5, threadIdx.x & 31, sm);
+}
+
+template<class Policy>
+__global__ void __launch_bounds__(32 * kDecodeWarps, 3) stq_dense_ws64_kernel(DenseRowsArgs a) {
+    alignas(16) __shared__ Ws4Smem<64> sm[kDecodeWarps];
+    ws4_stage<8, 64, Policy>(a, blockIdx.x, 0u, threadIdx.x >> 5, threadIdx.x & 31, sm);
 }
 
 template<class Kernel>
@@ -201,10 +219,28 @@ struct LaunchWs16 {
         launch_ws_grid(stq_dense_ws16_kernel<Policy>, grd, blk, blk_per_sm, st, a);
     }
 };
+struct LaunchWs24 {
+    template<class Policy>
+    static void run(dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
+        launch_ws_grid(stq_dense_ws24_kernel<Policy>, grd, blk, blk_per_sm, st, a);
+    }
+};
 struct LaunchWs32 {
     template<class Policy>
     static void run(dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
         launch_ws_grid(stq_dense_ws32_kernel<Policy>, grd, blk, blk_per_sm, st, a);
+    }
+};
+struct LaunchWs48 {
+    template<class Policy>
+    static void run(dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
+        launch_ws_grid(stq_dense_ws48_kernel<Policy>, grd, blk, blk_per_sm, st, a);
+    }
+};
+struct LaunchWs64 {
+    template<class Policy>
+    static void run(dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
+        launch_ws_grid(stq_dense_ws64_kernel<Policy>, grd, blk, blk_per_sm, st, a);
     }
 };
 
@@ -218,6 +254,8 @@ void dispatch_ws(const DenseRowsArgs& a, dim3 grd, dim3 blk, int blk_per_sm, cud
         // Static rates: the hot 40..64 (the -v2 packs' 46..62 among them); every other rate runs dynamic.
         switch (a.n) {
             case 40: Launcher::template run<StaticWsPolicy<40>>(grd, blk, blk_per_sm, st, a); break;
+            case 42: Launcher::template run<StaticWsPolicy<42>>(grd, blk, blk_per_sm, st, a); break;
+            case 44: Launcher::template run<StaticWsPolicy<44>>(grd, blk, blk_per_sm, st, a); break;
             case 46: Launcher::template run<StaticWsPolicy<46>>(grd, blk, blk_per_sm, st, a); break;
             case 48: Launcher::template run<StaticWsPolicy<48>>(grd, blk, blk_per_sm, st, a); break;
             case 50: Launcher::template run<StaticWsPolicy<50>>(grd, blk, blk_per_sm, st, a); break;
@@ -243,9 +281,14 @@ void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st) {
     const dim3 blk(32 * kDecodeWarps);
     if (a.T <= 16) {
         dispatch_ws<LaunchWs16>(a, dim3(gx, 1u), blk, 6, st);
+    } else if (a.T <= 24) {
+        dispatch_ws<LaunchWs24>(a, dim3(gx, 1u), blk, 5, st);
+    } else if (a.T <= 32) {
+        dispatch_ws<LaunchWs32>(a, dim3(gx, 1u), blk, 4, st);
+    } else if (a.T <= 48) {
+        dispatch_ws<LaunchWs48>(a, dim3(gx, 1u), blk, 4, st);
     } else {
-        const unsigned gy = a.T <= 32 ? 1u : 2u;
-        dispatch_ws<LaunchWs32>(a, dim3(gx, gy), blk, 4, st);
+        dispatch_ws<LaunchWs64>(a, dim3(gx, 1u), blk, 3, st);
     }
 }
 

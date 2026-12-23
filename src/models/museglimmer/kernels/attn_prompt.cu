@@ -39,9 +39,9 @@ __device__ __forceinline__ void ldsm4t(unsigned& r0, unsigned& r1, unsigned& r2,
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(su32(p)));
 }
-__device__ __forceinline__ void mma(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+__device__ __forceinline__ void mma_f16(unsigned (&d)[2], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 __device__ __forceinline__ unsigned h2(float lo, float hi) {
@@ -383,19 +383,35 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     }
     const auto keys_of = [&](int s) { return reinterpret_cast<const __half*>(sm + s * C::kStage); };
     const auto qk = [&](const __half* Kt, float (&s)[NK][4]) {
+        // Two independent 4-slice FP16 accumulator chains (halving FP16 rounding depth and doubling TC ILP).
+        unsigned sh0[NK][2] = {}, sh1[NK][2] = {};
 #pragma unroll
-        for (int ks = 0; ks < KS; ++ks)
+        for (int ks = 0; ks < KS; ++ks) {
+            auto& sh = ((ks >> 1) & 1) ? sh1 : sh0;
 #pragma unroll
             for (int kb = 0; kb < kKeys / 16; ++kb) {   // the chains of every key tile in turn
                 unsigned b0, b1, b2, b3;
                 ldsm4(b0, b1, b2, b3,
                       Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
-                mma(s[2 * kb], qf[ks], b0, b1);
-                mma(s[2 * kb + 1], qf[ks], b2, b3);
+                mma_f16(sh[2 * kb], qf[ks], b0, b1);
+                mma_f16(sh[2 * kb + 1], qf[ks], b2, b3);
             }
+        }
+#pragma unroll
+        for (int nt = 0; nt < NK; ++nt) {
+            const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&sh0[nt][0]));
+            const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&sh0[nt][1]));
+            const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&sh1[nt][0]));
+            const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&sh1[nt][1]));
+            s[nt][0] = a0.x + b0.x;
+            s[nt][1] = a0.y + b0.y;
+            s[nt][2] = a1.x + b1.x;
+            s[nt][3] = a1.y + b1.y;
+        }
     };
     const auto soft_pv = [&](int tile, const float (&s)[NK][4], const __half* Vt) {
         float p[2][NK][2];
+        float corr[2];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             float v[NK][2], mx = -INFINITY;
@@ -419,7 +435,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 for (int c = 0; c < 2; ++c) mx = fmaxf(mx, v[nt][c]);
             mx = qmax(mx);
             const float mn = fmaxf(m[e], mx);
-            const float corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
+            corr[e] = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
             float sum = 0.f;
 #pragma unroll
             for (int nt = 0; nt < NK; ++nt)
@@ -428,14 +444,10 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                     p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
                     sum += p[e][nt][c];
                 }
-            l[e] = l[e] * corr + sum;
+            l[e] = l[e] * corr[e] + sum;
             m[e] = mn;
-#pragma unroll
-            for (int dt = 0; dt < NT; ++dt) {
-                o[dt][2 * e] *= corr;
-                o[dt][2 * e + 1] *= corr;
-            }
         }
+        unsigned pv[NT][2] = {};
 #pragma unroll
         for (int kb = 0; kb < kKeys / 16; ++kb) {
             const unsigned pa[4] = {h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
@@ -444,9 +456,18 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             for (int dt = 0; dt < NT; dt += 2) {
                 unsigned b0, b1, b2, b3;
                 ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
-                mma(o[dt], pa, b0, b1);
-                mma(o[dt + 1], pa, b2, b3);
+                mma_f16(pv[dt], pa, b0, b1);
+                mma_f16(pv[dt + 1], pa, b2, b3);
             }
+        }
+#pragma unroll
+        for (int dt = 0; dt < NT; ++dt) {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&pv[dt][0]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&pv[dt][1]));
+            o[dt][0] = fmaf(o[dt][0], corr[0], f0.x);
+            o[dt][1] = fmaf(o[dt][1], corr[0], f0.y);
+            o[dt][2] = fmaf(o[dt][2], corr[1], f1.x);
+            o[dt][3] = fmaf(o[dt][3], corr[1], f1.y);
         }
     };
     float sc[NK][4] = {};
@@ -647,7 +668,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
-    if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
+    if (p.kv_type == KvType::F16) launch<F16, 32, 5>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) {
         if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
     } else if (p.kv_type == KvType::N4) {

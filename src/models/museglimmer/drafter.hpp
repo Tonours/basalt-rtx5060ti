@@ -18,6 +18,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/core/graph.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
 
@@ -72,7 +73,7 @@ struct DraftScratch {
 };
 
 /// A session's drafter: its rings, what they hold, and its last block's drafts.
-constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::DraftTree)
+constexpr int kTreeNodes = kRows;   ///< a draft tree's nodes at most (kernels::DraftTree)
 /// The tree's edge scores are the selector's terms over this temperature: its stated chances run high (an edge stated 0.6
 /// is kept about a third of the time), so the softer scores spend the tree's nodes on alternatives near the root more and
 /// on long paths less, which keeps more tokens a window. Only which drafts are verified changes.
@@ -84,6 +85,7 @@ struct DraftState {
     int64_t from = 0;                ///< the lowest position the rings hold for this conversation
     int64_t end = 0;                 ///< the position after the last committed row
     int32_t* anchor = nullptr;       ///< device: the block's anchor
+    int32_t* pos_dev = nullptr;      ///< device: captured solo block's starting position
     int32_t* ids = nullptr;          ///< device [kRows]: the drafts
     float* conf = nullptr;           ///< device [kRows]: their chances
     int32_t* ids_h = nullptr;        ///< pinned copies
@@ -99,6 +101,9 @@ struct DraftState {
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
+    core::CapturedGraph draft_graph; ///< captured solo block pass (embed + layers + norm_pack + head + sel + row_logprobs)
+    bool draft_graph_warm = false;
+    ~DraftState() { draft_graph = core::CapturedGraph{}; }
 };
 
 
@@ -211,6 +216,10 @@ inline void note_commit(DraftState& ds, int64_t pos, int n) {
     if (pos == 0 || pos > ds.end || pos < ds.from) ds.from = pos;
     ds.end = pos + n;
 }
+
+inline bool draft_reaches(const DraftState& ds, int64_t pos, int n, int64_t stop) { return pos + n + ds.cells > stop; }
+
+inline void note_skip(DraftState& ds, int64_t pos, int n) { ds.from = ds.end = pos + n; }
 
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
 template <class A>

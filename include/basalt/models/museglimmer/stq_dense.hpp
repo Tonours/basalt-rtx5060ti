@@ -31,7 +31,7 @@ struct StqDecodeScratch {
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
     static constexpr int kStripRows = 2048;   ///< FFN gate/up strip width (multiple of 128, L2-friendly)
-    uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
+    uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of the NVFP4 or MXFP8 pool)
     float* inv_in = nullptr;       ///< [2][C][max(E, qd) / 128] fp32
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
     float* inv_down = nullptr;     ///< [C][F / 128] fp32
@@ -48,9 +48,10 @@ enum class StqPromptMode {
     Hybrid = 0,     ///< Attention in FP16 (f16 block accum + f32 outer), MLP in MXFP8 (mxf8f6f4, f32 accum)
     Fp16 = 1,       ///< Exact FP16->FP32 path for both Attention and MLP (reference baseline)
     Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
+    Nvfp4All = 3,   ///< NVFP4 (mxf4nvf4 W4A4 via fp4_dense TMA, f32 accum) for both Attention and MLP
 };
 
-/// Active prompt mode (defaults to Mxfp8All).
+/// Active prompt mode (defaults to Nvfp4All).
 StqPromptMode stq_prompt_mode();
 /// Overrides the active prompt mode (for parity tests).
 void stq_set_prompt_mode(StqPromptMode mode);
@@ -89,6 +90,14 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
 void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDecodeScratch& sc,
                             void* stream);
 
+/// Same as stq_dense_swiglu, skipping dual input Hadamard+scale when sc.act_hi/sc.act_inv were populated by add_norm_stq.
+void stq_dense_swiglu_prepped(const StqDenseMat& gate, const StqDenseMat& up, uint16_t* act_h, float* y_f32, int T,
+                              const StqDecodeScratch& sc, void* stream);
+
+/// Same as stq_dense_mlp, skipping dual input Hadamard+scale when sc.act_hi/sc.act_inv were populated by add_norm_stq.
+void stq_dense_mlp_prepped(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, float* y,
+                           int64_t ld_y, int T, const StqDecodeScratch& sc, void* stream);
+
 // ---- Prompt kernels (M = 1..kChunk, fused on-the-fly PAIR1 decode + row-invariant FP16 tensor-core GEMM) -------------
 
 /// Row-wise RMS norm in FP32 (same 1024-thread reduction order as ffn_end): out[r][i] = rms(x[r]) * w[i].
@@ -113,5 +122,31 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
 void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const float* x,
                          const float* norm_w, float eps, float* y, int64_t ld_y, int M, const StqPromptScratch& sc,
                          void* stream);
+
+struct StqPromptResidual {
+    float* x = nullptr;                ///< residual stream [M][E] FP32 (updated in-place)
+    const float* post_w = nullptr;     ///< post-projection RMSNorm weight [E]
+    float post_eps = 0.0f;
+    const float* next_w = nullptr;     ///< optional next RMSNorm weight [E]
+    float next_eps = 0.0f;
+    const uint16_t* next_suh0 = nullptr;  ///< optional next STQ suh[0] (prep NVFP4 into sc.hi_in)
+    const uint16_t* next_suh1 = nullptr;  ///< optional next STQ suh[1] (for fused gate+up)
+    float* next_xn = nullptr;          ///< optional FP32 normed output when next_suh0 is null
+};
+
+bool stq_prompt_fuses(const StqDenseMat& qgkv, const StqDenseMat& o, const StqDenseMat& gate,
+                      const StqDenseMat& up, const StqDenseMat& down, int M, const StqPromptScratch& sc);
+
+void stq_prompt_prep_in(const StqDenseMat& m, const float* x, const float* norm_w, float eps, int M,
+                        const StqPromptScratch& sc, void* stream);
+
+void stq_prompt_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int M,
+                             const StqPromptScratch& sc, void* stream);
+
+void stq_prompt_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
+                              const StqPromptScratch& sc, void* stream);
+
+void stq_prompt_mlp_residual(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,
+                             const StqPromptResidual& res, int M, const StqPromptScratch& sc, void* stream);
 
 }  // namespace basalt::models::museglimmer

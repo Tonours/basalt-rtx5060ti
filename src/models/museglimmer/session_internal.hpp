@@ -56,6 +56,7 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 // The main one holds a batch window's rows and the prompt path; `side` a decode window's, for a slot's short prompt chunk
 // read beside the batch windows (on the reading thread). One session runs no batch window and reads nothing beside one:
 // it has neither `side` nor the batch logits.
+
 struct Shared {
     int R = kRows;
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xn = nullptr;   // [R][E]
@@ -155,7 +156,7 @@ public:
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
-    int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    int max_lookup_window() const override { return max_window() >= kRows ? m_.verify_rows() : max_window(); }
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
     bool skip_draft_for_series(int rows) const override {
         return (rows == 2 * kRows || rows == kLookupRows) && rows <= max_lookup_window();
@@ -251,7 +252,8 @@ private:
     void split_card_body(int card, int rows);
     void split_main_body(int rows);
     void split_head_body(int rows, int head, float* logits);
-    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
+    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0,
+                      bool taps = true, bool kv_only = false);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold

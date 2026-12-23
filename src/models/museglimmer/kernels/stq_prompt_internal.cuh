@@ -28,4 +28,29 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
                           bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
                           const StqPromptScratch& sc, cudaStream_t st);
 
+/// Configures NVFP4 prompt constants on the current device.
+void stq_prompt_nvfp4_prepare_device();
+/// Single-matrix NVFP4 (W4A4 via fp4_dense TMA) prompt GEMM.
+void stq_prompt_nvfp4_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
+                           const StqPromptScratch& sc, cudaStream_t st);
+/// Fused dense STQ prompt MLP using NVFP4 (W4A4 via fp4_dense TMA).
+void stq_prompt_nvfp4_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x,
+                          bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
+                          const StqPromptScratch& sc, cudaStream_t st);
+
+bool stq_prompt_nvfp4_fuses(const StqDenseMat& qgkv, const StqDenseMat& o, const StqDenseMat& gate,
+                            const StqDenseMat& up, const StqDenseMat& down, int M, const StqPromptScratch& sc);
+
+void stq_prompt_nvfp4_prep_in(const StqDenseMat& m, const float* x, const float* norm_w, float eps, int M,
+                              const StqPromptScratch& sc, cudaStream_t st);
+
+void stq_prompt_nvfp4_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int M,
+                                   const StqPromptScratch& sc, cudaStream_t st);
+
+void stq_prompt_nvfp4_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
+                                    const StqPromptScratch& sc, cudaStream_t st);
+
+void stq_prompt_nvfp4_mlp_residual(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,
+                                   const StqPromptResidual& res, int M, const StqPromptScratch& sc, cudaStream_t st);
+
 }  // namespace basalt::models::museglimmer::stq_detail

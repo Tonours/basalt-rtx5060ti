@@ -1,6 +1,7 @@
 // src/models/museglimmer/kernels/glue.cu - the glue between the products (basalt/models/museglimmer/kernels.hpp): a block
 // per row, its sums in a fixed order, so a row's bits do not depend on the rows beside it.
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "stq_pair_common.cuh"
 
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -40,9 +41,9 @@ __device__ float block_sum(float v) {
         total = s;
     }
     __syncthreads();
-    const float r = total;
-    __syncthreads();
-    return r;
+    // The next call cannot write total until its first barrier, by which
+    // time every thread has read this result. The warp sums are separate.
+    return total;
 }
 
 // 1 / rms of a row of `width` values.
@@ -234,6 +235,132 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
         if (j < n) o[tid + j * kPackThreads] = __bfloat16_as_ushort(__float2bfloat16_rn(xv[j] * in * nv[j]));
 }
 
+
+// add_norm_pack fused with warp-level STQ input Hadamard-128 + FP16 block scaling (zero stack spills, zero per-block barriers).
+template <int kMaxW>
+__global__ void __launch_bounds__(kPackThreads) add_norm_stq_warp_kernel(float* __restrict__ x, const float* __restrict__ y,
+                                                                          const float* __restrict__ w, float eps,
+                                                                          const float* __restrict__ w_next, float eps_next,
+                                                                          const uint16_t* __restrict__ suh0,
+                                                                          const uint16_t* __restrict__ suh1,
+                                                                          __half* __restrict__ hi, float* __restrict__ inv,
+                                                                          int width, int rows) {
+    alignas(16) __shared__ float xx[kMaxW];
+    __shared__ float part[kPackThreads / 32];
+    __shared__ float total;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int n = (width - tid + kPackThreads - 1) / kPackThreads;
+    float wv[kPackHeld];
+#pragma unroll
+    for (int j = 0; j < kPackHeld; ++j) wv[j] = j < n ? w[tid + j * kPackThreads] : 0.f;
+    bk::pdl_launch_dependents();
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const float* yr = y + (size_t) r * width;
+    float* xr = x + (size_t) r * width;
+    const int n1 = tid < kThreads ? (width - tid + kThreads - 1) / kThreads : 0;
+    float y1[kHeld];
+#pragma unroll
+    for (int j = 0; j < kHeld; ++j) y1[j] = j < n1 ? yr[tid + j * kThreads] : 0.f;
+    float yv[kPackHeld], xv[kPackHeld];
+#pragma unroll
+    for (int j = 0; j < kPackHeld; ++j) {
+        yv[j] = j < n ? yr[tid + j * kPackThreads] : 0.f;
+        xv[j] = j < n ? xr[tid + j * kPackThreads] : 0.f;
+    }
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < kHeld; ++j)
+        if (j < n1) ss = __fmaf_rn(y1[j], y1[j], ss);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if (lane == 0 && warp < kThreads / 32) part[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.f;
+        for (int i = 0; i < kThreads / 32; ++i) s += part[i];
+        total = s;
+    }
+    __syncthreads();
+    const float inv_r = 1.0f / sqrtf(total / (float) width + eps);
+    __syncthreads();
+    float s2 = 0.f;
+#pragma unroll
+    for (int j = 0; j < kPackHeld; ++j)
+        if (j < n) {
+            const int idx = tid + j * kPackThreads;
+            const float val = __fmaf_rn(__fmul_rn(yv[j], inv_r), wv[j], xv[j]);
+            xr[idx] = val;
+            xx[idx] = val;
+            s2 = fmaf(val, val, s2);
+        }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+    if (lane == 0) part[warp] = s2;
+    __syncthreads();   // synchronizes both part[] and xx[]
+    float t = 0.0f;
+    for (int i = 0; i < kPackThreads / 32; ++i) t += part[i];
+    const float in = rsqrtf(t / (float) width + eps_next);
+    const int nb = width / stq_detail::kHad;
+    for (int b = warp; b < nb; b += kPackThreads >> 5) {
+        const int off = b * stq_detail::kHad + 4 * lane;
+        const float4 x4 = *reinterpret_cast<const float4*>(xx + off);
+        const float4 nw4 = *reinterpret_cast<const float4*>(w_next + off);
+        const float4 v = make_float4(x4.x * in * nw4.x, x4.y * in * nw4.y, x4.z * in * nw4.z, x4.w * in * nw4.w);
+        stq_detail::pack128warp(v, suh0, hi, inv, 0, r, rows, width, b, lane);
+        if (suh1) stq_detail::pack128warp(v, suh1, hi, inv, 1, r, rows, width, b, lane);
+    }
+}
+
+template <int kMaxW>
+__global__ void __launch_bounds__(kEndThreads) ffn_end_stq_warp_kernel(FfnEnd f, int width, int rows) {
+    alignas(16) __shared__ float xx[kMaxW];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n = (width - tid + kEndThreads - 1) / kEndThreads;
+    float pv[kEndHeld];
+#pragma unroll
+    for (int j = 0; j < kEndHeld; ++j) pv[j] = j < n ? f.n_post[tid + j * kEndThreads] : 0.f;
+    bk::pdl_launch_dependents();
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const float* mlp = f.mlp + (size_t) r * width;
+    float* x = f.x + (size_t) r * width;
+    float mv[kEndHeld], xv[kEndHeld];
+#pragma unroll
+    for (int j = 0; j < kEndHeld; ++j) {
+        mv[j] = j < n ? mlp[tid + j * kEndThreads] : 0.f;
+        xv[j] = j < n ? x[tid + j * kEndThreads] : 0.f;
+    }
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < kEndHeld; ++j)
+        if (j < n) ss += mv[j] * mv[j];
+    const float ip = 1.0f / sqrtf(block_sum<kEndThreads>(ss) / (float) width + f.eps_post);
+    ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < kEndHeld; ++j)
+        if (j < n) {
+            const int idx = tid + j * kEndThreads;
+            const float v = xv[j] + mv[j] * ip * pv[j];
+            x[idx] = v;
+            xx[idx] = v;
+            ss += v * v;
+        }
+    if (!f.next_w) return;
+    // block_sum's two __syncthreads() synchronize xx[] as well.
+    const float in = 1.0f / sqrtf(block_sum<kEndThreads>(ss) / (float) width + f.eps);
+    const int nb = width / stq_detail::kHad;
+    __half* hi = reinterpret_cast<__half*>(f.stq_hi);
+    for (int b = warp; b < nb; b += kEndThreads >> 5) {
+        const int off = b * stq_detail::kHad + 4 * lane;
+        const float4 x4 = *reinterpret_cast<const float4*>(xx + off);
+        const float4 nw4 = *reinterpret_cast<const float4*>(f.next_w + off);
+        const float4 v = make_float4(x4.x * in * nw4.x, x4.y * in * nw4.y, x4.z * in * nw4.z, x4.w * in * nw4.w);
+        if (f.xn) *reinterpret_cast<float4*>(f.xn + (size_t) r * width + off) = v;
+        stq_detail::pack128warp(v, f.stq_suh, hi, f.stq_inv, 0, r, rows, width, b, lane);
+    }
+}
+
 __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int width) {
     const int tid = threadIdx.x, n = (width - tid + kEndThreads - 1) / kEndThreads;
     float pv[kEndHeld], nw[kEndHeld];
@@ -277,6 +404,7 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
             if (f.xn) f.xn[(size_t) r * width + tid + j * kEndThreads] = v;
         }
 }
+
 
 __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int64_t n, float mult, float cap, float* __restrict__ out) {
     bk::pdl_wait();
@@ -341,12 +469,36 @@ void add_norm_pack(float* x, const float* y, const float* w, float eps, const fl
     check("add_norm_pack");
 }
 
+void add_norm_stq(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next,
+                  const uint16_t* suh0, const uint16_t* suh1, uint16_t* stq_hi, float* stq_inv, int rows,
+                  int width, void* stream) {
+    if (rows <= 0) return;
+    if (width > kPackHeld * kPackThreads || width % stq_detail::kHad != 0)
+        throw std::invalid_argument("museglimmer add_norm_stq: invalid width");
+    if (width <= 6656)
+        bk::launch_pdl(add_norm_stq_warp_kernel<6656>, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w, eps, w_next,
+                       eps_next, suh0, suh1, reinterpret_cast<__half*>(stq_hi), stq_inv, width, rows);
+    else
+        bk::launch_pdl(add_norm_stq_warp_kernel<kPackHeld * kPackThreads>, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w, eps, w_next,
+                       eps_next, suh0, suh1, reinterpret_cast<__half*>(stq_hi), stq_inv, width, rows);
+    check("add_norm_stq");
+}
+
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     if (rows <= 0) return;
     if (width > kEndHeld * kEndThreads) throw std::invalid_argument("museglimmer ffn_end: a row wider than 8192");
-    bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream, f, width);
+    if (f.stq_suh) {
+        if (width % stq_detail::kHad != 0) throw std::invalid_argument("museglimmer ffn_end: stq width not divisible by 128");
+        if (width <= 6656)
+            bk::launch_pdl(ffn_end_stq_warp_kernel<6656>, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream, f, width, rows);
+        else
+            bk::launch_pdl(ffn_end_stq_warp_kernel<kEndHeld * kEndThreads>, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream, f, width, rows);
+    } else {
+        bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream, f, width);
+    }
     check("ffn_end");
 }
+
 
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream) {
     if (rows <= 0) return;

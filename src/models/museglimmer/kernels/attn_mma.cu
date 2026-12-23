@@ -69,9 +69,9 @@ struct Cfg {
 template <int RG, int KF, int kKeys>
 struct RawLayout {
     using C = Cfg<RG, kKeys>;
-    static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16 && KF != (int) KvType::N4;
+    static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16;
     static constexpr int kRow = kFrag ? C::kRowF : HD;   // a raw row's bytes
-    static constexpr int kCodes = kFrag ? C::kRawCodesF : C::kRawCodes, kStage = kFrag ? C::kRawF : C::kRaw;
+    static constexpr int kStage = kFrag ? C::kRawF : C::kRaw;
     static constexpr int kOff = kFrag ? 0 : 2 * C::kTile;   // the raw stages' offset
 };
 
@@ -138,13 +138,17 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // once, each warp computing its own row's tiles as a block of one row would
     const int r0 = (blockIdx.y / sh.n_kv) * RG;
     const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
-    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
-    for (int j = 0; j < RG && r0 + j < rows; ++j) {
+    constexpr bool kHasTreeTail = (RG == kDecRows);
+    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, jhi[kHasTreeTail ? RG : 1];
+    for (int j = 0; j < RG; ++j) {
+        if constexpr (kHasTreeTail) jhi[j] = -1;
+        if (r0 + j >= rows) continue;
         const Split sp = split_of(a.pos[r0 + j], W);
         const int64_t start = ch * sp.len;
         if (start >= sp.n) continue;
         const int lo = (int) (sp.lo + start), hi = (int) (sp.lo + min(start + sp.len, sp.n) - 1);
         kmin = min(kmin, lo), kmax = max(kmax, hi);
+        if constexpr (kHasTreeTail) jhi[j] = hi;
         if (j == rg) wlo = lo, whi = hi;
     }
     if (kmax < 0) return;
@@ -170,11 +174,10 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     unsigned qf[KS][4], ql[KS][4];
 
     constexpr bool kDirect = KF == (int) KvType::F16;
-    const int32_t* tt = a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
-    const bool prefix = !tt || kmax < tt[0];
+    const int32_t* tt = a.tree && RG == 1 ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;
+    const int tl = (kHasTreeTail && a.tree) ? min(t1, a.tree[(size_t) r0 * kTreeSlots] / kKeys - 1) : t1;
     const auto cell_of = [&](int key) {
-        const int64_t cell = prefix ? key : tree_cell(tt, key);
-        // A wrap implies that cap fits in the position's 32 bits too.
+        const int64_t cell = (!tt || kmax < tt[0]) ? key : tree_cell(tt, key);
         return cell < cache.cap ? cell : (int64_t) ((unsigned) cell % (unsigned) cache.cap);
     };
     const auto stage_tiles = [&](int tile, int buf) {   // fp16: the rows into the tiles
@@ -235,7 +238,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 const bool ok = key >= kmin && key <= kmax;
                 const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
                                      (ok ? cell_of(key) : 0) * (isv ? v_stride : k_stride) + span + h * ng * 2;
-                cp4(raw + R::kCodes + i * ng * 2, src, ok);
+                cp4(raw + (R::kFrag ? C::kRawCodesF : C::kRawCodes) + i * ng * 2, src, ok);
             }
         }
     };
@@ -272,12 +275,33 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // R::kFrag: raw row r's (keys, then values) codes at byte d and d + 1 as two fp16 values, as convert makes them; a
     // value row pair (r, r + 1) at byte d likewise
     const auto conv2 = [&](const uint8_t* raw, int r0, int d0, int r1, int d1) -> unsigned {
+        if constexpr (KF == (int) KvType::N4) {
+            const uint8_t *a0 = raw + r0 * R::kRow, *a1 = raw + r1 * R::kRow;
+            const unsigned n0 = (a0[d0 >> 1] >> (4 * (d0 & 1))) & 15u;
+            const unsigned n1 = (a1[d1 >> 1] >> (4 * (d1 & 1))) & 15u;
+            const unsigned short byte_pair = (unsigned short) (n0 | (n1 << 4));
+            const __nv_fp8x2_storage_t sc_pair =
+                (__nv_fp8x2_storage_t) ((unsigned) a0[HD / 2 + (d0 >> 4)] | ((unsigned) a1[HD / 2 + (d1 >> 4)] << 8));
+            const __half2 sc_h2 = __half2(__nv_cvt_fp8x2_to_halfraw2(sc_pair, __NV_E4M3));
+            const unsigned sc2 = *reinterpret_cast<const unsigned*>(&sc_h2);
+            unsigned out;
+            asm("{\n"
+                ".reg .b8 b;\n"
+                ".reg .b32 t;\n"
+                "cvt.u8.u16 b, %1;\n"
+                "cvt.rn.f16x2.e2m1x2 t, b;\n"
+                "mul.rn.f16x2 %0, t, %2;\n"
+                "}\n"
+                : "=r"(out)
+                : "h"(byte_pair), "r"(sc2));
+            return out;
+        }
         const unsigned u0 = raw[r0 * R::kRow + d0], u1 = raw[r1 * R::kRow + d1];
         if constexpr (KF == (int) KvType::F8) {
             const __half2 h2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u0 | (u1 << 8)), __NV_E4M3));
             return *reinterpret_cast<const unsigned*>(&h2);
         } else {
-            const __half* sc = reinterpret_cast<const __half*>(raw + R::kCodes);
+            const __half* sc = reinterpret_cast<const __half*>(raw + (R::kFrag ? C::kRawCodesF : C::kRawCodes));
             const float s0 = __half2float(sc[r0 * (HD / kKvGroup) + d0 / kKvGroup]);
             const float s1 = __half2float(sc[r1 * (HD / kKvGroup) + d1 / kKvGroup]);
             return pack_h2((float) (int8_t) u0 * s0, (float) (int8_t) u1 * s1);
@@ -365,16 +389,18 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
     };
 
-    if constexpr (kDirect) {
-        stage_tiles(t0, 0);
-    } else if constexpr (R::kFrag) {
-        stage_raw(t0, 0);
-    } else {   // Two copy groups let the first tile convert while the second loads.
-        stage_raw(t0, 0);
+    if (t0 <= tl) {
+        if constexpr (kDirect) {
+            stage_tiles(t0, 0);
+        } else if constexpr (R::kFrag) {
+            stage_raw(t0, 0);
+        } else {   // Two copy groups let the first tile convert while the second loads.
+            stage_raw(t0, 0);
+            cp_commit();
+            if (t0 < tl) stage_raw(t0 + 1, 1);
+        }
         cp_commit();
-        if (t0 < t1) stage_raw(t0 + 1, 1);
     }
-    cp_commit();
     // Form the query fragments while the cache tiles load.
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks)
@@ -387,37 +413,57 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const float2 hv = __half22float2(hi);
             ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
         }
-    if constexpr (!kDirect && !R::kFrag) {
-        // The second group is committed even when there is only one tile.
-        cp_wait<1>();
-        __syncthreads();
-        convert(0, 0);
+    if (t0 <= tl) {
+        if constexpr (!kDirect && !R::kFrag) {
+            cp_wait<1>();
+            __syncthreads();
+            convert(0, 0);
+        }
+        for (int tile = t0; tile <= tl; ++tile) {
+            const int buf = (int) ((tile - t0) & 1);
+            cp_wait<0>();
+            __syncthreads();
+            if constexpr (kDirect) {
+                if (tile < tl) stage_tiles(tile + 1, buf ^ 1);
+            } else if constexpr (R::kFrag) {
+                if (tile < tl) stage_raw(tile + 1, buf ^ 1);
+            } else if (tile < tl) {
+                if (tile + 1 < tl) stage_raw(tile + 2, buf);
+                convert(buf ^ 1, buf ^ 1);
+            }
+            cp_commit();
+            if (!wact || tile < wt0 || tile > wt1) continue;
+            float s[kKeys / 8][4] = {};
+            if constexpr (R::kFrag) {
+                const __half* Rt = reinterpret_cast<const __half*>(sm + buf * R::kStage);
+                qk(Rt, s);
+                soft_pv(tile, s, Rt);
+            } else {
+                const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
+                qk(Kt, s);
+                soft_pv(tile, s, Kt + kKeys * C::kLd);
+            }
+        }
     }
-    for (int tile = t0; tile <= t1; ++tile) {
-        const int buf = (int) ((tile - t0) & 1);
-        cp_wait<0>();
-        __syncthreads();   // the tile is in (fp16: its rows; else converted, and the next one's raw rows); every warp is
-                           // done with the last tile
-        if constexpr (kDirect) {
-            if (tile < t1) stage_tiles(tile + 1, buf ^ 1);
-        } else if constexpr (R::kFrag) {
-            if (tile < t1) stage_raw(tile + 1, buf ^ 1);
-        } else if (tile < t1) {
-            if (tile + 1 < t1) stage_raw(tile + 2, buf);
-            convert(buf ^ 1, buf ^ 1);
-        }
-        cp_commit();
-        if (!wact || tile < wt0 || tile > wt1) continue;   // another row's tile
-        float s[kKeys / 8][4] = {};
-        if constexpr (R::kFrag) {
-            const __half* Rt = reinterpret_cast<const __half*>(sm + buf * R::kStage);
-            qk(Rt, s);
-            soft_pv(tile, s, Rt);
-        } else {
-            const __half* Kt = reinterpret_cast<const __half*>(sm + buf * C::kTile);
-            qk(Kt, s);
-            soft_pv(tile, s, Kt + kKeys * C::kLd);
-        }
+    if constexpr (kHasTreeTail) {
+        const int keep = kmax;
+        for (int tile = max(t0, tl + 1); tile <= t1; ++tile)
+            for (int j = 0; j < RG; ++j) {
+                if (jhi[j] < tile * kKeys) continue;
+                tt = a.tree + (size_t) (r0 + j) * kTreeSlots, kmax = jhi[j];
+                __syncthreads();
+                if constexpr (kDirect) stage_tiles(tile, 0); else stage_raw(tile, 0);
+                cp_commit();
+                cp_wait<0>();
+                __syncthreads();
+                if constexpr (!kDirect) convert(0, 0), __syncthreads();
+                if (j != rg || !wact || tile < wt0 || tile > wt1) continue;
+                float s[kKeys / 8][4] = {};
+                const __half* Kt = reinterpret_cast<const __half*>(sm);
+                qk(Kt, s);
+                soft_pv(tile, s, Kt + kKeys * C::kLd);
+            }
+        kmax = keep;
     }
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
@@ -464,10 +510,17 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
-    const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
+    // a window's rows share their pre-window tiles: 8 or 4 rows of one segment a block (tree rows share prefix tiles)
+    auto aligned_segs = [&](int g) {
+        for (int k = 0; k < d.kv.at.n; ++k)
+            if (d.kv.at.row0[k] % g != 0) return false;
+        return true;
+    };
+    const int rg = rows >= 8 && !d.tree && aligned_segs(8) ? 8
+                 : rows > 1 && aligned_segs(kDecRows) ? kDecRows : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
-    if (rg > 1) launch<kDecRows>(a, rows, grid, st);
+    if (rg == 8) launch<8>(a, rows, grid, st);
+    else if (rg == kDecRows) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);
     check("attn_chunks");
 }
