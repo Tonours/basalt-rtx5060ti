@@ -82,8 +82,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (ds_) {
         const int64_t W = std::min<int64_t>(g_.draft.window, ds_->cells);
         if (save) {
-            // If decode moved past `pos`, ring slots below `ds_->end - ds_->cells` have already been overwritten.
-            const int64_t oldest = std::max(ds_->from, ds_->end - ds_->cells);
+            // If decode or speculative draft blocks wrote past `pos`, ring slots below `written_end - cells` are overwritten.
+            const int64_t oldest = std::max(ds_->from, ds_->written_end - ds_->cells);
             const int64_t valid = (pos >= oldest && pos <= ds_->end)
                                       ? std::clamp<int64_t>(pos - oldest, 0, std::min<int64_t>(W, pos))
                                       : 0;
@@ -128,7 +128,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
             return {model::Status::Error, "museglimmer: restoring the drafter's state failed"};
         }
         ds_->from = pos - h[1];
-        ds_->end = pos;
+        ds_->end = ds_->written_end = pos;
         ds_->pending = 0;
     }
     return {};

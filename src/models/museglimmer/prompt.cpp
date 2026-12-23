@@ -179,9 +179,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
-    const int64_t cells = !m_->cut().split() && m_->kv_type() != KvType::F16
-                              ? (!mx8 ? std::min<int64_t>(m_->context(), 16384) : m_->context())
-                              : 0;
+    const int64_t cells = prompt_stage_cells(m_->pack(), m_->context(), m_->kv_type(), m_->cut().split());
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();

@@ -213,6 +213,12 @@ constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
                       bool mx8 = false, int rows = kRows);
+/// Staged FP16 K/V cells reserved by PromptPath on a mono-GPU non-FP16 session: capped at 16K cells (16 MiB K+V)
+/// on non-MX8 packs so attn_prompt streams L2-resident slabs across all context lengths without over-allocating.
+inline int64_t prompt_stage_cells(const Pack& pack, int64_t context, KvType kv, bool split) {
+    if (split || kv == KvType::F16) return 0;
+    return pack.mx8 ? context : std::min<int64_t>(context, 16384);
+}
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }

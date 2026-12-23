@@ -384,11 +384,20 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             l[e] = __fmaf_rn(l[e], corr[e], sum);
             m[e] = mn;
         }
+        // For F16/I8 caches, |V| can exceed 65504/kKeys (e.g. 8192 across kKeys equal scores). Scale softmax weights
+        // by exact power-of-2 1/kKeys before FP16 PV MMA so sum(p/kKeys) <= 1 and PV can never overflow FP16, then
+        // unscale by kKeys on FP32 flush. For F8 (|V|<=448) and N4 (|V|<=2688), kKeys*max|V| <= 43008 < 65504 already.
+        constexpr bool kScalePv = (KF == (int) KvType::F16 || KF == (int) KvType::I8);
+        constexpr float kPvScale = kScalePv ? (1.0f / (float) kKeys) : 1.0f;
+        constexpr float kPvUnscale = kScalePv ? (float) kKeys : 1.0f;
         unsigned d[NT][2] = {};   // the tile's own sums, added to the fp32 ones
 #pragma unroll
         for (int kb = 0; kb < kKeys / 16; ++kb) {   // 16 keys a step
-            const unsigned pa[4] = {pack_h2(p[0][2 * kb][0], p[0][2 * kb][1]), pack_h2(p[1][2 * kb][0], p[1][2 * kb][1]),
-                                    pack_h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), pack_h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
+            const unsigned pa[4] = {
+                pack_h2(p[0][2 * kb][0] * kPvScale, p[0][2 * kb][1] * kPvScale),
+                pack_h2(p[1][2 * kb][0] * kPvScale, p[1][2 * kb][1] * kPvScale),
+                pack_h2(p[0][2 * kb + 1][0] * kPvScale, p[0][2 * kb + 1][1] * kPvScale),
+                pack_h2(p[1][2 * kb + 1][0] * kPvScale, p[1][2 * kb + 1][1] * kPvScale)};
 #pragma unroll
             for (int dt = 0; dt < HD / 8; dt += 2) {
                 unsigned b0, b1, b2, b3;
@@ -409,8 +418,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const float2 x = unpack_h2(d[dt][e]);
-                o[dt][2 * e] = __fmaf_rn(o[dt][2 * e], corr[e], x.x);
-                o[dt][2 * e + 1] = __fmaf_rn(o[dt][2 * e + 1], corr[e], x.y);
+                o[dt][2 * e] = __fmaf_rn(o[dt][2 * e], corr[e], x.x * kPvUnscale);
+                o[dt][2 * e + 1] = __fmaf_rn(o[dt][2 * e + 1], corr[e], x.y * kPvUnscale);
             }
     };
 

@@ -133,7 +133,7 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
 
 void Session::draft_reset(int64_t pos) {
     if (!ds_) return;
-    ds_->from = ds_->end = pos;
+    ds_->from = ds_->end = ds_->written_end = pos;
     ds_->pending = 0;
 }
 

@@ -185,6 +185,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
             }
+            ds.written_end = std::max(ds.written_end, pos[b.slot] + B);
             ds.pending = b.drafts;
             ds.tree_ready = tree;
         }

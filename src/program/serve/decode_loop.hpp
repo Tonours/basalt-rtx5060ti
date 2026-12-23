@@ -303,8 +303,8 @@ Flow Request::decode_loop(B& b) {
             const bool grammar_window = gguard != nullptr && gguard->on();
             const bool no_other_active =
                 std::none_of(runtime_.bs.begin(), runtime_.bs.end(), [](const BSlot& s) { return s.active; });
-            const bool seed_slot = first_win && !grammar_dead && !grammar_window && a == e0 && runtime_.admit_slot >= 0 &&
-                                   (runtime_.o.batch == 1 || (in_slot && no_other_active)) &&
+            const bool seed_slot = first_win && !grammar_dead && !grammar_window && a == e0 && runtime_.admit_slot == 0 &&
+                                   (runtime_.o.batch == 1 || no_other_active) &&
                                    rr.can_seed_slot(runtime_.admit_max_new);
             drafted = b.draft_next(T, a, e0, from_sfx && sfx_match == 0, grammar_window, will_draft, seed_slot, after_launch);
             if (!drafted && b.draft_fatal()) return Flow::error;

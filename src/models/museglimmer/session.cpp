@@ -89,8 +89,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
         lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8);
         if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8);   // the side scratch
     }
-    const int64_t stage_cells =
-        kv != KvType::F16 ? (!pack.mx8 ? std::min<int64_t>(context, 16384) : context) : 0;
+    const int64_t stage_cells = prompt_stage_cells(pack, context, kv, false);
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8));
     int32_t* pick = nullptr;
     float* lp = nullptr;

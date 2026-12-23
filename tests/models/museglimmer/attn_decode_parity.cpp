@@ -482,6 +482,58 @@ int main(int argc, char** argv) {
         run_case(c4, seed++);
     }
 
+    // 5. Extreme FP16 V magnitude regression test: 64 equal-score keys with V=8192 must stay finite (4096 after sigmoid(0)).
+    {
+        constexpr int H = 32, KV = 2, HD = mg::kHeadDim, kRows = 16, kCap = 64;
+        const int64_t cb = mg::kv_cell_bytes(mg::KvType::F16, KV, HD);
+        std::vector<float> q((size_t) kRows * H * HD, 0.f), gate((size_t) kRows * H * HD, 0.f);
+        std::vector<uint16_t> k_h((size_t) kCap * KV * HD, 0u);
+        const uint16_t v8192 = __half_as_ushort(__float2half(8192.f));
+        std::vector<uint16_t> v_h((size_t) kCap * KV * HD, v8192);
+        std::vector<int32_t> pos(kRows);
+        for (int r = 0; r < kRows; ++r) pos[(size_t) r] = 48 + r;
+        float *dq = nullptr, *dg = nullptr, *dscr = nullptr;
+        void *dk = nullptr, *dv = nullptr;
+        int32_t* dpos = nullptr;
+        uint16_t* dact = nullptr;
+        ck(cudaMalloc(&dq, q.size() * 4));
+        ck(cudaMalloc(&dg, gate.size() * 4));
+        ck(cudaMalloc(&dk, k_h.size() * 2));
+        ck(cudaMalloc(&dv, v_h.size() * 2));
+        ck(cudaMalloc(&dpos, pos.size() * 4));
+        ck(cudaMalloc(&dscr, mg::attn_scratch_floats(kRows, H, HD) * 4));
+        ck(cudaMalloc(&dact, (size_t) kRows * H * HD * 2));
+        ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dk, k_h.data(), k_h.size() * 2, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dv, v_h.data(), v_h.size() * 2, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dpos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice));
+        mg::Attn d{};
+        d.q = dq, d.gate = dg, d.ld_gate = H * HD, d.pos = dpos;
+        d.sh.n_head = H, d.sh.n_kv = KV, d.sh.hd = HD, d.sh.rot = 0, d.sh.window = 0;
+        d.kv_type = mg::KvType::F16;
+        d.kv.at.n = 0;
+        d.kv.c[0] = {dk, dv, kCap, cb, cb};
+        d.max_keys = kCap;
+        d.scratch = dscr;
+        d.act = dact;
+        mg::attn_decode(d, kRows, nullptr);
+        ck(cudaDeviceSynchronize());
+        std::vector<uint16_t> out((size_t) kRows * H * HD);
+        ck(cudaMemcpy(out.data(), dact, out.size() * 2, cudaMemcpyDeviceToHost));
+        bool ok = true;
+        double max_err = 0.0;
+        for (uint16_t bits : out) {
+            const float val = bf16_to_f32(bits);
+            if (!std::isfinite(val)) ok = false;
+            else max_err = std::max(max_err, std::fabs((double) val - 4096.0));
+        }
+        if (max_err > 32.0) ok = false;
+        std::printf("%s %-48s | max_err=%.2f\n", ok ? "ok  " : "FAIL", "fp16 extreme V=8192 equal scores (no PV overflow)", max_err);
+        if (!ok) ++g_failures;
+        for (void* p : {(void*) dq, (void*) dg, dk, dv, (void*) dpos, (void*) dscr, (void*) dact}) cudaFree(p);
+    }
+
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

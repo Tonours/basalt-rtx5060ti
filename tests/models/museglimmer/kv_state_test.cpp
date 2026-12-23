@@ -176,6 +176,14 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
         need(s.draft_begin(lead.back(), at, 15), "draft_begin");
         need(s.draft_end(ids, conf, 15, nd, {}), "draft_end");
         check(nd == 15, "the drafter offers 15 drafts past the ring wrap" + at_kv);
+        // Speculative draft writes at `at` occupy ring positions `[at, at + 16)` which wrap over `[at - 2112, at - 2096)`.
+        // A delayed checkpoint saved at `at - 64` (while ds_->from == 4096) must clamp its valid span below those 16 slots.
+        const int64_t delayed_pos = at - 64;
+        const std::vector<uint8_t> delayed = save(s, delayed_pos);
+        int64_t dh[2] = {};
+        std::memcpy(dh, delayed.data(), sizeof dh);
+        check(dh[0] == delayed_pos && dh[1] == 2048 - 16,
+              "delayed checkpoint excludes speculative draft ring overwrites (valid=" + std::to_string(dh[1]) + ")" + at_kv);
     }
     const std::vector<uint8_t> state = save(s, at);
     check(state.size() == s.running_bytes(), "the saved state of the wrapped rings is running_bytes() long" + at_kv);

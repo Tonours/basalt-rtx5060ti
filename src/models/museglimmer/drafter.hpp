@@ -86,6 +86,7 @@ struct DraftState {
     int64_t cells = 0;
     int64_t from = 0;                ///< the lowest position the rings hold for this conversation
     int64_t end = 0;                 ///< the position after the last committed row
+    int64_t written_end = 0;         ///< highest physical position written into rings (including speculative draft blocks)
     int32_t* anchor = nullptr;       ///< device: the block's anchor
     int32_t* pos_dev = nullptr;      ///< device [2]: captured solo block's starting position and clamped min_pos
     int32_t* graph_pos_h = nullptr;  ///< pinned [2]: staging for pos_dev[0..1]
@@ -216,13 +217,18 @@ inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStr
 // What the rings hold once rows pos .. pos + n - 1 are committed: a jump past the last row, a rewind below the first or
 // a new conversation leave only these.
 inline void note_commit(DraftState& ds, int64_t pos, int n) {
-    if (pos == 0 || pos > ds.end || pos < ds.from) ds.from = pos;
+    if (pos == 0 || pos > ds.end || pos < ds.from) {
+        ds.from = pos;
+        ds.written_end = pos + n;
+    } else {
+        ds.written_end = std::max(ds.written_end, pos + n);
+    }
     ds.end = pos + n;
 }
 
 inline bool draft_reaches(const DraftState& ds, int64_t pos, int n, int64_t stop) { return pos + n + ds.cells > stop; }
 
-inline void note_skip(DraftState& ds, int64_t pos, int n) { ds.from = ds.end = pos + n; }
+inline void note_skip(DraftState& ds, int64_t pos, int n) { ds.from = ds.end = ds.written_end = pos + n; }
 
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
 template <class A>

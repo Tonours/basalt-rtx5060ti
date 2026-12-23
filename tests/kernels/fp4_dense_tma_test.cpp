@@ -445,7 +445,6 @@ int main(int argc, char** argv) {
     }
     // Exercise every number of live 16-token fragments in a warp. Moving a row into a
     // different fragment or warp must preserve both its plain and its gated product.
-    const auto full_gate = host_copy(yh, (size_t) T * R);
     for (int n : {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 255, 256, 257}) {
         const int start = 513 - n;
         fd::quantize(dx + start * K, n, K, K, act, gs, nullptr);
@@ -454,7 +453,7 @@ int main(int argc, char** argv) {
         const auto plain = host_copy(y2, (size_t) n * R);
         const auto gate = host_copy(yh, (size_t) n * R);
         if (std::memcmp(hy.data() + start * R, plain.data(), plain.size() * sizeof(float)) ||
-            std::memcmp(full_gate.data() + start * R, gate.data(), gate.size() * sizeof(uint16_t))) {
+            std::memcmp(hh.data() + start * R, gate.data(), gate.size() * sizeof(uint16_t))) {
             std::printf("fp4 dense: row differs after moving %d tokens to a new tile\n", n);
             return 1;
         }
