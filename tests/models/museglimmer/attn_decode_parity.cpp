@@ -533,7 +533,6 @@ int main(int argc, char** argv) {
         if (!ok) ++g_failures;
         for (void* p : {(void*) dq, (void*) dg, dk, dv, (void*) dpos, (void*) dscr, (void*) dact}) cudaFree(p);
     }
-
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

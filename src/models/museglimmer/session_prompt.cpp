@@ -16,6 +16,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
     if (stale_ && r.pos > 0) return stale();
+    keep_before(r.pos);
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -40,7 +41,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool kv_only = true;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next, drafted, kv_only);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, drafted, kv_only);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only);
                 staged = next > 0;
                 if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
                 else if (ds_) note_skip(*ds_, at, n);
@@ -78,6 +79,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (stop) break;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
     stale_ = false;
     return {};
 }
@@ -91,7 +93,9 @@ model::Result Session::lend_encoder() {
     // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
-    enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
+    const bool drop_graphs = m_.kv_host_vmm() && m_.kv_alias_prompt() && alone();
+    enc.set_lender({[this, sh, spare, drop_graphs](uint64_t want, std::string& e) {
+                        if (drop_graphs) clear_graphs();
                         sh->prompt.park();
                         size_t free_b = 0, total_b = 0;
                         core::gpu_mem_info(&free_b, &total_b);
@@ -155,6 +159,7 @@ void Session::images_done() { m_.encoder().release(); }
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
     if (stale_ && pos > 0) return stale();
+    keep_before(pos);
     if (n_rows < 1) return {model::Status::Error, "museglimmer: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
@@ -167,8 +172,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
         try {
-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
-            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
+            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, false, 0, true, false);
+            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }

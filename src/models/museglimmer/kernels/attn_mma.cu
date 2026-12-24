@@ -309,9 +309,21 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         if constexpr (KF == (int) KvType::N4) {
             const uint32_t c0 = (raw[r0 * C::kRowF + (d0 >> 1)] >> ((d0 & 1) * 4)) & 15u;
             const uint32_t c1 = (raw[r1 * C::kRowF + (d1 >> 1)] >> ((d1 & 1) * 4)) & 15u;
-            const float s0 = kv4_scale_value(raw[r0 * C::kRowF + HD / 2 + d0 / kKvGroup4]);
-            const float s1 = kv4_scale_value(raw[r1 * C::kRowF + HD / 2 + d1 / kKvGroup4]);
-            return pack_h2(kv4_value(c0) * s0, kv4_value(c1) * s1);
+            const unsigned s0 = raw[r0 * C::kRowF + HD / 2 + d0 / kKvGroup4];
+            const unsigned s1 = raw[r1 * C::kRowF + HD / 2 + d1 / kKvGroup4];
+            const __half2 sc_h2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (s0 | (s1 << 8)), __NV_E4M3));
+            const unsigned sc2 = *reinterpret_cast<const unsigned*>(&sc_h2);
+            unsigned out;
+            asm("{\n"
+                ".reg .b8 b;\n"
+                ".reg .b32 t;\n"
+                "cvt.u8.u32 b, %1;\n"
+                "cvt.rn.f16x2.e2m1x2 t, b;\n"
+                "mul.rn.f16x2 %0, t, %2;\n"
+                "}\n"
+                : "=r"(out)
+                : "r"(c0 | (c1 << 4)), "r"(sc2));
+            return out;
         } else {
             const unsigned u0 = raw[r0 * C::kRowF + d0], u1 = raw[r1 * C::kRowF + d1];
             if constexpr (KF == (int) KvType::F8) {
@@ -472,7 +484,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             cp_commit();
             if (!wact || tile < wt0 || tile > wt1) continue;   // another row's tile
             float s[kKeys / 8][4] = {};
-                    unsigned sl[kKeys / 8][2] = {};
+            unsigned sl[kKeys / 8][2] = {};
             if constexpr (R::kFrag) {
                 const __half* Rt = reinterpret_cast<const __half*>(sm + buf * R::kStage);
                 qk.template operator()<true>(Rt, s, sl);
