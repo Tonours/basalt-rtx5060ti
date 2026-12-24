@@ -10,7 +10,7 @@ add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu sr
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
   src/models/museglimmer/kernels/stq_dense_ws_spec.cu src/models/museglimmer/kernels/stq_dense_rows.cu
   src/models/museglimmer/kernels/stq_prompt.cu src/models/museglimmer/kernels/draft_glue.cu
-  src/models/museglimmer/kernels/nvfp4_head_screen.cu)
+  src/models/museglimmer/kernels/draft_head.cu src/models/museglimmer/kernels/nvfp4_head_screen.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 ${_gpu_runtime_target})
@@ -117,4 +117,9 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_head_screen_test PRIVATE museglimmer_kernels kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_head_screen COMMAND museglimmer_head_screen_test)
   set_tests_properties(museglimmer_head_screen PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the drafter's head through its factor against a host reference and the 2-bit screen, CUDA graph replay (GPU, synthetic)
+  add_executable(museglimmer_draft_head_test tests/models/museglimmer/draft_head_test.cu)
+  target_link_libraries(museglimmer_draft_head_test PRIVATE museglimmer_kernels kernels window_gemm ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_draft_head COMMAND museglimmer_draft_head_test)
+  set_tests_properties(museglimmer_draft_head PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
