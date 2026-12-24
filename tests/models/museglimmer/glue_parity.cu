@@ -1,6 +1,7 @@
 // tests/models/museglimmer/glue_parity.cu - Muse Glimmer's glue kernels (embed_rows, add_norm, add_norm_pack, ffn_end) and
 // the decode attention's merge against plain references (a thread per value walking the row in a loop, thread 0 walking the
-// chunks): the same bits, at window widths and at a prompt chunk's rows. embed_rows also against the values in double.
+// chunks): the same bits, at window widths and at a prompt chunk's rows. embed_rows also against the values in double, and
+// tree_compact against the same moves on the host.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -348,6 +349,67 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     for (void* p : {(void*) dq, (void*) dg, (void*) dk, (void*) dv, (void*) dp, (void*) scr, (void*) aa, (void*) ab}) cudaFree(p);
 }
 
+// tree_compact on a random tree: the path's cells (in rings, a cell's bytes apart or side by side with other layers'), rows
+// and positions, against the same moves on the host along the nodes marked as reached
+void compact(int64_t w0, int nodes, int keep_of_4, std::mt19937& g) {
+    constexpr int kLayers = 3;
+    constexpr int64_t kCells[kLayers] = {71, 2048, 97}, kCell[kLayers] = {264, 516, 1024}, kStride[kLayers] = {264, 1320, 0};
+    constexpr int64_t kRow = 26624;
+    mg::TreeCompact t;
+    std::vector<int32_t> picks((size_t) nodes), next((size_t) nodes, 1000), path{0};
+    std::vector<char> reached((size_t) nodes, 0);
+    for (int32_t& p : picks) p = (int32_t) (1000 + g() % 4);
+    reached[0] = 1;
+    for (int c = 1; c < nodes; ++c) {   // a node's children take its tokens in turn, now and then its pick
+        const int at = (int) (g() % (unsigned) c);
+        t.parents[c] = at;
+        t.tokens[c] = next[(size_t) at]++;
+        if (t.tokens[c] == 1000 && (int) (g() % 4) < keep_of_4) picks[(size_t) at] = 1000;
+    }
+    for (int c = 1; c < nodes; ++c)
+        if ((reached[(size_t) c] = reached[(size_t) t.parents[c]] && t.tokens[c] == picks[(size_t) t.parents[c]])) path.push_back(c);
+    int32_t walked[mg::kTreeSlots - 1] = {};
+    if (mg::tree_path(picks.data(), t.tokens, t.parents, nodes, walked) != (int) path.size() ||
+        !std::equal(path.begin(), path.end(), walked))
+        std::printf("FAIL tree_path nodes %d\n", nodes), ++fails;
+    std::vector<std::vector<uint8_t>> host;
+    std::vector<uint8_t*> dev;
+    const auto buffer = [&](int64_t bytes) {
+        std::vector<uint8_t> h((size_t) bytes);
+        for (uint8_t& v : h) v = (uint8_t) g();
+        dev.push_back(up(h));
+        host.push_back(std::move(h));
+        return dev.back();
+    };
+    const auto move = [&](std::vector<uint8_t>& h, int64_t stride, int64_t bytes, int64_t first, int64_t cap) {
+        for (size_t k = 1; k < path.size(); ++k)
+            std::memmove(h.data() + (first + (int64_t) k) % cap * stride, h.data() + (first + path[k]) % cap * stride, (size_t) bytes);
+    };
+    int32_t* dp = up(picks);
+    t.n = kLayers, t.w0 = w0, t.nodes = nodes, t.picks = dp;
+    for (int l = 0; l < kLayers; ++l) {
+        const int64_t stride = kStride[l] ? kStride[l] : kCell[l];
+        t.cell_bytes[l] = (int32_t) kCell[l];
+        t.c[l].cap = kCells[l], t.c[l].cs = t.c[l].vcs = kStride[l];
+        t.c[l].k = buffer(kCells[l] * stride);
+        move(host.back(), stride, kCell[l], w0, kCells[l]);
+        t.c[l].v = buffer(kCells[l] * stride);
+        move(host.back(), stride, kCell[l], w0, kCells[l]);
+    }
+    t.rows = buffer(nodes * kRow), t.row_bytes = kRow;
+    move(host.back(), kRow, kRow, 0, nodes);
+    t.pos = reinterpret_cast<int32_t*>(buffer(nodes * 12));
+    for (int i = 0; i < 3 * nodes; ++i) reinterpret_cast<int32_t*>(host.back().data())[i] = (int32_t) (w0 + i / 3);
+    mg::tree_compact(t, nullptr);
+    for (size_t i = 0; i < dev.size(); ++i) {
+        uint8_t* want = up(host[i]);
+        ok("tree_compact", nodes, want, dev[i], host[i].size());
+        cudaFree(want);
+        cudaFree(dev[i]);
+    }
+    cudaFree(dp);
+}
+
 __global__ void ref_softcap(const float* x, int ld, int n, float mult, float cap, float* y) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[blockIdx.y * n + i] = cap * tanhf(x[blockIdx.y * ld + i] * mult * (1.0f / cap));
@@ -391,6 +453,9 @@ int main() {
     softcap(5, 1024, 1025, 0, g);
     softcap(2, 1024, 1024, 1, g);
     merge(16, 2048, 8184, mg::KvType::I8, g);   // the path straddles the end of the ring
+    for (const int64_t w0 : {0, 33, 2041, 100000})
+        for (int nodes : {1, 2, 7, 16, 16, 16, 64})
+            for (int keep = 1; keep <= 4; ++keep) compact(w0, nodes, keep, g);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;

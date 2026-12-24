@@ -162,17 +162,39 @@ struct Attn {
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
 };
-/// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
-/// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
-/// before it is read).
+/// The rows a tree window keeps: from its root (row 0) down through the child whose token is its parent's pick. Writes them
+/// to `path` (the k-th at depth k, rising: a row's parent comes before it) and returns how many they are.
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline int tree_path(const int32_t* picks, const int32_t* tokens, const int32_t* parents, int rows, int32_t* path) {
+    int len = 0;
+    for (int at = 0; at >= 0;) {
+        path[len++] = at;
+        int next = -1;
+        for (int c = at + 1; c < rows && next < 0; ++c)
+            if (parents[c] == at && tokens[c] == picks[at]) next = c;
+        at = next;
+    }
+    return len;
+}
+/// A tree window's kept path (tree_path of its picks, read on the card) into place: in every layer's caches (`n` layers, k
+/// and v), the cell of position w0 + path[k] copied to the cell of w0 + k, and row path[k] of `rows` to row k, for each k
+/// in order (path[k] >= k and rising, so no source is overwritten before it is read). `pos` takes the positions the
+/// window's rows then stand for, w0 + k (every axis), the ones past the path included.
 constexpr int kTreeLayers = 64;
 struct TreeCompact {
     SegKv c[kTreeLayers];
     int n = 0;
     int32_t cell_bytes[kTreeLayers] = {};   ///< each layer's kv_cell_bytes
     int64_t w0 = 0;
-    int32_t path[64];
-    int len = 0;
+    const int32_t* picks = nullptr;         ///< [nodes]
+    int32_t tokens[kTreeSlots - 1] = {};
+    int32_t parents[kTreeSlots - 1] = {};
+    int nodes = 0;
+    void* rows = nullptr;                   ///< [nodes][row_bytes], or null
+    int64_t row_bytes = 0;                  ///< a multiple of 16
+    int32_t* pos = nullptr;                 ///< [nodes][3], or null
 };
 void tree_compact(const TreeCompact& t, void* stream);
 /// Stages contiguous global KV cells from host NUMA VMM into device VRAM staging buffers before `attn_decode` or

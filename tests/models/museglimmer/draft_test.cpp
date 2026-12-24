@@ -3,12 +3,15 @@
 // sessions on the same prompt) offers the path through its candidates: the reference's 15 draft ids exactly, their
 // confidences within 0.018, and the same block for both sessions bit for bit. A block drafted alone (draft_begin) offers
 // the candidates' best-first tree for a solo window instead: 15 nodes marked by the chance 2, the first the path's first
-// draft, and the same tree when drafted again. Needs a Muse Glimmer pack with its drafter (argument or
+// draft, and the same tree when drafted again. Conversations decoded over such trees, two sessions taking turns, give the
+// tokens, logits and log probabilities of windows of one row. Needs a Muse Glimmer pack with its drafter (argument or
 // BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. The oracle follows PierpaoloPernici's community port (its
 // reference's first draft after this anchor).
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/pack.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -79,6 +82,116 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
         }
         check(exact, "every logit matches the regular blocks at lookup width " + std::to_string(n));
     }
+}
+
+// A conversation decoded by windows of one row, or of the drafter's block.
+struct Talk {
+    model::ModelSession& s;
+    int vocab;
+    kernels::SamplerParams sp;
+    std::vector<int32_t> ids{};       // the prompt, then the reply
+    size_t prompt = 0;
+    int trees = 0, branched = 0;      // windows verified as trees; those whose kept path leaves out a row before its end
+    bool redrawn = true;              // a row drawn again gives its pick
+    std::vector<std::vector<float>> logits{}, lps{};   // a reply token's row, when asked for
+    static constexpr int kTop = 4;    // the likeliest tokens a log probability row lists
+
+    void read(const std::vector<int32_t>& text) {   // the last token is the first window's
+        ids = text, prompt = text.size();
+        int32_t next = -1;
+        model::DecodeRequest r;
+        r.tokens = ids.data(), r.n_tokens = (int) prompt - 1, r.pos = 0, r.next_token = &next;
+        need(s.kv_back(512), "kv_back");
+        need(s.decode_window(r), "read the prompt");
+    }
+    int made() const { return (int) (ids.size() - prompt); }
+    model::DecodeRequest request(const int32_t* rows, int n, int32_t* picks) {
+        sp.counter = (uint64_t) made();
+        model::DecodeRequest r;
+        r.tokens = rows, r.n_tokens = n, r.pos = (int64_t) ids.size() - 1, r.row_tokens = picks, r.sampling = &sp;
+        return r;
+    }
+    void window(bool drafts, bool ask) {
+        int32_t rows[16] = {ids.back()}, picks[16] = {};
+        float conf[16];
+        int n = 0, kept = -1;
+        if (drafts) {
+            need(s.draft_begin(rows[0], (int64_t) ids.size() - 1, 15), "draft_begin");
+            need(s.draft_end(rows + 1, conf, 15, n, {}), "draft_end");
+        }
+        model::DecodeRequest r = request(rows, n + 1, picks);
+        r.tree_accepted = &kept;
+        need(s.decode_window(r), "decode");
+        if (kept >= 0) ++trees;
+        else
+            for (kept = 0; kept < n && rows[kept + 1] == picks[kept]; ++kept) {}
+        for (int k = 1; k <= kept; ++k)
+            if (rows[k] != picks[k - 1]) {
+                ++branched;
+                break;
+            }
+        const size_t at = (size_t) made();
+        ids.insert(ids.end(), picks, picks + kept + 1);
+        logits.resize((size_t) made());
+        lps.resize((size_t) made());
+        if (!ask) return;
+        std::vector<float> lp((size_t) (kept + 1) * kernels::kLogprobStride);
+        need(s.row_logprobs(0, kept + 1, picks, kTop, lp.data()), "row_logprobs");
+        for (int k = 0; k <= kept; ++k) {
+            logits[at + (size_t) k].resize((size_t) vocab);
+            need(s.copy_logits(k, logits[at + (size_t) k].data()), "copy_logits");
+            lps[at + (size_t) k].assign(lp.begin() + k * kernels::kLogprobStride, lp.begin() + k * kernels::kLogprobStride + 2 + 2 * kTop);
+            int32_t again = -1;
+            need(s.resample_row(k, nullptr, nullptr, again), "resample_row");
+            redrawn = redrawn && again == picks[k];
+        }
+    }
+};
+
+// Two conversations over the drafter's trees, their sessions taking turns on the shared scratch with a batch window now
+// and then, against each decoded alone by windows of one row.
+void check_trees(model::ModelSession* const* ss, int vocab, const std::string& name, const kernels::SamplerParams& sp) {
+    const std::vector<int32_t> text[2] = {{954, 7963, 323, 11698, 373}, {954, 6996, 323, 290, 6996, 373, 310, 290, 3721, 26, 589}};
+    constexpr int kReply = 48;
+    std::vector<Talk> one, tree;
+    for (int k = 0; k < 2; ++k) {
+        one.push_back({*ss[k], vocab, sp});
+        one[(size_t) k].read(text[k]);
+        while (one[(size_t) k].made() < kReply) one[(size_t) k].window(false, true);
+    }
+    for (int k = 0; k < 2; ++k) {
+        tree.push_back({*ss[k], vocab, sp});
+        tree[(size_t) k].read(text[k]);
+    }
+    constexpr int kTurns[] = {0, 0, 1, 0, 1, 1, 2};   // 2: both in one window
+    for (int i = 0; tree[0].made() < kReply || tree[1].made() < kReply; ++i) {
+        if (const int turn = kTurns[i % 7]; turn < 2) {
+            tree[(size_t) turn].window(true, i % 3 == 2);
+            continue;
+        }
+        int32_t picks[2] = {-1, -1};
+        const model::DecodeRequest both[2] = {tree[0].request(&tree[0].ids.back(), 1, &picks[0]),
+                                              tree[1].request(&tree[1].ids.back(), 1, &picks[1])};
+        need(ss[0]->decode_batch(ss, both, 2), "decode_batch");
+        for (int k = 0; k < 2; ++k) tree[(size_t) k].ids.push_back(picks[k]);
+    }
+    for (int k = 0; k < 2; ++k) {
+        const Talk &a = one[(size_t) k], &b = tree[(size_t) k];
+        const std::string who = name + ", conversation " + std::to_string(k);
+        check(std::equal(a.ids.begin(), a.ids.begin() + (int) a.prompt + kReply, b.ids.begin()), who + ": the plain windows' tokens");
+        int asked = 0;
+        bool same = true;
+        for (size_t i = 0; i < std::min(a.logits.size(), b.logits.size()); ++i) {
+            if (b.logits[i].empty()) continue;
+            ++asked;
+            same = same && std::memcmp(a.logits[i].data(), b.logits[i].data(), (size_t) vocab * sizeof(float)) == 0 &&
+                   std::memcmp(a.lps[i].data(), b.lps[i].data(), a.lps[i].size() * sizeof(float)) == 0;
+        }
+        check(asked > 0 && same, who + ": the plain windows' logits and log probabilities on the kept rows");
+        check(a.redrawn && b.redrawn, who + ": a row drawn again gives its pick");
+        std::printf("  %s: %d tree windows, %d kept a branch, %d rows asked\n", who.c_str(), b.trees, b.branched, asked);
+    }
+    check(tree[0].trees > 0 && tree[1].trees > 0 && tree[0].branched + tree[1].branched > 0, name + ": trees and branches were verified");
 }
 
 }  // namespace
@@ -172,6 +285,14 @@ int main(int argc, char** argv) {
     check(marked, "a lone block offers 15 tree nodes, each marked by the chance 2");
     check(tn[0] > 0 && tids[0][0] == (own_rounding ? ids[0][0] : want_ids[0]), "the tree's first node is the path's first draft");
     check(tn[1] == tn[0] && std::memcmp(tids[0], tids[1], sizeof tids[0]) == 0, "the same anchor drafts the same tree bit for bit");
+    kernels::SamplerParams greedy, narrow, wide;
+    greedy.greedy = true, greedy.temperature = 0.f;
+    narrow.top_k = 64, narrow.seed = 11;
+    wide.top_k = 0, wide.seed = 12;
+    const int vocab = started.model->desc().n_vocab;
+    check_trees(ss, vocab, "greedy", greedy);
+    check_trees(ss, vocab, "top 64 drawn", narrow);
+    check_trees(ss, vocab, "every token drawn", wide);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

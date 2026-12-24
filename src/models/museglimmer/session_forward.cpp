@@ -36,6 +36,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const bool use_vhead = vhead && head > 0 && !m_.cut().split() && !m_.pack().mx8 && m_.has_head_screen() &&
                            x_->head_scr != nullptr && vhead_x_ != nullptr;
     const bool use_vgreedy = use_vhead && vhead_greedy;
+    claim();
+    tree_head_ = false;
     stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
@@ -186,8 +188,10 @@ bool Session::ensure_exact_logits(std::string& err) {
         return false;
     }
     const Mat& hm = m_.head();
-    product(*x_, hm, x_->hraw, hm.rows, head_rows_, vhead_x_, stream_);
-    softcap_rows(x_->hraw, hm.rows, head_rows_, g_.n_vocab, g_.out_mult, g_.softcap, logits_, stream_);
+    const int rows = tree_head_ ? kept_[head_rows_ - 1] + 1 : head_rows_;
+    claim();
+    product(*x_, hm, x_->hraw, hm.rows, rows, vhead_x_, stream_);
+    softcap_rows(x_->hraw, hm.rows, rows, g_.n_vocab, g_.out_mult, g_.softcap, logits_, stream_);
     head_exact_ = check(err) && cudaStreamSynchronize(stream_) == cudaSuccess;
     if (!head_exact_ && err.empty()) err = "the head failed";
     return head_exact_;

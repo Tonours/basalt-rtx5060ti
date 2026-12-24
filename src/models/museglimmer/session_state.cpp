@@ -293,8 +293,8 @@ void Session::clear_graphs() {
 
 void Session::kv_trim(int64_t positions) {
     keep_before(positions);
+    cudaStreamSynchronize(stream_);   // a window's work past its picks may still run on the cells
     if (positions <= 0) {
-        cudaStreamSynchronize(stream_);
         split_sync();
         clear_graphs();
         draft_reset(0);   // the drafter's rings go with the fixed region

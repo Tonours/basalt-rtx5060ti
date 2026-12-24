@@ -124,10 +124,11 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     note_commit(ds, p0, keep);
 }
 
-void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s) {
+void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s, bool placed) {
     if (!ds_) return;
     DraftScratch& d = x_->draft;
-    upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
+    if (!placed) upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
+    bk::PdlScope pdl(true, true);
     commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
 }
 

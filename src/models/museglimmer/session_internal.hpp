@@ -64,8 +64,9 @@ inline int64_t host_dma_prefix(int64_t min_pos) {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 
-// The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
-// returns, and a batch window syncs every session's stream before it starts) for R rows, and the batch windows' graphs.
+// The forward scratch every session of the model shares (one call at a time: a call syncs its stream before it returns, or
+// leaves work running that the next call to take the scratch waits for on the card (draft_done); a batch window syncs every
+// session's stream before it starts) for R rows, and the batch windows' graphs.
 // The main one holds a batch window's rows and the prompt path; `side` a decode window's, for a slot's short prompt chunk
 // read beside the batch windows (on the reading thread). One session runs no batch window and reads nothing beside one:
 // it has neither `side` nor the batch logits.
@@ -91,7 +92,7 @@ struct Shared {
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
-    cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
+    cudaEvent_t draft_done = nullptr;                                    // the last drafter pass or window's commit on `draft`
     void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
     uint64_t kv_cap_bytes = 0;
     int kv_stage_slots = 0;
@@ -268,17 +269,21 @@ private:
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
-    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
-    // A window may return with its drafter commit still running when the model has one session: no other session's call
-    // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
-    // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
+    void commit_behind(int n, int64_t pos);
+    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_, tree_head_ ? kept_ : nullptr}; }
     bool alone() const { return m_.sessions() == 1; }
+    // Takes the shared scratch: what this call launches runs after what the last one left running on it. A solo window
+    // returns with its picks, its kept path's moves and its drafter commit still running.
+    void claim() {
+        if (sh_->draft_done) cudaStreamWaitEvent(stream_, sh_->draft_done, 0);
+    }
     // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index
     // `pre_picked`: true when `pick_` was already populated by the screened greedy head inside forward()
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
                         const int32_t* offsets = nullptr, bool pre_picked = false);
-    // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
-    void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
+    // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings (`placed`: the scratch's cpos holds their
+    // positions already); the rings' content set to start at pos
+    void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s, bool placed = false);
     void draft_reset(int64_t pos);
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
@@ -316,6 +321,9 @@ private:
     bool head_exact_ = true;        // false when logits_ came from two-stage screened verify head
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
+    int32_t kept_[kTreeNodes] = {};   // a tree window's kept path: row k of the request is row kept_[k] of the window's head
+    bool tree_head_ = false;          // the last window's head rows are a tree's (kept_)
+    cudaEvent_t copied_ = nullptr;    // what a solo window hands the host is in its pinned copy (pick_h_)
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     // The server can return the buffers just restored by this session. A write, trim or

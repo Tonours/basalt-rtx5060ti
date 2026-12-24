@@ -303,20 +303,40 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     }
 }
 
-// grid (layer, k / v): a block copies its cache's cells of the path in order
-__global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
-    const SegKv& c = t.c[blockIdx.x];
-    uint8_t* base = static_cast<uint8_t*>(blockIdx.y ? c.v : c.k);
-    const int cb = t.cell_bytes[blockIdx.x];
-    const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : cb;
-    const int n4 = cb / 4;
-    for (int k = 1; k < t.len; ++k) {
-        if (t.path[k] == k) continue;
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((t.w0 + t.path[k]) % c.cap) * stride);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((t.w0 + k) % c.cap) * stride);
-        for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
+// Words i0 .. i0 + n - 1 of the path's rows into place, in order: row r of `base` is `stride` bytes long, in cell (w0 + r) % cap.
+template <class Word>
+__device__ __forceinline__ void compact_rows(const int32_t* path, int len, void* base, int64_t stride, int64_t w0, int64_t cap, int i0,
+                                             int n) {
+    uint8_t* at = static_cast<uint8_t*>(base);
+    for (int k = 1; k < len; ++k) {
+        if (path[k] == k) continue;
+        const Word* src = reinterpret_cast<const Word*>(at + ((w0 + path[k]) % cap) * stride) + i0;
+        Word* dst = reinterpret_cast<Word*>(at + ((w0 + k) % cap) * stride) + i0;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
         __syncthreads();
     }
+}
+
+// blocks 0 .. 2 n - 1: a layer's k or v cells; then kRowSlices blocks, each a slice of every row, the first the positions too
+constexpr int kRowSlices = 4;
+__global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
+    __shared__ int32_t picks[kTreeSlots - 1], path[kTreeSlots - 1];
+    __shared__ int len;
+    const int b = blockIdx.x, l = b / 2, i = threadIdx.x;
+    if (i < t.nodes) picks[i] = t.picks[i];
+    __syncthreads();
+    if (i == 0) len = tree_path(picks, t.tokens, t.parents, t.nodes, path);
+    __syncthreads();
+    if (l < t.n) {
+        const SegKv& c = t.c[l];
+        const int64_t cs = b & 1 ? c.vcs : c.cs;
+        compact_rows<uint32_t>(path, len, b & 1 ? c.v : c.k, cs ? cs : t.cell_bytes[l], t.w0, c.cap, 0, t.cell_bytes[l] / 4);
+        return;
+    }
+    const int slice = b - 2 * t.n;
+    if (slice == 0 && t.pos && i < 3 * t.nodes) t.pos[i] = (int32_t) (t.w0 + i / 3);
+    const int words = (int) (t.row_bytes / 16), n = (words + kRowSlices - 1) / kRowSlices;
+    if (t.rows) compact_rows<uint4>(path, len, t.rows, t.row_bytes, 0, INT64_MAX, slice * n, min(n, words - slice * n));
 }
 
 // Coalesced host NUMA VMM -> VRAM copy of global KV keys and values into device staging so attention reads from VRAM
@@ -410,11 +430,12 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
 }
 
 void tree_compact(const TreeCompact& t, void* stream) {
-    if (t.len <= 1 || t.n <= 0) return;
-    if (t.n > kTreeLayers) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+    if (t.nodes <= 0) return;
+    if (t.nodes > kTreeSlots - 1 || !t.picks) throw std::invalid_argument("museglimmer tree_compact: unsupported tree");
+    if (t.n < 0 || t.n > kTreeLayers || t.row_bytes % 16) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
     for (int l = 0; l < t.n; ++l)
         if (t.cell_bytes[l] <= 0 || t.cell_bytes[l] % 4) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
-    tree_compact_kernel<<<dim3((unsigned) t.n, 2), 256, 0, (cudaStream_t) stream>>>(t);
+    tree_compact_kernel<<<2 * (unsigned) t.n + kRowSlices, 256, 0, (cudaStream_t) stream>>>(t);
     check("tree_compact");
 }
 
