@@ -305,7 +305,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
         p.sh = s;
         p.kv_type = m_.layer_kv_type(l);
-        p.q_out = x.qp;
+        p.q_out = x.qp, p.decode = true;
         p.kv = kv_segs(l);
         p.tree = tree_pos;
         p.warm_keys = (m_.layer_host_vmm(l) && s.window == 0) ? 0 : kWarmKeys;

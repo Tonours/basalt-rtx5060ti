@@ -1,12 +1,16 @@
 // src/models/museglimmer/kernels/kv_fp4.cuh - the NVFP4 KV cache's rows (KvType::N4), as Meta publishes it for the global
 // layers: groups of 16 channels, each an E4M3 scale (the group's largest |value| / 6, rounded to nearest E4M3) and E2M1
 // codes rounded to nearest (ties to even) against the decoded scale, no tensor scale. A code's value times its scale is
-// exact in fp16, so decoding to fp16 rounds nothing. The format's layout is kernels.hpp's kv_cell_bytes. Device inlines.
+// exact in fp16, so decoding to fp16 rounds nothing. The format's layout is kernels.hpp's kv_cell_bytes. Then the queries
+// the decode attention multiplies such a cache by. Device inlines.
 #pragma once
+
+#include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::museglimmer {
@@ -43,6 +47,12 @@ __device__ __forceinline__ float kv4_value(uint32_t code) {
     return __half2float(__ushort_as_half((unsigned short) (((code & 8u) << 12) | ((code & 7u) << 9)))) * 16384.0f;
 }
 
+/// The value of kv4_code(v).
+__device__ __forceinline__ float kv4_round(float v) {
+    const float a = fminf(fabsf(v), 6.0f), up = a < 2.0f ? 2.0f : a < 4.0f ? 1.0f : 0.5f, down = a < 2.0f ? 0.5f : a < 4.0f ? 1.0f : 2.0f;
+    return copysignf(rintf(a * up) * down, v);
+}
+
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
@@ -65,5 +75,20 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
         : "r"(codes), "r"(sc2));
     return out;
 }
+
+/// A decode query over an NVFP4 cache: a head's 128 values times a power of two (their largest into [128, 256)) as a sum of
+/// kTerms NVFP4 rows, each the rounding of what the rows before it leave. A term multiplies the cache's codes as they are
+/// stored on the NVFP4 products (m16n8k64: 64 channels a step), so the rows are kept as those products' A fragments, a
+/// key/value head's 16 query heads their rows. Lane 4 g + t of (row, key/value head) reads kTermWords words:
+///   [8 m + 4 s + x]       term m, step s: the codes of channels 64 s + 32 (x >> 1) + 8 t + 0..7 of query head g + 8 (x & 1)
+///   [8 kTerms + 2 m + s]  term m, step s: the four scale bytes of query head g + 8 (t & 1)
+///   [10 kTerms + e]       query head g + 8 e: one over its power of two, fp32
+constexpr int kTerms = 3;
+constexpr int kTermWords = (10 * kTerms + 2 + 3) / 4 * 4;
+/// Key/value head h's fragments of row r in attn_prep's q_out, whose rows keep the stride of fp32 ones.
+__host__ __device__ __forceinline__ size_t term_offset(int r, int h, int n_head) {
+    return ((size_t) r * n_head + (size_t) h * kMaxGroup) * kHeadDim;
+}
+static_assert(32 * kTermWords <= kMaxGroup * kHeadDim, "a group's fragments fit in its fp32 rows");
 
 }  // namespace basalt::models::museglimmer

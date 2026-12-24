@@ -2,10 +2,11 @@
 //  - the format: a cache cell's bytes written by attn_prep (the values' exactly, the keys' within a code step after their
 //    norm), against a quantizer written from the format's definition (an E4M3 scale per 16 channels = amax / 6 to nearest,
 //    E2M1 codes to nearest with ties to the even code, no tensor scale);
-//  - the decode attention over an NVFP4 cache gives the bits of the same cache held as fp16 (the decoded values are exact in
-//    fp16), a window's rows together or alone;
+//  - the decode attention over an NVFP4 cache against the same cache held as fp16 (the decoded values are exact in fp16), whose
+//    scores take the fp32 queries where the NVFP4 cache's take their terms; a window's rows together or alone, bit for bit;
 //  - the prompt attention over an NVFP4 cache against a double reference over the decoded values.
 // Exits 77 without a GPU.
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -23,6 +24,7 @@
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
+namespace bk = basalt::kernels;
 
 namespace {
 
@@ -165,9 +167,9 @@ void write_format(int rows) {
 }
 
 // ---- the decode attention over a random NVFP4 cache against the same values held as fp16
-void decode(int rows, int window, int pos0) {
+void decode(int rows, int pos0) {
     constexpr int cap = 8192;
-    std::mt19937 g(5 + rows + window + pos0);
+    std::mt19937 g(5 + rows + pos0);
     std::normal_distribution<float> nd(0.f, 1.f);
     const int64_t cb = mg::kv_cell_bytes(mg::KvType::N4, KV, HD);
     std::vector<uint8_t> k4((size_t) cap * cb), v4(k4.size());
@@ -182,49 +184,67 @@ void decode(int rows, int window, int pos0) {
         dequantize_cell(&v4[(size_t) c * cb], y.data());
         for (int i = 0; i < KV * HD; ++i) k16[(size_t) c * KV * HD + i] = __float2half(x[(size_t) i]), v16[(size_t) c * KV * HD + i] = __float2half(y[(size_t) i]);
     }
-    std::vector<float> q((size_t) rows * H * HD), gate(q.size());
+    std::vector<float> q((size_t) rows * H * HD), gate(q.size()), kv((size_t) rows * KV * HD, 1.f);
     for (float& t : q) t = nd(g);
     for (float& t : gate) t = nd(g) * 2.f;
-    std::vector<int32_t> pos(rows);
-    for (int r = 0; r < rows; ++r) pos[r] = pos0 + r;
-    float *dq = up(q), *dg = up(gate), *scr = nullptr;
-    int32_t* dp = up(pos);
+    std::vector<int32_t> pos(rows), row(rows);
+    for (int r = 0; r < rows; ++r) pos[r] = pos0 + r, row[r] = r;
+    std::vector<float> lo(mg::rope_lo_floats(HD)), hi(mg::rope_hi_floats(HD, 256));
+    mg::rope_tables(HD, 0, 5e5, 256, lo.data(), hi.data());
+    float *dq = up(q), *dg = up(gate), *dkv = up(kv), *dlo = up(lo), *dhi = up(hi), *scr = nullptr;
+    int32_t *dp = up(pos), *drow = up(row);
     uint8_t *d4k = up(k4), *d4v = up(v4);
     __half *d16k = up(k16), *d16v = up(v16);
     ck(cudaMalloc(&scr, mg::attn_scratch_floats(rows, H, HD) * 4));
     uint16_t *a4 = nullptr, *a16 = nullptr, *one = nullptr;
     const size_t on = (size_t) rows * H * HD;
     ck(cudaMalloc(&a4, on * 2)), ck(cudaMalloc(&a16, on * 2)), ck(cudaMalloc(&one, on * 2));
+    // the queries both ways, their keys and values to cells the attention does not read
+    float *q32 = nullptr, *q4 = nullptr;
+    uint8_t* cells = nullptr;
+    ck(cudaMalloc(&q32, on * 4)), ck(cudaMalloc(&q4, on * 4)), ck(cudaMalloc(&cells, (size_t) rows * cb));
+    mg::Prep p;
+    p.q = dq, p.k = p.v = dkv, p.ldq = H * HD, p.ldk = p.ldv = KV * HD, p.pos = drow, p.rope = {dlo, dhi};
+    p.sh.n_head = H, p.sh.n_kv = KV, p.kv_type = mg::KvType::N4;
+    p.kv.c[0] = {cells, cells, rows, cb, cb};
+    p.q_out = q32;
+    mg::attn_prep(p, rows, nullptr);
+    p.q_out = q4, p.decode = true;
+    mg::attn_prep(p, rows, nullptr);
     mg::Attn a;
-    a.q = dq, a.pos = dp, a.gate = dg, a.ld_gate = H * HD;
-    a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = window > 0 ? 64 : 0, a.sh.window = window;
-    a.max_keys = window > 0 ? window : cap;
+    a.q = q4, a.pos = dp, a.gate = dg, a.ld_gate = H * HD;
+    a.sh.n_head = H, a.sh.n_kv = KV;
+    a.max_keys = cap;
     a.scratch = scr;
     a.kv_type = mg::KvType::N4;
-    a.kv.c[0].k = d4k, a.kv.c[0].v = d4v, a.kv.c[0].cap = cap, a.kv.c[0].cs = a.kv.c[0].vcs = cb;
+    a.kv.c[0] = {d4k, d4v, cap, cb, cb};
     a.act = a4;
     mg::attn_decode(a, rows, nullptr);
-    a.kv_type = mg::KvType::F16;
-    a.kv.c[0].k = d16k, a.kv.c[0].v = d16v, a.kv.c[0].cs = a.kv.c[0].vcs = 0;
-    a.act = a16;
-    mg::attn_decode(a, rows, nullptr);
-    // each row alone over the NVFP4 cache
-    a.kv_type = mg::KvType::N4;
-    a.kv.c[0].k = d4k, a.kv.c[0].v = d4v, a.kv.c[0].cs = a.kv.c[0].vcs = cb;
-    for (int r = 0; r < rows; ++r) {
+    for (int r = 0; r < rows; ++r) {   // each row alone
         mg::Attn o = a;
-        o.q = dq + (size_t) r * H * HD, o.pos = dp + r, o.gate = dg + (size_t) r * H * HD, o.act = one + (size_t) r * H * HD;
+        o.q = q4 + (size_t) r * H * HD, o.pos = dp + r, o.gate = dg + (size_t) r * H * HD, o.act = one + (size_t) r * H * HD;
         mg::attn_decode(o, 1, nullptr);
     }
+    a.kv_type = mg::KvType::F16;
+    a.q = q32, a.kv.c[0] = {d16k, d16v, cap, 0, 0};
+    a.act = a16;
+    mg::attn_decode(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
     const auto h4 = down(a4, on), h16 = down(a16, on), h1 = down(one, on);
+    double worst = 0, e2 = 0, r2 = 0;
+    for (size_t i = 0; i < on; ++i) {
+        const double u = bk::f32_from_bf16(h4[i]), v = bk::f32_from_bf16(h16[i]);
+        worst = std::max(worst, std::fabs(u - v)), e2 += (u - v) * (u - v), r2 += v * v;
+    }
+    const double rel = std::sqrt(e2 / std::max(r2, 1e-300));
+    std::printf("  decode rows %d pos %d: against fp16 cells max abs %.3g, relative rms %.3g\n", rows, pos0, worst, rel);
     char what[96];
-    std::snprintf(what, sizeof what, "decode NVFP4 == fp16 of the decoded values: rows %d window %d pos %d", rows, window, pos0);
-    check(h4 == h16, what);
-    std::snprintf(what, sizeof what, "decode NVFP4 rows alone == together: rows %d window %d pos %d", rows, window, pos0);
+    std::snprintf(what, sizeof what, "decode NVFP4 against fp16 of the decoded values: rows %d pos %d", rows, pos0);
+    check(rel < 5e-3 && worst < 3e-2, what);
+    std::snprintf(what, sizeof what, "decode NVFP4 rows alone == together: rows %d pos %d", rows, pos0);
     check(h4 == h1, what);
-    for (void* t : {(void*) dq, (void*) dg, (void*) scr, (void*) dp, (void*) d4k, (void*) d4v, (void*) d16k, (void*) d16v, (void*) a4,
-                    (void*) a16, (void*) one})
+    for (void* t : {(void*) dq, (void*) dg, (void*) dkv, (void*) dlo, (void*) dhi, (void*) scr, (void*) dp, (void*) drow, (void*) d4k, (void*) d4v,
+                    (void*) d16k, (void*) d16v, (void*) a4, (void*) a16, (void*) one, (void*) q32, (void*) q4, (void*) cells})
         cudaFree(t);
 }
 
@@ -512,9 +532,8 @@ int main(int argc, char** argv) {
         return 77;
     }
     for (int rows : {1, 7, 40}) write_format(rows);
-    for (int rows : {1, 3, 4, 16})
-        for (int window : {2048, 0})
-            for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, window, pos0);
+    for (int rows : {1, 3, 8, 9, 16})
+        for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, pos0);
     prompt(0, 200);
     prompt(2048, 300);
     prompt(3000, 777);

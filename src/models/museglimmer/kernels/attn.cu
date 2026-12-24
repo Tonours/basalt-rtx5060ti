@@ -1,5 +1,5 @@
 // src/models/museglimmer/kernels/attn.cu - the attention's preparation, the rotary tables and the decode attention's merge
-// with the output gate (basalt/models/museglimmer/kernels.hpp; the chunks in attn_mma.cu).
+// with the output gate (basalt/models/museglimmer/kernels.hpp; the chunks in attn_mma.cu and attn_fp4.cu).
 //
 // A warp holds one head row of 128: lane L the dims [4L, 4L + 4), so dim i and its rotary partner i + 64 sit in lanes L and
 // L + 16. A rotation's cos and sin come from the rotary tables (RopeTab).
@@ -97,6 +97,58 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     }
 }
 
+// Query head g + 8 e of its key/value head's group, a row across the warp, as the sum of NVFP4 terms the decode attention
+// multiplies an NVFP4 cache by (kv_fp4.cuh), into the group's fragments at `w`. Each term's 16-channel scale is the E4M3 value
+// near a sixth of the group's largest that leaves the least energy.
+__device__ __forceinline__ void write_terms(float (&x)[D], int lane, int g, int e, uint32_t* w) {
+    const auto word = [&](int t, int i) -> uint32_t& { return w[(4 * g + t) * kTermWords + i]; };
+    const auto largest = [&](int lanes) {
+        float m = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+        for (int o = 1; o < lanes; o <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        return m;
+    };
+    const float m = largest(32);
+    const int up = m > 0x1p-100f ? 134 - (int) (__float_as_uint(m) >> 23) : 0;   // the head's largest into [128, 256)
+    const float f = __uint_as_float((uint32_t) (127 + up) << 23);
+#pragma unroll
+    for (int i = 0; i < D; ++i) x[i] *= f;
+    if (lane < 4) word(lane, 10 * kTerms + e) = (uint32_t) (127 - up) << 23;
+#pragma unroll
+    for (int term = 0; term < kTerms; ++term) {
+        const int near = (int) kv4_scale_code(largest(4));
+        uint32_t best = 0;
+        float least = INFINITY;
+#pragma unroll
+        for (int c = -1; c <= 4; ++c) {
+            const uint32_t code = (uint32_t) min(max(near + c, 1), 0x7e);
+            const float s = kv4_scale_value(code), inv = 1.0f / s;
+            float left = 0.f;
+#pragma unroll
+            for (int i = 0; i < D; ++i) {
+                const float d = x[i] - kv4_round(x[i] * inv) * s;
+                left += d * d;
+            }
+            left += __shfl_xor_sync(0xffffffffu, left, 1);
+            left += __shfl_xor_sync(0xffffffffu, left, 2);
+            if (left < least) least = left, best = code;
+        }
+        const float s = kv4_scale_value(best), inv = 1.0f / s;
+        uint32_t codes = 0, scales = best << (8 * ((lane >> 2) & 3));
+#pragma unroll
+        for (int i = 0; i < D; ++i) {
+            const uint32_t c = kv4_code(x[i] * inv);
+            codes |= c << (4 * i);
+            x[i] -= kv4_value(c) * s;
+        }
+        codes |= __shfl_xor_sync(0xffffffffu, codes, 1) << 16;   // eight channels, on the pair's even lane
+        scales |= __shfl_xor_sync(0xffffffffu, scales, 4);
+        scales |= __shfl_xor_sync(0xffffffffu, scales, 8);       // the step's four
+        const int step = lane >> 4, eight = (lane >> 1) & 7;
+        if ((lane & 1) == 0) word(eight & 3, 8 * term + 4 * step + 2 * (eight >> 2) + e) = codes;
+        if ((lane & 15) < 2) word(e + 2 * (lane & 1), 8 * kTerms + 2 * term + step) = scales;
+    }
+}
+
 __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     if (p.warm_keys > 0) warm_keys(p, rows);
     bk::pdl_launch_dependents();   // the attention after it reads nothing before its own wait
@@ -128,6 +180,11 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
 #pragma unroll
         for (int i = 0; i < D; ++i) x[i] *= f;
         rotate(x, lane, sh.rot, pos, p.rope);
+    }
+    if (kind == 0 && p.decode && p.kv_type == KvType::N4) {
+        const int i = head % kMaxGroup;
+        write_terms(x, lane, i & 7, i >> 3, reinterpret_cast<uint32_t*>(p.q_out + term_offset(r, head / kMaxGroup, sh.n_head)));
+        return;
     }
     if (kind == 0) {
         float* o = p.q_out + ((size_t) r * sh.n_head + head) * kHeadDim + lane * D;
@@ -191,7 +248,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     }
 }
 
-// ---- decode attention: the chunks on the tensor cores (attn_mma.cu), then their merge
+// ---- decode attention: the chunks on the tensor cores (attn_mma.cu, attn_fp4.cu), then their merge
 
 // grid (row * n_head), a thread per dim: the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed
 // once; the output times sigmoid(gate), as the next product's bf16 rows.  Every value is read in one pass after the wait;
@@ -206,7 +263,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     constexpr int hd = kHeadDim;
     const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
-    const Split sp = split_of(a.pos[r], sh.window);
+    const Split sp = split_of(a.pos[r], sh.window, cut_of(a.kv_type));
     const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
@@ -330,6 +387,8 @@ void check_shape(const LayerShape& sh) {
 void attn_prep(const Prep& p, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(p.sh);
+    if (p.decode && p.kv_type == KvType::N4 && p.sh.n_head != p.sh.n_kv * kMaxGroup)
+        throw std::invalid_argument("museglimmer attn_prep: unsupported shape");
     const int items = p.sh.n_head + 2 * p.sh.n_kv;
     bk::launch_pdl(prep_kernel, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
     check("attn_prep");
@@ -375,7 +434,8 @@ void attn_decode(const Attn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(a.sh);
     cudaStream_t st = (cudaStream_t) stream;
-    attn_chunks(a, rows, st);
+    if (a.kv_type == KvType::N4) attn_chunks_fp4(a, rows, st);
+    else attn_chunks(a, rows, st);
     bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(kHeadDim), 0, st, a, rows);
     check("attn_merge");
 }

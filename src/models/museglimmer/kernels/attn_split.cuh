@@ -1,48 +1,71 @@
-// src/models/museglimmer/kernels/attn_split.cuh - how the decode attention splits a row's keys (attn.cu, attn_mma.cu): in
-// chunks by the row's own key count, so a row's bits do not depend on the other rows of its call; each chunk's
-// unnormalized output per query head goes to the scratch [row][head][chunk][hd], its (max, sum) after those of every row of
-// the call ([row][head][chunk][2] at part_ml), merged by attn.cu. A warp's stores fill whole 32-byte sectors.
+// src/models/museglimmer/kernels/attn_split.cuh - how the decode attention splits a row's keys (attn.cu, attn_mma.cu,
+// attn_fp4.cu): in chunks by the row's own key count, so a row's bits do not depend on the other rows of its call; each
+// chunk's unnormalized output per query head goes to the scratch [row][head][chunk][hd], its (max, sum) after those of every
+// row of the call ([row][head][chunk][2] at part_ml), merged by attn.cu. A warp's stores fill whole 32-byte sectors.
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace basalt::models::museglimmer {
 
-constexpr int kMaxChunks = 36;     // chunks a row's keys split into at most: matches 36-SM waves across 1, 8, 16 and 32 rows
-constexpr int kMinChunk = 16;      // keys a chunk holds at least
+constexpr int kMaxChunks = 36;     // chunks a row's keys split into at most, and the scratch's stride
 
 // Where a call of `rows` rows keeps its chunks' (max, sum) pairs in the scratch, in floats.
 __host__ __device__ __forceinline__ size_t part_ml(int rows, int n_head) { return (size_t) rows * n_head * kMaxChunks * kHeadDim; }
 
+// How a layer's keys are cut: into at most `chunks` chunks whose length is a multiple of `unit` keys, or `least` keys. A grid
+// of these chunks over a window's groups of rows and key/value heads fills whole waves of blocks.
+struct Cut {
+    int chunks, unit, least;
+};
+__host__ __device__ __forceinline__ constexpr Cut cut_of(KvType kv) {
+    return kv == KvType::N4 ? Cut{18, 64, 64} : Cut{kMaxChunks, 32, 16};
+}
+
 // A row's split: its first key and key count, its chunk length and count, from its own position only.
 struct Split {
-    int64_t lo, n;
-    int64_t len;
+    int lo, n;
+    int len;
     int chunks;
 };
-__host__ __device__ __forceinline__ int64_t chunk_len(int64_t n) {
-    const int64_t len = (n + kMaxChunks - 1) / kMaxChunks;
-    return len < kMinChunk ? kMinChunk : (len + 31) / 32 * 32;
+__host__ __device__ __forceinline__ int chunk_len(int n, Cut c) {
+    const int len = (n + c.chunks - 1) / c.chunks;
+    return len < c.least ? c.least : (len + c.unit - 1) / c.unit * c.unit;
 }
 // The most chunks any row of at most n keys splits into (a launch's grid; chunk_len is not monotonic in n).
-inline int64_t chunk_bound(int64_t n) {
-    const int64_t b = (n + kMinChunk - 1) / kMinChunk;
-    return b < kMaxChunks ? b : kMaxChunks;
-}
-__device__ __forceinline__ Split split_of(int pos, int window) {
+inline int chunk_bound(int64_t n, Cut c) { return (int) std::min<int64_t>((n + c.least - 1) / c.least, c.chunks); }
+__device__ __forceinline__ Split split_of(int pos, int window, Cut c) {
     Split s;
     s.lo = window > 0 && pos - window + 1 > 0 ? pos - window + 1 : 0;
     s.n = pos - s.lo + 1;
-    s.len = chunk_len(s.n);
-    s.chunks = (int) ((s.n + s.len - 1) / s.len);
+    s.len = chunk_len(s.n, c);
+    s.chunks = (int) ((unsigned) (s.n + s.len - 1) / (unsigned) s.len);
     return s;
 }
 
-// The chunks of every row (`a.max_keys` bounds the grid) into a.scratch, on the tensor cores (attn_mma.cu).
+// The rows of a call in groups of at most `most` rows of one segment, so that a block reads one cache: group i is rows
+// r0[i] .. r0[i] + rn[i] - 1, of segment seg[i].
+struct RowGroups {
+    uint8_t r0[kBatchRows] = {}, rn[kBatchRows] = {}, seg[kBatchRows] = {};
+};
+static_assert(kBatchRows <= 255, "a group's rows fit in uint8_t");
+inline int row_groups(const KvSegs& kv, int rows, int most, RowGroups& g) {
+    int n = 0;
+    for (int s = 0; s < std::max(1, (int) kv.at.n); ++s) {
+        const int b = kv.at.n > 0 ? kv.at.row0[s] : 0, e = kv.at.n > 0 ? kv.at.row0[s + 1] : rows;
+        for (int r = b; r < e; r += most, ++n) g.r0[n] = (uint8_t) r, g.rn[n] = (uint8_t) std::min(most, e - r), g.seg[n] = (uint8_t) s;
+    }
+    return n;
+}
+
+// The chunks of every row (`a.max_keys` bounds the grid) into a.scratch, on the tensor cores: over an fp16, E4M3 or int8 cache
+// (attn_mma.cu), over a global layer's NVFP4 cache (attn_fp4.cu).
 void attn_chunks(const Attn& a, int rows, cudaStream_t st);
+void attn_chunks_fp4(const Attn& a, int rows, cudaStream_t st);
 
 }  // namespace basalt::models::museglimmer

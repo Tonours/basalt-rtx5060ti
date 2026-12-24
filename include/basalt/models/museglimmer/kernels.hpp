@@ -47,7 +47,7 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// The cache format. F16: fp16 values. F8: E4M3 values, unit scale (saturating). I8: signed 8-bit codes with an fp16
 /// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it). N4: NVFP4 as
 /// Meta publishes the KV cache: E2M1 codes, an E4M3 scale per 16 channels (the group's largest |value| / 6 rounded to
-/// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
+/// E4M3), no tensor scale; for the global layers only (layer_kv), the window layers' rings stay fp16.
 enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3 };
 /// --kv's word for the format.
 constexpr const char* kv_name(KvType t) {
@@ -128,6 +128,9 @@ struct Prep {
     LayerShape sh;
     KvType kv_type = KvType::F16;
     float* q_out = nullptr;              ///< out: [rows][n_head][hd]
+    /// q_out is attn_decode's: over an N4 cache each row holds its queries as the NVFP4 terms the scores multiply the stored
+    /// codes by, in place of the fp32 values (which attn_prompt reads, and attn_decode over the other formats)
+    bool decode = false;
     KvSegs kv;
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
     /// decode: the keys a segment's last row reads before its own position (its window's, at most this many, the
@@ -142,7 +145,7 @@ void attn_prep(const Prep& p, int rows, void* stream);
 /// chunks merged by a second kernel. `max_keys` bounds every row's key count (the launch's grid; a captured window passes
 /// a bound that holds for every replay).
 struct Attn {
-    const float* q = nullptr;            ///< [rows][n_head][hd], prepared
+    const float* q = nullptr;            ///< [rows][n_head][hd], prepared (Prep::decode)
     const int32_t* pos = nullptr;
     const float* gate = nullptr;         ///< the gate projection: row r's [n_head * hd] at gate + r * ld_gate
     int64_t ld_gate = 0;
