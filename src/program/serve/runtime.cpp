@@ -134,8 +134,15 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) 
             if (park_prefault_pos_ >= 0 && positions <= park_prefault_pos_ + 256) return;
             finish_park_prefault(true);
         }
+        const std::vector<size_t> plan = slot_session(slot).park_prefault_sizes(positions);
+        if (plan.empty() && conversations->segment_pool().bytes() == 0) {
+            // Nothing to hold and nothing held: the guard's level alone decides a shed, so a round reads no free RAM.
+            shed_if_low();
+            park_prefault_pos_ = positions;
+            return;
+        }
         if (!check_park_pool_ram()) return;
-        auto sizes = conversations->segment_pool().retain_for(slot_session(slot).park_prefault_sizes(positions));
+        auto sizes = conversations->segment_pool().retain_for(plan);
         report_park_pool();
         if (sizes.empty()) {
             park_prefault_pos_ = positions;

@@ -27,6 +27,14 @@ void serving_session_edges() {
         check(fixture.counts.full_reads == 0 && fixture.counts.host_restores == 6,
               "a RAM-only warm wave performs no complete prompt read");
     }
+    {   // the host buffers prepared ahead of a park, for a model that plans none
+        Fixture fixture(false);
+        fixture.options.conversation_cache_prefault_mib = 64;
+        fixture.options.conversation_cache_min_free_mib = int64_t{1} << 40;
+        check(!fixture.runtime->check_park_pool_ram(), "no host meets this floor");
+        fixture.runtime->set_park_prefault_target(4096, false);
+        check(fixture.runtime->park_prefault_pos_ == 4096, "a round of a model with nothing to prepare reads no free RAM");
+    }
     {
         Fixture fixture(false);
         check(fixture.runtime->conversations->put(fixture.image(prefix)), "the cancellation image parks");
