@@ -48,7 +48,7 @@ constexpr int kDecKeys = 16;               // keys a tile
 constexpr int kDecRows4 = 4;               // small multi-row group
 constexpr int kDecRows8 = 8;               // wide multi-row group (8 warps = 256 threads)
 constexpr int HD = kHeadDim;
-constexpr Cut kCut = cut_of(KvType::F16);  // every format this file takes is cut alike
+constexpr Cut kCut = cut_of(KvType::F8, 0);  // every cache this file takes is cut alike
 
 template <int RG, int kKeys>
 struct Cfg {

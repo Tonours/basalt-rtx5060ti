@@ -234,6 +234,7 @@ struct CaseSpec {
     int64_t tree_w0;
     std::vector<int> tree_parent;
     bool check_cpu;
+    bool reversed = false;   // the tree's nodes in the window's cells last to first
 };
 
 void run_case(const CaseSpec& cs, uint32_t seed) {
@@ -265,7 +266,7 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
         for (int t = 0; t < rows; ++t) {
             int32_t* row = &tree_h[(size_t) t * mg::kTreeSlots];
             row[0] = (int32_t) cs.tree_w0;
-            for (int u = t; u >= 0; u = cs.tree_parent[(size_t) u]) row[1 + dep[(size_t) u]] = (int32_t) (cs.tree_w0 + u);
+            for (int u = t; u >= 0; u = cs.tree_parent[(size_t) u]) row[1 + dep[(size_t) u]] = (int32_t) (cs.tree_w0 + (cs.reversed ? rows - 1 - u : u));
         }
         ck(cudaMalloc(&d_tree, tree_h.size() * 4));
         ck(cudaMemcpy(d_tree, tree_h.data(), tree_h.size() * 4, cudaMemcpyHostToDevice));
@@ -486,6 +487,9 @@ int main(int argc, char** argv) {
             c.name = nm.c_str();
             fill_tree(c, 16, 4120);
             run_case(c, seed++);
+            nm = std::string("tree SWA ring-wrap w0=4120 16r reversed cells ") + kn;
+            c.name = nm.c_str(), c.reversed = true;
+            run_case(c, seed++);
         }
         {
             CaseSpec c{"", kt, 0, 5000, 0, {}, {}, true, 0, {}, true};
@@ -499,6 +503,10 @@ int main(int argc, char** argv) {
             std::string nm = "tree GLB w0=" + std::to_string(w0) + " 16r " + kn;
             c.name = nm.c_str();
             fill_tree(c, 16, w0);
+            run_case(c, seed++);
+            if (w0 != 120) continue;
+            nm += " reversed cells";
+            c.name = nm.c_str(), c.reversed = true;
             run_case(c, seed++);
         }
         // 3. Multi-segment batched windows (unaligned segs 5+7+4, multi-group split 10+6, 1-row-per-seg, strided pooled cs)
@@ -552,7 +560,7 @@ int main(int argc, char** argv) {
     }
 
     // 5. Extreme FP16 V magnitude regression test: 64 equal-score keys with V=8192 must stay finite (4096 after sigmoid(0)).
-    {
+    for (const int window : {0, 2048}) {
         constexpr int H = 32, KV = 2, HD = mg::kHeadDim, kRows = 16, kCap = 64;
         const int64_t cb = mg::kv_cell_bytes(mg::KvType::F16, KV, HD);
         std::vector<float> q((size_t) kRows * H * HD, 0.f), gate((size_t) kRows * H * HD, 0.f);
@@ -579,7 +587,7 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(dpos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice));
         mg::Attn d{};
         d.q = dq, d.gate = dg, d.ld_gate = H * HD, d.pos = dpos;
-        d.sh.n_head = H, d.sh.n_kv = KV, d.sh.hd = HD, d.sh.rot = 0, d.sh.window = 0;
+        d.sh.n_head = H, d.sh.n_kv = KV, d.sh.hd = HD, d.sh.rot = 0, d.sh.window = window;
         d.kv_type = mg::KvType::F16;
         d.kv.at.n = 0;
         d.kv.c[0] = {dk, dv, kCap, cb, cb};
@@ -598,7 +606,8 @@ int main(int argc, char** argv) {
             else max_err = std::max(max_err, std::fabs((double) val - 4096.0));
         }
         if (max_err > 32.0) ok = false;
-        std::printf("%s %-48s | max_err=%.2f\n", ok ? "ok  " : "FAIL", "fp16 extreme V=8192 equal scores (no PV overflow)", max_err);
+        std::printf("%s %-48s | max_err=%.2f\n", ok ? "ok  " : "FAIL",
+                    window ? "fp16 window extreme V=8192 equal scores" : "fp16 extreme V=8192 equal scores (no PV overflow)", max_err);
         if (!ok) ++g_failures;
         for (void* p : {(void*) dq, (void*) dg, dk, dv, (void*) dpos, (void*) dscr, (void*) dact}) cudaFree(p);
     }

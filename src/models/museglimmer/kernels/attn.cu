@@ -1,5 +1,5 @@
 // src/models/museglimmer/kernels/attn.cu - the attention's preparation, the rotary tables and the decode attention's merge
-// with the output gate (basalt/models/museglimmer/kernels.hpp; the chunks in attn_mma.cu and attn_fp4.cu).
+// with the output gate (basalt/models/museglimmer/kernels.hpp; the chunks in attn_mma.cu, attn_fp4.cu and attn_win.cu).
 //
 // A warp holds one head row of 128: lane L the dims [4L, 4L + 4), so dim i and its rotary partner i + 64 sit in lanes L and
 // L + 16. A rotation's cos and sin come from the rotary tables (RopeTab).
@@ -248,7 +248,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     }
 }
 
-// ---- decode attention: the chunks on the tensor cores (attn_mma.cu, attn_fp4.cu), then their merge
+// ---- decode attention: the chunks on the tensor cores (attn_mma.cu, attn_fp4.cu, attn_win.cu), then their merge
 
 // grid (row * n_head), a thread per dim: the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed
 // once; the output times sigmoid(gate), as the next product's bf16 rows.  Every value is read in one pass after the wait;
@@ -263,7 +263,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     constexpr int hd = kHeadDim;
     const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
-    const Split sp = split_of(a.pos[r], sh.window, cut_of(a.kv_type));
+    const Split sp = split_of(a.pos[r], sh.window, cut_of(a.kv_type, sh.window));
     const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
@@ -435,6 +435,7 @@ void attn_decode(const Attn& a, int rows, void* stream) {
     check_shape(a.sh);
     cudaStream_t st = (cudaStream_t) stream;
     if (a.kv_type == KvType::N4) attn_chunks_fp4(a, rows, st);
+    else if (a.kv_type == KvType::F16 && a.sh.window > 0) attn_chunks_win(a, rows, st);
     else attn_chunks(a, rows, st);
     bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(kHeadDim), 0, st, a, rows);
     check("attn_merge");
