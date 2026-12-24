@@ -1,8 +1,8 @@
 // src/models/museglimmer/kernels/stq_dense.cu - dense STQ-Trellis (PAIR1) decode kernels for Muse Glimmer:
 // scratch carving, input/output/SwiGLU stages, unified T = 1..8 band-pair kernel, and public API.
 // Weight-stationary T = 9..64 kernels live in stq_dense_ws.cu so every TU stays compact and compiles quickly.
-// All T in 1..64 execute the exact same per-warp K-block partition (NWARP = 4), the exact same mma.m16n8k16
-// accumulation order, and the exact same warp reduction order, guaranteeing bit-identical rows across T and position.
+// All T in 1..64 execute the exact same quarters of K, the exact same mma.m16n8k16 accumulation order, and the exact same
+// reduction of the quarters (add_quarters), guaranteeing bit-identical rows across T and position.
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
@@ -47,7 +47,8 @@ void carve_decode(Carve& c, StqDecodeScratch& s, int rows, int64_t max_k, int64_
     s.max_out = max_out;
     s.act_hi = c.take<uint16_t>((size_t) rows * (size_t) max_k);
     s.act_inv = c.take<float>((size_t) rows * (size_t) (max_k / kHad));
-    s.inner_u = c.take<float>(2u * (size_t) rows * (size_t) max_out);
+    // gate and up; a full window's leave the sums of their quarters (stq_dense_rows.cu)
+    s.inner_u = c.take<float>((size_t) (rows < 16 ? 2 * rows : std::max(2 * rows, 2 * kRowsParts * 16)) * (size_t) max_out);
 }
 
 void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_t max_f) {
@@ -226,10 +227,8 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
     float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
     for (int idx = (int) threadIdx.x; idx < 32 * a.T; idx += 32 * kDecodeWarps) {
         const int c = idx >> 5, o = idx & 31, col = partial_col(c, o);
-        float v = part[0][c][col];
-#pragma unroll
-        for (int w = 1; w < kDecodeWarps; ++w) v += part[w][c][col];
-        om[(size_t) c * (size_t) a.rows + 32 * pb + o] = v;
+        om[(size_t) c * (size_t) a.rows + 32 * pb + o] =
+            add_quarters(part[0][c][col], part[1][c][col], part[2][c][col], part[3][c][col]);
     }
 }
 
@@ -243,7 +242,7 @@ __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_t8_kernel(Dens
 // ---- Stage 3: output Hadamard-128 * svh (Store, SwiGLU, or fused SwiGLU + down input Hadamard/scale) -----------------
 
 __global__ void __launch_bounds__(128) stq_dense_out_kernel(const float* __restrict__ u, const uint16_t* __restrict__ svh,
-                                                            float* __restrict__ y, int rows, int64_t ld_y) {
+                                                            float* __restrict__ y, int rows, int64_t ld_y, int parts) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -252,7 +251,7 @@ __global__ void __launch_bounds__(128) stq_dense_out_kernel(const float* __restr
     if (b >= nb) return;
     const int t = (int) blockIdx.y;
     const int off = b * kHad + 4 * lane;
-    const float4 u4 = *reinterpret_cast<const float4*>(u + (size_t) t * (size_t) rows + off);
+    const float4 u4 = inner4(u + (size_t) t * (size_t) rows + off, (size_t) gridDim.y * (size_t) rows, parts);
     const float4 hv = fwht128warp(u4, lane);
     const uint2 raw_s = *reinterpret_cast<const uint2*>(svh + off);
     const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&raw_s.x));
@@ -267,7 +266,7 @@ __global__ void __launch_bounds__(128) stq_dense_out_kernel(const float* __restr
 }
 
 
-__global__ void __launch_bounds__(128) stq_dense_swiglu_kernel(const float* __restrict__ ug, const float* __restrict__ uu,
+__global__ void __launch_bounds__(128) stq_dense_swiglu_kernel(const float* __restrict__ u, int parts,
                                                                const uint16_t* __restrict__ svh_g,
                                                                const uint16_t* __restrict__ svh_u,
                                                                uint16_t* __restrict__ act_h, float* __restrict__ y_f32,
@@ -283,8 +282,9 @@ __global__ void __launch_bounds__(128) stq_dense_swiglu_kernel(const float* __re
     const int t = (int) blockIdx.y, T = (int) gridDim.y;
     const int off = b * kHad + 4 * lane;
     const size_t row_off = (size_t) t * (size_t) rows + off;
-    const float4 ug4 = *reinterpret_cast<const float4*>(ug + row_off);
-    const float4 uu4 = *reinterpret_cast<const float4*>(uu + row_off);
+    const size_t mat = (size_t) T * (size_t) rows;   // launch_gate_up's [parts][2][T][rows]
+    const float4 ug4 = inner4(u + row_off, 2 * mat, parts);
+    const float4 uu4 = inner4(u + mat + row_off, 2 * mat, parts);
     const float4 hg = fwht128warp(ug4, lane);
     const float4 hu = fwht128warp(uu4, lane);
     const uint2 sg_raw = *reinterpret_cast<const uint2*>(svh_g + off);
@@ -325,6 +325,10 @@ void launch_t8_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const De
 }
 
 void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
+    if (launch_dense_rows(a, st)) {
+        check_cuda("stq_dense_rows");
+        return;
+    }
     if (a.T <= 64 && launch_dense_ws_spec(a, st)) {
         check_cuda("stq_dense_ws_spec");
         return;
@@ -400,7 +404,27 @@ DenseRowsArgs make_rows_args(const StqDenseMat& m0, const StqDenseMat* m1, int T
     return a;
 }
 
+// The gate and up products of the staged activations into sc.inner_u, [parts][2][T][rows]; returns `parts`. One launch when the
+// rates match, sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual) or have a kernel of their own; else one a
+// matrix.
+int launch_gate_up(const StqDenseMat& gate, const StqDenseMat& up, int T, const StqDecodeScratch& sc, cudaStream_t st) {
+    __half* hi = reinterpret_cast<__half*>(sc.act_hi);
+    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42)) ||
+        (T >= 9 && gate.rows == 19968 && gate.K == 6656 && has_spec_gate_up_pair(gate.rate_n, up.rate_n))) {
+        const DenseRowsArgs a = make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv);
+        launch_rows(a, st);
+        return dense_rows_parts(a);
+    }
+    launch_rows(make_rows_args(gate, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
+    launch_rows(make_rows_args(up, nullptr, T, sc, sc.inner_u + (size_t) T * (size_t) gate.rows,
+                               hi + (size_t) T * (size_t) gate.K, sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
+                st);
+    return 1;
+}
+
 }  // namespace
+
+int stq_dense_parts(const StqDenseMat& m, int T) { return dense_rows_parts(make_rows_args(m, nullptr, T, {}, nullptr, nullptr, nullptr)); }
 
 size_t stq_decode_scratch_bytes(int rows, int64_t max_k, int64_t max_out) {
     Carve c;
@@ -445,7 +469,7 @@ void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, 
     launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
     {
         bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (((m.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st, sc.inner_u,
-                       m.svh, y, (int) m.rows, ld_y);
+                       m.svh, y, (int) m.rows, ld_y, stq_dense_parts(m, T));
     }
     check_cuda("stq_dense_out");
 }
@@ -462,20 +486,9 @@ void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (2 * (gate.K / kHad)), (unsigned) T), dim3(kHad), 0, st, x,
                    x_bf16, gate.suh, up.suh, hi, sc.act_inv, (int) gate.K, T);
     check_cuda("stq_dense_in_gu");
-    float* ug = sc.inner_u;
-    float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
-    // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
-    // across buckets, one launch per matrix.
-    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42)) || (T >= 9 && gate.rows == 19968 && gate.K == 6656 && has_spec_gate_up_pair(gate.rate_n, up.rate_n))) {
-        launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
-    } else {
-        launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
-        launch_rows(make_rows_args(up, nullptr, T, sc, uu, hi + (size_t) T * (size_t) gate.K,
-                                   sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
-                    st);
-    }
-    bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (((gate.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st, ug,
-                   uu, gate.svh, up.svh, act_h, y_f32, nullptr, nullptr, nullptr, (int) gate.rows);
+    const int parts = launch_gate_up(gate, up, T, sc, st);
+    bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (((gate.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st,
+                   sc.inner_u, parts, gate.svh, up.svh, act_h, y_f32, nullptr, nullptr, nullptr, (int) gate.rows);
     check_cuda("stq_dense_swiglu");
 }
 
@@ -492,24 +505,13 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (2 * (gate.K / kHad)), (unsigned) T), dim3(kHad), 0, st, x,
                    x_bf16, gate.suh, up.suh, hi, sc.act_inv, (int) gate.K, T);
     check_cuda("stq_dense_in_mlp");
-    float* ug = sc.inner_u;
-    float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
-    // Dual gate+up when the rates match or sit in one Dyn bucket (launch_rows dispatches a mixed-rate dual);
-    // across buckets, one launch per matrix.
-    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42)) || (T >= 9 && gate.rows == 19968 && gate.K == 6656 && has_spec_gate_up_pair(gate.rate_n, up.rate_n))) {
-        launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
-    } else {
-        launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
-        launch_rows(make_rows_args(up, nullptr, T, sc, uu, hi + (size_t) T * (size_t) gate.K,
-                                   sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
-                    st);
-    }
-    bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (((gate.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st, ug,
-                   uu, gate.svh, up.svh, nullptr, nullptr, down.suh, hi, sc.act_inv, (int) gate.rows);
+    const int parts = launch_gate_up(gate, up, T, sc, st);
+    bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (((gate.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st,
+                   sc.inner_u, parts, gate.svh, up.svh, nullptr, nullptr, down.suh, hi, sc.act_inv, (int) gate.rows);
     check_cuda("stq_dense_swiglu_down_in");
     launch_rows(make_rows_args(down, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
     bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (((down.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st,
-                   sc.inner_u, down.svh, y, (int) down.rows, ld_y);
+                   sc.inner_u, down.svh, y, (int) down.rows, ld_y, stq_dense_parts(down, T));
     check_cuda("stq_dense_down_out");
 }
 
@@ -522,7 +524,7 @@ void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T,
     launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
     if (y) {
         bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (((m.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st, sc.inner_u,
-                       m.svh, y, (int) m.rows, ld_y);
+                       m.svh, y, (int) m.rows, ld_y, stq_dense_parts(m, T));
         check_cuda("stq_dense_out_prepped");
     }
 }
@@ -535,19 +537,9 @@ void stq_dense_swiglu_prepped(const StqDenseMat& gate, const StqDenseMat& up, ui
     if (gate.rows != up.rows || gate.K != up.K || 2 * gate.K > sc.max_k)
         throw std::invalid_argument("stq_dense_swiglu_prepped: gate/up shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    __half* hi = reinterpret_cast<__half*>(sc.act_hi);
-    float* ug = sc.inner_u;
-    float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
-    if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42)) || (T >= 9 && gate.rows == 19968 && gate.K == 6656 && has_spec_gate_up_pair(gate.rate_n, up.rate_n))) {
-        launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
-    } else {
-        launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
-        launch_rows(make_rows_args(up, nullptr, T, sc, uu, hi + (size_t) T * (size_t) gate.K,
-                                   sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
-                    st);
-    }
-    bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (((gate.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st, ug,
-                   uu, gate.svh, up.svh, act_h, y_f32, nullptr, nullptr, nullptr, (int) gate.rows);
+    const int parts = launch_gate_up(gate, up, T, sc, st);
+    bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (((gate.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st,
+                   sc.inner_u, parts, gate.svh, up.svh, act_h, y_f32, nullptr, nullptr, nullptr, (int) gate.rows);
     check_cuda("stq_dense_swiglu_prepped");
 }
 
@@ -561,21 +553,10 @@ void stq_dense_mlp_prepped(const StqDenseMat& gate, const StqDenseMat& up, const
         throw std::invalid_argument("stq_dense_mlp_prepped: gate/up/down shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
-    float* ug = sc.inner_u;
-    float* uu = sc.inner_u + (size_t) T * (size_t) gate.rows;
+    const int parts = launch_gate_up(gate, up, T, sc, st);
     {
-        if (gate.rate_n == up.rate_n || ((gate.rate_n <= 42) == (up.rate_n <= 42)) || (T >= 9 && gate.rows == 19968 && gate.K == 6656 && has_spec_gate_up_pair(gate.rate_n, up.rate_n))) {
-            launch_rows(make_rows_args(gate, &up, T, sc, sc.inner_u, hi, sc.act_inv), st);
-        } else {
-            launch_rows(make_rows_args(gate, nullptr, T, sc, ug, hi, sc.act_inv), st);
-            launch_rows(make_rows_args(up, nullptr, T, sc, uu, hi + (size_t) T * (size_t) gate.K,
-                                       sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
-                        st);
-        }
-    }
-    {
-        bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (((gate.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st, ug,
-                       uu, gate.svh, up.svh, nullptr, nullptr, down.suh, hi, sc.act_inv, (int) gate.rows);
+        bk::launch_pdl(stq_dense_swiglu_kernel, dim3((unsigned) (((gate.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st,
+                       sc.inner_u, parts, gate.svh, up.svh, nullptr, nullptr, down.suh, hi, sc.act_inv, (int) gate.rows);
     }
     check_cuda("stq_dense_swiglu_down_in_prepped");
     {
@@ -584,7 +565,7 @@ void stq_dense_mlp_prepped(const StqDenseMat& gate, const StqDenseMat& up, const
     {
         if (y) {
         bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (((down.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st,
-                           sc.inner_u, down.svh, y, (int) down.rows, ld_y);
+                           sc.inner_u, down.svh, y, (int) down.rows, ld_y, stq_dense_parts(down, T));
         }
         check_cuda("stq_dense_down_out_prepped");
     }

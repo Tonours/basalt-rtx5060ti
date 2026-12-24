@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
@@ -248,6 +249,71 @@ void test_geometries_and_t_identity(const mg::StqDecodeScratch& sc, cudaStream_t
         cudaFree(d_x16);
         cudaFree(d_y);
     }
+}
+
+// A full decode window has kernels of its own on the model's shapes, one a rate: each against the same rows as two windows of 8,
+// launched as the engine does, each kernel while the one before it ends.
+void test_full_window(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+    constexpr int T = 16;
+    constexpr int64_t E = 6656, F = 19968, QGKV = 8704, QD = 4096;
+    std::mt19937 rng(8100);
+    std::vector<uint32_t> words((size_t) (F / 32) * (size_t) (E / 16) * 64);   // any bits are a trellis, at any rate
+    for (uint32_t& w : words) w = rng();
+    std::normal_distribution<float> nd(1.f, 0.1f);
+    std::vector<__half> scales((size_t) F);
+    for (__half& h : scales) h = __float2half(nd(rng));
+    std::vector<float> rounded;
+    const std::vector<uint16_t> x = to_bf16(make_inputs(T, F, 8101), rounded);
+    uint8_t* d_w = nullptr;
+    uint16_t *d_s = nullptr, *d_x = nullptr;
+    float* d_y = nullptr;
+    need_cuda(cudaMalloc(&d_w, words.size() * 4), "malloc words");
+    need_cuda(cudaMalloc(&d_s, scales.size() * 2), "malloc scales");
+    need_cuda(cudaMalloc(&d_x, x.size() * 2), "malloc x");
+    need_cuda(cudaMalloc(&d_y, (size_t) T * F * 4), "malloc y");
+    need_cuda(cudaMemcpy(d_w, words.data(), words.size() * 4, cudaMemcpyHostToDevice), "copy words");
+    need_cuda(cudaMemcpy(d_s, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice), "copy scales");
+    need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "copy x");
+    const auto mat = [&](int64_t rows, int64_t K, int n) { return mg::StqDenseMat{d_w, d_s, d_s, rows, K, n}; };
+    // go(first row, rows): that many rows' outputs, `width` each, into d_y
+    const auto same = [&](int64_t width, const auto& go) {
+        const basalt::kernels::PdlScope overlap(true);
+        std::vector<float> whole((size_t) (T * width)), halves(whole.size());
+        for (int again = 0; again < 3; ++again) go(0, T);
+        need_cuda(cudaStreamSynchronize(st), "sync window");
+        need_cuda(cudaMemcpy(whole.data(), d_y, whole.size() * 4, cudaMemcpyDeviceToHost), "copy window");
+        for (int r = 0; r < T; r += T / 2) {
+            go(r, T / 2);
+            need_cuda(cudaStreamSynchronize(st), "sync half");
+            need_cuda(cudaMemcpy(halves.data() + (size_t) (r * width), d_y, halves.size() * 2, cudaMemcpyDeviceToHost), "copy half");
+        }
+        const auto sound = [](float v) { return std::isfinite(v) && v != 0.f; };
+        return std::memcmp(whole.data(), halves.data(), whole.size() * 4) == 0 && std::all_of(whole.begin(), whole.end(), sound);
+    };
+    struct Shape {
+        const char* name;
+        int64_t rows, K;
+        int first;
+    };
+    for (const Shape& g : {Shape{"attn_qgkv", QGKV, E, 52}, Shape{"attn_o", E, QD, 52}}) {
+        std::string bad;
+        for (int n = g.first; n <= 60; n += 2) {
+            const mg::StqDenseMat m = mat(g.rows, g.K, n);
+            if (!same(g.rows, [&](int r, int rows) { mg::stq_dense_gemm(m, d_x + (size_t) r * g.K, true, d_y, g.rows, rows, sc, st); }))
+                bad += " " + std::to_string(n);
+        }
+        check(bad.empty(), std::string(g.name) + ": 16 rows bit-identical to 8 and 8 at n=" + std::to_string(g.first) + "..60" + (bad.empty() ? "" : ", not at" + bad));
+    }
+    std::string bad;
+    int n_down = 40;   // each rate of `down` in turn
+    for (int ng = 40; ng <= 54; ng += 2)
+        for (int nu = ng; nu <= 56; nu += 2, n_down = n_down == 58 ? 40 : n_down + 2) {
+            const mg::StqDenseMat gate = mat(F, E, ng), up = mat(F, E, nu), down = mat(E, F, n_down);
+            if (!same(E, [&](int r, int rows) { mg::stq_dense_mlp(gate, up, down, d_x + (size_t) r * E, true, d_y, E, rows, sc, st); }))
+                bad += " " + std::to_string(ng) + "/" + std::to_string(nu) + "/" + std::to_string(n_down);
+        }
+    check(bad.empty(), "feed-forward: 16 rows bit-identical to 8 and 8 at n=40..54 / n..56 / 40..58" + (bad.empty() ? std::string() : ", not at" + bad));
+    for (void* p : {(void*) d_w, (void*) d_s, (void*) d_x, (void*) d_y}) cudaFree(p);
 }
 
 void test_swiglu_mlp_and_graph(const mg::StqDecodeScratch& sc, cudaStream_t st) {
@@ -747,6 +813,7 @@ int main(int argc, char** argv) {
 
     test_all_rates(sc, st);
     test_geometries_and_t_identity(sc, st);
+    test_full_window(sc, st);
     test_swiglu_mlp_and_graph(sc, st);
     test_mixed_rate_mlp(sc, st);
     test_attn_merge_stq_fusion(sc, st);

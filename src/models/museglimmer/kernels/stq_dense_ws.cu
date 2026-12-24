@@ -163,10 +163,8 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
     for (int idx = (int) threadIdx.x; idx < 32 * n_tok; idx += 32 * kDecodeWarps) {
         const int c = idx >> 5, o = idx & 31, col = partial_col(c, o);
-        float v = sm[0].part[c][col];
-#pragma unroll
-        for (int w = 1; w < kDecodeWarps; ++w) v += sm[w].part[c][col];
-        om[(size_t) (tok0 + c) * (size_t) a.rows + 32 * pb + o] = v;
+        om[(size_t) (tok0 + c) * (size_t) a.rows + 32 * pb + o] =
+            add_quarters(sm[0].part[c][col], sm[1].part[c][col], sm[2].part[c][col], sm[3].part[c][col]);
     }
 }
 

@@ -22,7 +22,7 @@ struct StqDenseMat {
 struct StqDecodeScratch {
     uint16_t* act_hi = nullptr;   ///< tile-major [2][K/16][R][16] fp16 (mma B-fragment order per 16-input tile)
     float* act_inv = nullptr;     ///< coalesced [2][K/128][R] fp32 per-128-block inverse scales
-    float* inner_u = nullptr;     ///< [2][R][max(F, QG)] fp32 pre-Hadamard inner product
+    float* inner_u = nullptr;     ///< fp32 pre-Hadamard inner products of two matrices, or their partial sums (stq_dense_parts)
     int max_rows = 0;
     int64_t max_k = 0;
     int64_t max_out = 0;
@@ -88,7 +88,11 @@ void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void
 void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x, bool x_bf16,
                    float* y, int64_t ld_y, int T, const StqDecodeScratch& sc, void* stream);
 
+/// The partial sums a product of T rows leaves in sc.inner_u, [parts][T][m.rows]: its consumer adds them in order.
+int stq_dense_parts(const StqDenseMat& m, int T);
+
 /// Same as stq_dense_gemm, skipping input Hadamard+scale when sc.act_hi/sc.act_inv were populated by a fused producer.
+/// A null `y` leaves the inner product to a fused consumer (add_norm_stq, ffn_end).
 void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDecodeScratch& sc,
                             void* stream);
 

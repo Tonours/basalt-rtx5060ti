@@ -245,7 +245,7 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_stq_warp_kernel(float* 
                                                                           const uint16_t* __restrict__ suh1,
                                                                           __half* __restrict__ hi, float* __restrict__ inv,
                                                                           int width, int rows,
-                                                                          const uint16_t* __restrict__ y_svh) {
+                                                                          const uint16_t* __restrict__ y_svh, int y_parts) {
     alignas(16) __shared__ float xx[kMaxW];
     __shared__ float part[kPackThreads / 32];
     __shared__ float total;
@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_stq_warp_kernel(float* 
         const int nb = width / stq_detail::kHad;
         for (int b = warp; b < nb; b += kPackThreads >> 5) {
             const int off = b * stq_detail::kHad + 4 * lane;
-            const float4 u4 = *reinterpret_cast<const float4*>(yr + off);
+            const float4 u4 = stq_detail::inner4(yr + off, (size_t) rows * width, y_parts);
             const float4 hv = stq_detail::fwht128warp(u4, lane);
             const uint2 raw_s = *reinterpret_cast<const uint2*>(y_svh + off);
             const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&raw_s.x));
@@ -343,7 +343,7 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_stq_warp_kernel(FfnEnd f,
         const int nb = width / stq_detail::kHad;
         for (int b = warp; b < nb; b += kEndThreads >> 5) {
             const int off = b * stq_detail::kHad + 4 * lane;
-            const float4 u4 = *reinterpret_cast<const float4*>(mlp_in + off);
+            const float4 u4 = stq_detail::inner4(mlp_in + off, (size_t) rows * width, f.mlp_parts);
             const float4 hv = stq_detail::fwht128warp(u4, lane);
             const uint2 raw_s = *reinterpret_cast<const uint2*>(f.mlp_svh + off);
             const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&raw_s.x));
@@ -500,16 +500,16 @@ void add_norm_pack(float* x, const float* y, const float* w, float eps, const fl
 
 void add_norm_stq(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next,
                   const uint16_t* suh0, const uint16_t* suh1, uint16_t* stq_hi, float* stq_inv, int rows,
-                  int width, void* stream, const uint16_t* y_svh) {
+                  int width, void* stream, const uint16_t* y_svh, int y_parts) {
     if (rows <= 0) return;
     if (width > kPackHeld * kPackThreads || width % stq_detail::kHad != 0)
         throw std::invalid_argument("museglimmer add_norm_stq: invalid width");
     if (width <= 6656)
         bk::launch_pdl(add_norm_stq_warp_kernel<6656>, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w, eps, w_next,
-                       eps_next, suh0, suh1, reinterpret_cast<__half*>(stq_hi), stq_inv, width, rows, y_svh);
+                       eps_next, suh0, suh1, reinterpret_cast<__half*>(stq_hi), stq_inv, width, rows, y_svh, y_parts);
     else
         bk::launch_pdl(add_norm_stq_warp_kernel<kPackHeld * kPackThreads>, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w, eps, w_next,
-                       eps_next, suh0, suh1, reinterpret_cast<__half*>(stq_hi), stq_inv, width, rows, y_svh);
+                       eps_next, suh0, suh1, reinterpret_cast<__half*>(stq_hi), stq_inv, width, rows, y_svh, y_parts);
     check("add_norm_stq");
 }
 

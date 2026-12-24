@@ -8,7 +8,7 @@ add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu sr
   src/models/museglimmer/kernels/attn_fp4.cu src/models/museglimmer/kernels/attn_win.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
-  src/models/museglimmer/kernels/stq_dense_ws_spec.cu
+  src/models/museglimmer/kernels/stq_dense_ws_spec.cu src/models/museglimmer/kernels/stq_dense_rows.cu
   src/models/museglimmer/kernels/stq_prompt.cu
   src/models/museglimmer/kernels/nvfp4_head_screen.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode

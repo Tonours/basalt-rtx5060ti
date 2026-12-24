@@ -364,6 +364,20 @@ __device__ __forceinline__ void pack128warp(float4 v, const uint16_t* __restrict
     }
 }
 
+// A decode product sums K in quarters and adds them in pairs, in whichever kernel they meet.
+constexpr int kRowsParts = 4;
+__device__ __forceinline__ float add_quarters(float q0, float q1, float q2, float q3) { return (q0 + q1) + (q2 + q3); }
+
+// Four outputs at `u` of a product that left its sum (parts == 1) or its quarters' (kRowsParts), `part` floats apart.
+__device__ __forceinline__ float4 inner4(const float* u, size_t part, int parts) {
+    const auto at = [&](int p) { return *reinterpret_cast<const float4*>(u + (size_t) p * part); };
+    const float4 a = at(0);
+    if (parts == 1) return a;
+    const float4 b = at(1), c = at(2), d = at(3);
+    return make_float4(add_quarters(a.x, b.x, c.x, d.x), add_quarters(a.y, b.y, c.y, d.y), add_quarters(a.z, b.z, c.z, d.z),
+                       add_quarters(a.w, b.w, c.w, d.w));
+}
+
 __device__ __forceinline__ float load_act(const void* x, bool x_bf16, size_t idx) {
     if (x_bf16) return __bfloat162float(__ushort_as_bfloat16(static_cast<const uint16_t*>(x)[idx]));
     return static_cast<const float*>(x)[idx];

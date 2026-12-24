@@ -4,7 +4,7 @@
 //   - Constant-dimension single-matrix kernels for ffn_down (6656x19968), qgkv (8704x6656), and o (6656x4096)
 //   - 64-row (2 band-pair per CTA) tiling for T=9..32 (and ffn_down T<=8) to halve activation/scale LDG traffic
 //   - 32-row 8-CTA/SM single-wave tiling for qgkv/o at T<=8
-//   - Full unroll-8 inner loop, compile-time fixed stride (FT) at T=16/24/32, and lighter 1-fewer-PRMT decoder
+//   - Full unroll-8 inner loop, compile-time fixed stride (FT) at T=24/32/48/64, and lighter 1-fewer-PRMT decoder
 #include "stq_dense_internal.cuh"
 #include "stq_pair_common.cuh"
 
@@ -137,10 +137,8 @@ __device__ __forceinline__ void ws4_stage_const(const DenseRowsArgs& a, unsigned
     float* om = a.out + (size_t) M * (size_t) (FT ? T_MAX : a.T) * (size_t) kRows;
     for (int idx = (int) threadIdx.x; idx < 32 * n_tok; idx += 32 * kDecodeWarps) {
         const int c = idx >> 5, o = idx & 31, col = partial_col(c, o);
-        float v = sm[0].part[c][col];
-#pragma unroll
-        for (int w = 1; w < kDecodeWarps; ++w) v += sm[w].part[c][col];
-        om[(size_t) c * (size_t) kRows + 32 * pb + o] = v;
+        om[(size_t) c * (size_t) kRows + 32 * pb + o] =
+            add_quarters(sm[0].part[c][col], sm[1].part[c][col], sm[2].part[c][col], sm[3].part[c][col]);
     }
 }
 
@@ -301,10 +299,8 @@ __device__ __forceinline__ void ws4_stage_2bp_const(const DenseRowsArgs& a, unsi
         __syncthreads();
         for (int idx = (int) threadIdx.x; idx < 64 * n_tok; idx += 32 * kDecodeWarps) {
             const int c = idx >> 6, o64 = idx & 63, b = o64 >> 5, o = o64 & 31, col = partial_col(c, o);
-            float v = sm[0].part[b][c][col];
-#pragma unroll
-            for (int w = 1; w < kDecodeWarps; ++w) v += sm[w].part[b][c][col];
-            om[(size_t) c * (size_t) kRows + 32 * pb0 + o64] = v;
+            om[(size_t) c * (size_t) kRows + 32 * pb0 + o64] =
+                add_quarters(sm[0].part[b][c][col], sm[1].part[b][c][col], sm[2].part[b][c][col], sm[3].part[b][c][col]);
         }
     } else {
         // Sequential 2-pass epilogue reusing the 4 KiB/warp SMEM union -> keeps SMEM at 16 KiB/CTA.
@@ -327,10 +323,8 @@ __device__ __forceinline__ void ws4_stage_2bp_const(const DenseRowsArgs& a, unsi
         __syncthreads();
         for (int idx = (int) threadIdx.x; idx < 32 * n_tok; idx += 32 * kDecodeWarps) {
             const int c = idx >> 5, o = idx & 31, col = partial_col(c, o);
-            float v = sm[0].part[0][c][col];
-#pragma unroll
-            for (int w = 1; w < kDecodeWarps; ++w) v += sm[w].part[0][c][col];
-            om[(size_t) c * (size_t) kRows + 32 * pb0 + o] = v;
+            om[(size_t) c * (size_t) kRows + 32 * pb0 + o] =
+                add_quarters(sm[0].part[0][c][col], sm[1].part[0][c][col], sm[2].part[0][c][col], sm[3].part[0][c][col]);
         }
         __syncthreads();
 #pragma unroll
@@ -352,10 +346,8 @@ __device__ __forceinline__ void ws4_stage_2bp_const(const DenseRowsArgs& a, unsi
         __syncthreads();
         for (int idx = (int) threadIdx.x; idx < 32 * n_tok; idx += 32 * kDecodeWarps) {
             const int c = idx >> 5, o = idx & 31, col = partial_col(c, o);
-            float v = sm[0].part[0][c][col];
-#pragma unroll
-            for (int w = 1; w < kDecodeWarps; ++w) v += sm[w].part[0][c][col];
-            om[(size_t) c * (size_t) kRows + 32 * (pb0 + 1) + o] = v;
+            om[(size_t) c * (size_t) kRows + 32 * (pb0 + 1) + o] =
+                add_quarters(sm[0].part[0][c][col], sm[1].part[0][c][col], sm[2].part[0][c][col], sm[3].part[0][c][col]);
         }
     }
 }
@@ -499,8 +491,7 @@ bool launch_dense_ws_spec(const DenseRowsArgs& a, cudaStream_t st) {
     if (a.T < 1 || a.T > 64) return false;
     if (a.n_mat == 2 && a.rows == 19968 && a.K == 6656) {
         if (a.T <= 8) return dispatch_gu_pair<1, 8, 6, false, false>(a, st);
-        if (a.T <= 16) return a.T == 16 ? dispatch_gu_pair<2, 16, 4, true, true>(a, st)
-                                        : dispatch_gu_pair<2, 16, 4, true, false>(a, st);
+        if (a.T <= 16) return dispatch_gu_pair<2, 16, 4, true, false>(a, st);   // a full window's own: stq_dense_rows.cu
         if (a.T <= 24) return a.T == 24 ? dispatch_gu_pair<3, 24, 3, true, true>(a, st)
                                         : dispatch_gu_pair<3, 24, 3, true, false>(a, st);
         if (a.T <= 32) return a.T == 32 ? dispatch_gu_pair<4, 32, 3, true, true>(a, st)
@@ -512,8 +503,7 @@ bool launch_dense_ws_spec(const DenseRowsArgs& a, cudaStream_t st) {
     }
     if (a.n_mat == 1 && a.rows == 6656 && a.K == 19968) {
         if (a.T <= 8) return dispatch_down<1, 8, 4, true, false>(a, st);
-        if (a.T <= 16) return a.T == 16 ? dispatch_down<2, 16, 4, true, true>(a, st)
-                                        : dispatch_down<2, 16, 4, true, false>(a, st);
+        if (a.T <= 16) return dispatch_down<2, 16, 4, true, false>(a, st);   // a full window's own: stq_dense_rows.cu
         if (a.T <= 24) return a.T == 24 ? dispatch_down<3, 24, 3, true, true>(a, st)
                                         : dispatch_down<3, 24, 3, true, false>(a, st);
         if (a.T <= 32) return a.T == 32 ? dispatch_down<4, 32, 3, true, true>(a, st)
@@ -525,8 +515,7 @@ bool launch_dense_ws_spec(const DenseRowsArgs& a, cudaStream_t st) {
     }
     if (a.n_mat == 1 && a.rows == 8704 && a.K == 6656) {
         if (a.T <= 8) return dispatch_qgkv<1, 8, 8, false, false>(a, st);
-        if (a.T <= 16) return a.T == 16 ? dispatch_qgkv<2, 16, 4, true, true>(a, st)
-                                        : dispatch_qgkv<2, 16, 4, true, false>(a, st);
+        if (a.T <= 16) return dispatch_qgkv<2, 16, 4, true, false>(a, st);   // a full window's own: stq_dense_rows.cu
         if (a.T <= 24) return a.T == 24 ? dispatch_qgkv<3, 24, 5, false, true>(a, st)
                                         : dispatch_qgkv<3, 24, 4, false, false>(a, st);
         if (a.T <= 32) return a.T == 32 ? dispatch_qgkv<4, 32, 5, false, true>(a, st)
@@ -538,8 +527,7 @@ bool launch_dense_ws_spec(const DenseRowsArgs& a, cudaStream_t st) {
     }
     if (a.n_mat == 1 && a.rows == 6656 && a.K == 4096) {
         if (a.T <= 8) return dispatch_o<1, 8, 8, false, false>(a, st);
-        if (a.T <= 16) return a.T == 16 ? dispatch_o<2, 16, 4, true, true>(a, st)
-                                        : dispatch_o<2, 16, 4, true, false>(a, st);
+        if (a.T <= 16) return dispatch_o<2, 16, 4, true, false>(a, st);   // a full window's own: stq_dense_rows.cu
         if (a.T <= 24) return a.T == 24 ? dispatch_o<3, 24, 3, true, true>(a, st)
                                         : dispatch_o<3, 24, 3, true, false>(a, st);
         if (a.T <= 32) return a.T == 32 ? dispatch_o<4, 32, 3, true, true>(a, st)

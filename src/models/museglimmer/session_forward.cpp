@@ -360,14 +360,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         if (!adapted_ && !m_.pack().mx8 && w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             add_norm_stq(x.x, fuse_o ? x.stq.inner_u : x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps,
                          w.stq_gate.suh(), w.stq_up.suh(), x.stq.act_hi, x.stq.act_inv, rows, E, st,
-                         fuse_o ? w.stq_o.svh() : nullptr);
+                         fuse_o ? w.stq_o.svh() : nullptr, fuse_o ? stq_dense_parts(dense_of(w.stq_o), rows) : 1);
             fused_down = next_stq_qgkv;
             stq_dense_mlp_prepped(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down),
                                   fused_down ? nullptr : x.mlp, E, rows, x.stq, st);
         } else if (!adapted_ && !m_.pack().mx8 && w.stq_gate.blob && w.stq_up.blob) {
             add_norm_stq(x.x, fuse_o ? x.stq.inner_u : x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps,
                          w.stq_gate.suh(), w.stq_up.suh(), x.stq.act_hi, x.stq.act_inv, rows, E, st,
-                         fuse_o ? w.stq_o.svh() : nullptr);
+                         fuse_o ? w.stq_o.svh() : nullptr, fuse_o ? stq_dense_parts(dense_of(w.stq_o), rows) : 1);
             stq_dense_swiglu_prepped(dense_of(w.stq_gate), dense_of(w.stq_up), static_cast<uint16_t*>(x.act_h),
                                      nullptr, rows, x.stq, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
@@ -407,6 +407,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = fused_down ? x.stq.inner_u : x.mlp, fe.mlp_svh = fused_down ? w.stq_down.svh() : nullptr;
+        if (fused_down) fe.mlp_parts = stq_dense_parts(dense_of(w.stq_down), rows);
         fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
             fe.next_w = m_.layer(l + 1).attn_norm;
