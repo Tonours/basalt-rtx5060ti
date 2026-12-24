@@ -279,11 +279,12 @@ private:
 
 /// The embedding's rows of `tokens` (device) into `out` [rows][n_embd], normed without a weight unless `norm` is false
 /// (the drafter's anchor and mask rows): embed_rows, or embed_rows_mx8 over an 8-bit pack's table.
-inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
+inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true,
+                         const HeldRow& held = {}) {
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
-    if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
-    else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm, held);
+    else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm, held);
 }
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or

@@ -183,6 +183,15 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         return false;
     }
     if (!main) return true;
+    if (draft.mask) {
+        const int32_t mask_id = m.geo().draft.mask_id;
+        cudaMemcpy(draft.tok, &mask_id, 4, cudaMemcpyHostToDevice);
+        embed_tokens(m, draft.tok, 1, draft.mask, nullptr, false);
+        if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            err = "the drafter's mask row failed";
+            return false;
+        }
+    }
     if (!prompt.init(m, err)) return false;
     if (head && !hraw) {
         if (!prompt.stage_v() || prompt.stage_bytes() < (size_t) R * m.geo().vocab_rows() * sizeof(float)) {

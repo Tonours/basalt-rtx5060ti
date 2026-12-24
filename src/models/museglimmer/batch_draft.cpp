@@ -106,7 +106,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         bool did_tree = false;
         auto run_body = [&](bool with_logprobs) {
             bk::PdlScope pdl(true, true);
-            embed_tokens(m_, d.tok, R, d.x, s, false);
+            embed_tokens(m_, d.tok, R, d.x, s, false, {dg.mask_id, d.mask});
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;

@@ -1,11 +1,13 @@
-// tests/models/museglimmer/glue_parity.cu - Muse Glimmer's glue kernels (add_norm, add_norm_pack, ffn_end) and the decode
-// attention's merge against plain references (a thread per value walking the row in a loop, thread 0 walking the chunks):
-// the same bits, at window widths and at a prompt chunk's rows.
+// tests/models/museglimmer/glue_parity.cu - Muse Glimmer's glue kernels (embed_rows, add_norm, add_norm_pack, ffn_end) and
+// the decode attention's merge against plain references (a thread per value walking the row in a loop, thread 0 walking the
+// chunks): the same bits, at window widths and at a prompt chunk's rows. embed_rows also against the values in double.
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -45,6 +47,30 @@ __device__ float ref_inv_rms(const float* x, int width, float eps) {
     float ss = 0.f;
     for (int i = threadIdx.x; i < width; i += T) ss += x[i] * x[i];
     return 1.0f / sqrtf(ref_block_sum<T>(ss) / (float) width + eps);
+}
+__host__ __device__ float ref_e2m1(int c) {
+    const float v = (c & 7) < 4 ? 0.5f * (c & 7) : (c & 7) < 6 ? (float) ((c & 7) - 2) : (float) (2 * (c & 7) - 8);
+    return c & 8 ? -v : v;
+}
+// a row read a byte of codes and its scale at a time
+__global__ void ref_embed(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int width, float eps,
+                          bool norm, float* out) {
+    extern __shared__ float row[];
+    const int64_t tok = tokens[blockIdx.x];
+    const uint8_t* codes = table + tok * (width / 2);
+    const uint8_t* scales = table + basalt::kernels::nvfp4p::scale_offset(n_rows, width);
+    float ss = 0.f;
+    for (int b = threadIdx.x; b < width / 2; b += kRef) {
+        const uint8_t c = codes[b], s = scales[basalt::kernels::nvfp4p::scale_index(tok, b / 8, width)];
+        const float gs = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&s)) * *scale;
+        const float lo = ref_e2m1(c & 15) * gs, hi = ref_e2m1(c >> 4) * gs;
+        row[2 * b] = lo;
+        row[2 * b + 1] = hi;
+        ss += lo * lo + hi * hi;
+    }
+    const float total = ref_block_sum<kRef>(ss);
+    const float inv = norm ? 1.0f / sqrtf(total / (float) width + eps) : 1.0f;
+    for (int i = threadIdx.x; i < width; i += kRef) out[(size_t) blockIdx.x * width + i] = row[i] * inv;
 }
 __global__ void ref_add_norm(float* x, const float* y, const float* w, float eps, int width) {
     const int r = blockIdx.x;
@@ -187,6 +213,63 @@ void glue(int rows, std::mt19937& g) {
         cudaFree(p);
 }
 
+// embed_rows on a random table: the reference's bits, the values in double, a row alone, and the rows of a token held
+void embed(int rows, int width, std::mt19937& g) {
+    namespace np = basalt::kernels::nvfp4p;
+    constexpr int kTable = 384;
+    constexpr float eps = 1e-5f, scale = 0.0173f;
+    std::vector<uint8_t> t(np::bytes(kTable, width));
+    for (size_t i = 0; i < t.size(); ++i) t[i] = i < np::scale_offset(kTable, width) ? (uint8_t) g() : (uint8_t) (0x08 + g() % 0x58);
+    std::vector<int32_t> tok((size_t) rows);
+    for (int32_t& v : tok) v = (int32_t) (g() % kTable);
+    tok[0] = kTable - 1;
+    const int32_t held = tok[(size_t) rows / 2];
+    for (int r = rows / 3; r < rows; r += 3) tok[(size_t) r] = held;
+    const size_t n = (size_t) rows * width;
+    uint8_t* dt = up(t);
+    float* ds = up(std::vector<float>{scale});
+    int32_t* dk = up(tok);
+    float *a = zeros<float>(n), *b = zeros<float>(n);
+    std::vector<float> got(n);
+    char what[64];
+    for (const bool norm : {true, false}) {
+        std::snprintf(what, sizeof what, "embed_rows width %d norm %d", width, (int) norm);
+        ref_embed<<<rows, kRef, (size_t) width * 4>>>(dt, ds, kTable, dk, width, eps, norm, a);
+        mg::embed_rows(dt, ds, kTable, dk, rows, width, eps, b, nullptr, norm);
+        ok(what, rows, a, b, n * 4);
+        cudaMemcpy(got.data(), b, n * 4, cudaMemcpyDeviceToHost);
+        double worst = 0.;
+        for (int r = 0; r < rows; ++r) {
+            std::vector<double> v((size_t) width);
+            double ss = 0.;
+            for (int i = 0; i < width; ++i) {
+                const uint8_t c = t[(size_t) tok[(size_t) r] * (width / 2) + i / 2];
+                const uint8_t s = t[np::scale_offset(kTable, width) + (size_t) np::scale_index(tok[(size_t) r], i / 16, width)];
+                v[(size_t) i] = (double) ref_e2m1(i & 1 ? c >> 4 : c & 15) * std::ldexp((s & 7) + (s >> 3 ? 8 : 0), std::max(s >> 3, 1) - 10) * scale;
+                ss += v[(size_t) i] * v[(size_t) i];
+            }
+            const double inv = norm ? 1. / std::sqrt(ss / width + eps) : 1.;
+            for (int i = 0; i < width; ++i) {
+                const double want = v[(size_t) i] * inv, err = std::abs(got[(size_t) r * width + i] - want);
+                worst = std::max(worst, want == 0. ? err : err / std::abs(want));
+            }
+        }
+        if (worst > 1e-6) std::printf("FAIL %s rows %d: %g off the values in double\n", what, rows, worst), ++fails;
+        cudaMemset(b, 0xff, n * 4);
+        for (int r = 0; r < rows; ++r) mg::embed_rows(dt, ds, kTable, dk + r, 1, width, eps, b + (size_t) r * width, nullptr, norm);
+        std::snprintf(what, sizeof what, "embed_rows alone width %d norm %d", width, (int) norm);
+        ok(what, rows, a, b, n * 4);
+        float* row = zeros<float>((size_t) width);
+        mg::embed_rows(dt, ds, kTable, dk + rows / 2, 1, width, eps, row, nullptr, norm);
+        cudaMemset(b, 0xff, n * 4);
+        mg::embed_rows(dt, ds, kTable, dk, rows, width, eps, b, nullptr, norm, {held, row});
+        std::snprintf(what, sizeof what, "embed_rows held width %d norm %d", width, (int) norm);
+        ok(what, rows, a, b, n * 4);
+        cudaFree(row);
+    }
+    for (void* p : {(void*) dt, (void*) ds, (void*) dk, (void*) a, (void*) b}) cudaFree(p);
+}
+
 // attn_decode on random queries and an fp16 cache, its merge against ref_merge over the chunks' scratch
 void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     constexpr int H = 32, KV = 2, hd = mg::kHeadDim, cap = 8192;
@@ -297,6 +380,8 @@ int main() {
     }
     std::mt19937 g(7);
     for (int rows : {1, 2, 3, 5, 8, 16, 64, 2048}) glue(rows, g);
+    for (int rows : {1, 2, 5, 16, 64, 700})
+        for (int width : {64, 2112, 6656, 8192}) embed(rows, width, g);
     for (int rows : {1, 3, 4, 6, 16})
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000})
