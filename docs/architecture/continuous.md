@@ -148,7 +148,8 @@ A step holds two classes of rows, and each class keeps one arithmetic whatever t
 
 - **Prompt rows** run a prompt chunk's path (the model's prefill kernels), in chunks of the **canonical grid**: a chunk ends
   at the next multiple of the model's chunk (`prefill_window_rows`) of the absolute position, or at the read's end. A
-  prompt's chunks are the same alone, beside other requests, after a yield or a resumed read.
+  prompt's chunks are the same alone, beside other requests, after a yield or a resumed read. A model whose prompt rows
+  do not depend on their chunk may cut a call from where it starts (Muse Glimmer).
 - **Decode rows** run the window path (`decode_window`, `decode_batch`): row-invariant products, per-segment attention and
   recurrences.
 

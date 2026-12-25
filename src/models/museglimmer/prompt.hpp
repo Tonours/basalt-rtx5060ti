@@ -45,8 +45,8 @@ public:
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
                int l1 = -1, int adapter = -1, bool taps = true, bool kv_only = false);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
-    /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
-    /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
+    /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk, through
+    /// every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
     void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1,
                  int adapter = -1);
     /// The positions pos0 .. pos0 + rows - 1 on the card for forward() (staged before the call returns), queued on `st`.
@@ -84,6 +84,8 @@ public:
     void* stage_k() const { return base_ ? tmp_ : nullptr; }
     void* stage_v() const { return base_ ? mlp_ : nullptr; }
     size_t stage_bytes() const { return stage_bytes_; }
+    /// The rows a chunk from pos0 takes of a read that ends at `end`: at most kChunk, all on one side of coded_end_.
+    int chunk_rows(int64_t pos0, int64_t end) const;
     /// Synchronize and release the lazy host-VMM raw prefix prefetch buffers.
     void free_kv_prefetch();
 
@@ -94,6 +96,7 @@ private:
     void project_tap(int j, int rows, float* sum, cudaStream_t st);
     void* saved_tap(int j) const;
     size_t stage_bytes_ = 0;
+    int64_t coded_end_ = 0;            // a global layer's NVFP4 cache is attended as stored up to here, through fp16 past it
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
                 size_t min_stage_bytes = 0);

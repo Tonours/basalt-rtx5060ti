@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
     }
     model::LoadRequest req;
     req.paths = {pack};
-    req.max_context = 1024;
+    req.max_context = 4096;
     req.sessions = 1;
     model::Started started;
     if (const model::Result e = a->start(req, started); !e.ok()) {
@@ -219,6 +219,20 @@ int main(int argc, char** argv) {
     window(text.data() + 39, 1, 39, n3, &cut);
     check(std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
           "a prompt cut one row before its end: the same logits bits as in one call");
+    // a read across a multiple of kChunk runs one chunk: the bits of the two a cut there gives
+    constexpr int kFrom = mg::kChunk - 100, kAcross = 300;
+    text.resize((size_t) (kFrom + kAcross + 1));
+    for (size_t i = 0; i < text.size(); ++i) text[i] = (int32_t) (1 + (i * 3967) % (size_t) nv);
+    std::vector<uint8_t> state[2];
+    for (const bool one : {true, false}) {
+        read(0, kFrom);
+        read(kFrom, one ? kAcross : mg::kChunk - kFrom);
+        if (!one) read(mg::kChunk, kFrom + kAcross - mg::kChunk);
+        state[one] = save_state(kFrom + kAcross);
+        window(&text.back(), 1, kFrom + kAcross, n3, one ? &whole : &cut);
+    }
+    check(state[0] == state[1] && std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
+          "a read across a chunk's end: the rings and the logits of one cut there");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

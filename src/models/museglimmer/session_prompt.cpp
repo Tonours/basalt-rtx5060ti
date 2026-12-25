@@ -1,4 +1,4 @@
-// src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
+// src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: its chunks.
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
@@ -6,12 +6,12 @@
 
 namespace basalt::models::museglimmer {
 
-// A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
-// piece that reaches past its chunk's first decode window of rows runs the prompt path, one within them decode windows,
-// so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
-// (the server's turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)
-// runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
-// no scratch, stream or graph with the windows.
+// The rows run the prompt path in chunks of up to kChunk from where the read starts, but for those of a read that ends
+// within the first kRows rows past a multiple of kChunk: from that multiple on they run as a decode window. The prompt
+// path's rows do not depend on the chunk they run in, so a prompt's rows take the same arithmetic in one call, in calls cut
+// at multiples of kChunk, or in calls cut past the first window behind one (the server's turn checkpoint). A chunk read
+// beside batch windows (r.beside, on a worker thread) runs on the prompt path's stream, paced, or (a decode window's rows)
+// on the side scratch launched direct: it shares no scratch, stream or graph with the windows.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
@@ -27,17 +27,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
     bool staged = false;
-    const int64_t end_pos = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
+    const int64_t end = r.pos + r.n_tokens, end_pos = end + std::max<int64_t>(r.rows_after, 0);
+    const int64_t grid = (end - 1) / kChunk * kChunk;                                  // the last row's chunk
+    const int64_t path_end = end - grid <= kRows ? std::max<int64_t>(r.pos, grid) : end;   // the prompt path's rows end here
     int windows = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
-            const int left = r.n_tokens - t0 - n;
-            const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
+        const int n = sh_->prompt.chunk_rows(at, at < path_end ? path_end : end);
+        if (at < path_end) {   // the prompt path
+            const int next = pipeline && !stop ? sh_->prompt.chunk_rows(at + n, path_end) : 0;
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end_pos);
             const bool kv_only = true;
             try {
@@ -168,9 +169,9 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     stale_ = true;   // until the rows are in
     std::string err;
     const int E = g_.n_embd;
-    for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
+    for (int t0 = 0; t0 < n_rows;) {
         const int64_t at = pos + t0;
-        const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+        const int n = sh_->prompt.chunk_rows(at, pos + n_rows);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, false, 0, true, false);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);

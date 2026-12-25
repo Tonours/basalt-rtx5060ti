@@ -70,15 +70,15 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   each row's keys in chunks by its own position and merges them, so a row's result does not depend on the rows beside it. A
   query is two fp16 terms on the fp16 tensor cores; over a global layer's `nvfp4` cache it is three NVFP4 terms, which
   multiply the keys' codes as stored ([KV cache](../precision/museglimmer.md#kv-cache)).
-- **Prompt:** chunks of up to 2,304 positions, each ending at a multiple of 2,304 (a piece that ends within its chunk's
-  first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
-  part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
-  rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
-  projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style, a block of
-  positions norming, scaling and rotating its own queries: on the fp16 tensor cores, but over a global layer's NVFP4 cache on
-  one card it multiplies the keys' codes as stored by each query as two NVFP4 terms, and the values, rounded to E4M3 once for
-  the chunk, by E4M3 weights ([what that moves](../precision/museglimmer.md#kv-cache)). Before an STQ output projection it leaves
-  its rows as that product's NVFP4 input. The chunk does not run the head.
+- **Prompt:** chunks of up to 2,304 positions from where the read starts; a row's result does not depend on its chunk.
+  Only a read that ends within 16 rows past a multiple of 2,304 runs those rows as a decode window, so a prompt's rows get
+  the same arithmetic in one call or in parts, unless a part ends there. Every product runs W4A4 on the FP4 tensor cores:
+  the MLP's activations rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel),
+  the attention projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash
+  style, a block of positions norming, scaling and rotating its own queries: on the fp16 tensor cores, but over a global
+  layer's NVFP4 cache on one card it multiplies the keys' codes as stored by each query as two NVFP4 terms, and the values,
+  rounded to E4M3 once for the chunk, by E4M3 weights ([what that moves](../precision/museglimmer.md#kv-cache)). Before an
+  STQ output projection it leaves its rows as that product's NVFP4 input. The chunk does not run the head.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):

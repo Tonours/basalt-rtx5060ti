@@ -53,6 +53,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     const size_t min_floats = (min_stage_bytes + sizeof(float) - 1) / sizeof(float);
     const size_t plane = std::max({C * E, ((size_t) stage_cells * kd + 1) / 2, min_floats});
     stage_bytes_ = plane * sizeof(float);
+    coded_end_ = (int64_t) (stage_bytes_ / prompt_value_bytes(kChunk, g.hd)) * kChunk;
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // qp_, qg_ and att_ lie one after the other, qp_ first, for STQ's activations: the inputs of the attention's two
     // products take qp_ (hi_in[0]), which is free then, the MLP's take all three (hi_in[0..1], hi_down).
@@ -245,6 +246,10 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
     cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
     cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
     forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false, adapter);
+}
+
+int PromptPath::chunk_rows(int64_t pos0, int64_t end) const {
+    return (int) std::min<int64_t>((pos0 < coded_end_ && coded_end_ < end ? coded_end_ : end) - pos0, kChunk);
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
@@ -484,11 +489,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         a.q = outputs(0), a.ld_q = QG, a.bf16 = bf16, a.q_scale = g.q_scale / std::sqrt((float) g.hd), a.rope = w.rope, a.eps = g.rms_eps;
         a.pos0 = pos0, a.gate = outputs(qd), a.ld_gate = QG, a.sh = s, a.kv_type = p.kv_type, a.kv = caches[(size_t) l], a.out = att_;
         if (fused) a.next = stq_prompt_input(dense_of(w.stq_o), rows, stq_);
-        // a global layer's NVFP4 cache on the card whose values fit the two idle projection outputs: asked for the whole chunk of
-        // the grid the rows are in, so every cut of it takes the same path
-        const int64_t chunk_end = (pos0 + rows + kChunk - 1) / kChunk * kChunk;
-        a.coded = a.kv_type == KvType::N4 && !s.window && !m.layer_host_vmm(l) && !m.cut().split() &&
-                  prompt_value_bytes(chunk_end, s.hd) <= stage_bytes_;
+        // a global layer's NVFP4 cache on the card whose values fit the two idle projection outputs
+        a.coded = a.kv_type == KvType::N4 && !s.window && !m.layer_host_vmm(l) && !m.cut().split() && pos0 + rows <= coded_end_;
         const bool stage_host = m.layer_host_vmm(l) && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {
