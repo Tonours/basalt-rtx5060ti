@@ -123,6 +123,15 @@ inline bool sampler_rows_share(const SamplerParams& a, const SamplerParams& b) {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+// The draw of rows whose logits are known at a few tokens only (a head that scores the rest as out of reach): row t has
+// n[t] <= stride of them, ids[t * stride + i] at logits[t * stride + i], each id once, in any order.  The same tokens as
+// sample_tokens on the whole rows with -inf at every other id, bit for bit; the sampled path takes a top_k of 1 to
+// kSamplerNarrowMax.  Rows that a bias, a mask or penalties change are not for it, as those move the tokens left out
+// too.  Device pointers; stride <= kSamplerListMax.
+constexpr int kSamplerListMax = 1024;
+void sample_lists(const int* ids, const float* logits, const int* n, int stride, int n_tokens, int n_vocab,
+                  const SamplerParams& p, int* out, void* stream);
+
 // sample_tokens, and on the sampled path also qprob[t] (t < n_query) = the probability of token query[t] under row
 // t's final distribution (the chain's survivors after temperature; 0 outside them).  The picks are sample_tokens'
 // own.  On the greedy path qprob is not written.  `query` and `qprob` are device (or mapped) pointers.
