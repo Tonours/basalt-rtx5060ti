@@ -139,11 +139,14 @@ struct StaticPairWin {
             idx[2 * g + 1] = m1;
         }
     }
+    // Bits o .. o + 15 of v (o a constant).  A half is taken by a dot product with 1: the table lookups fill the unit of the
+    // logic instructions, and leave the multiplier's idle.
     static __device__ __forceinline__ uint32_t ext16(uint32_t v, int o) {
-        if (o == 0) return v & 0xffffu;
+        if (o == 0) return __dp2a_lo(v, 1u, 0u);
         if (o == 8) return __byte_perm(v, 0u, 0x4421);
-        if (o == 16) return v >> 16;
-        return (v >> o) & 0xffffu;
+        if (o == 16) return __dp2a_lo(v, 0x100u, 0u);
+        if (o < 16) return __dp2a_lo(v * (1u << (16 - o)), 0x100u, 0u);
+        return __dp2a_lo(v >> o, 1u, 0u);
     }
     template<bool kLight = false>
     __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t (&a)[4]) const {
@@ -155,14 +158,14 @@ struct StaticPairWin {
             st1 = ext16(v, pair_step_end(N, 7) - pair_step_end(N, 1));
             st3 = ext16(v, pair_step_end(N, 7) - pair_step_end(N, 3));
             st5 = ext16(v, pair_step_end(N, 7) - pair_step_end(N, 5));
-            st7 = v & 0xffffu;
+            st7 = ext16(v, 0);
         } else {
             const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
             const uint32_t v1 = __funnelshift_r(w[2], w[3], sh[1]);
             st1 = ext16(v0, pair_step_end(N, 3) - pair_step_end(N, 1));
-            st3 = v0 & 0xffffu;
+            st3 = ext16(v0, 0);
             st5 = ext16(v1, pair_step_end(N, 7) - pair_step_end(N, 5));
-            st7 = v1 & 0xffffu;
+            st7 = ext16(v1, 0);
         }
         if constexpr (kLight) {
             a[0] = pair_bits_rot3_light(st1, p.mult, p.mask0, m1);
