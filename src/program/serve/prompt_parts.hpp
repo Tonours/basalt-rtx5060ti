@@ -181,15 +181,16 @@ inline int64_t repeated_document_boundary(const std::vector<int32_t>& previous, 
 }
 
 /// What a reply is likely to begin with, at most `most` tokens. A chat template opens every reply behind the same tokens,
-/// the prompt's last `key`, so the replies so far stand behind their earlier places. Each next token is the one that more
-/// than half of those that began with the tokens before it went on with, and at least two of them.
+/// the prompt's last `key`, so the replies so far stand behind their earlier places; the last five of them count. Each next
+/// token is the one that more than half of those that began with the tokens before it went on with, and at least two.
 template <class Token>
 std::vector<int32_t> reply_opening(const std::vector<Token>& ids, size_t key, size_t most) {
+    constexpr size_t kReplies = 5;
     std::vector<int32_t> out;
     if (ids.size() <= key) return out;
     const size_t end = ids.size() - key;
     std::vector<size_t> at;   // the next token of each reply that began with `out`
-    for (size_t i = 0; i < end; ++i)
+    for (size_t i = end; i-- > 0 && at.size() < kReplies;)
         if (std::equal(ids.begin() + (std::ptrdiff_t) end, ids.end(), ids.begin() + (std::ptrdiff_t) i)) at.push_back(i + key);
     while (out.size() < most) {
         std::erase_if(at, [&](size_t p) { return p >= end; });
