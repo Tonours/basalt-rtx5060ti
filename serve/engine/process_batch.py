@@ -571,11 +571,11 @@ class EngineBatch:
                     self._drain_control("DONE", born=born)
                 elif phase == "admit":
                     self._send("STOP")
-                    admit_line = self._drain_control(("BADM", "BWAIT"), born=born)
+                    admit_line = self._drain_control(("BADM", "BWAIT"), born=born, tokens=pending)
                     if admit_line and admit_line.startswith("BADM ") and admit_line.split()[2:3] in (["1"], ["2"]):
                         sync_resume(admit0)
-                        # The control drain can consume the admission token before BADM.
-                        received = int(admit_line.split()[2] == "1")
+                        # the admission's tokens: those the consumer took or left, and those the drain met before BADM
+                        received = len(out) - admit0 + len(pending)
                         phase = "slot"
                 if drained and phase != "slot":
                     waited = bool(admit_line and admit_line.startswith("BWAIT")) or bool(

@@ -186,6 +186,11 @@ public:
         return m_.pack().has_stq && !m_.cut().split() && !m_.flags().reproducible ? kTailRows : 1;
     }
     int prompt_fold_rows() const override { return 2 * kRows; }
+    // as many as leave the window's calls (decode_window) as many as they are
+    int first_window_drafts(int rows) const override {
+        const int w = m_.verify_rows();
+        return rows > w && sh_->R > w ? 0 : std::min(max_window() - 1, w - 1 - (rows - 1) % w);
+    }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() >= kRows ? m_.verify_rows() : max_window(); }

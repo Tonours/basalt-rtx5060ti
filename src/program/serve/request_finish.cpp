@@ -185,7 +185,7 @@ Flow Request::complete() {
     bool in_batch = false;
     if (runtime_.admit_slot >= 0) {   // the slots: BADM <slot> <1 = continues in the batch windows | 0 = done>
         bool cont = ram_out ? false : batch_first ? !cancelled && (int64_t) runtime_.live.size() == p
-                            : !cancelled && produced_n == 1 && runtime_.admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
+                            : !cancelled && produced_n > 0 && runtime_.admit_max_new > produced_n && std::strcmp(finish, "length") == 0 &&
                               (int64_t) runtime_.live.size() == p;
         const auto tc0 = Clock::now();
         // the draft layer's cell for the prompt's last token (it pairs with the first generated one), then its K/V
@@ -222,7 +222,7 @@ Flow Request::complete() {
                 sl.pend_anchor = sl.pend_check >= 0 && turn_anchor;
                 sl.pend_limit = slot_source >= 0 || incoming_lent || !shared_at.empty();
             }
-            sl.produced = batch_first ? 0 : 1;
+            sl.produced = batch_first ? 0 : (int) produced_n;
             sl.drawn0 = reply_drawn();
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();

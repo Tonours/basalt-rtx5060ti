@@ -243,6 +243,7 @@ public:
     int draft_window();
     int64_t most_rows() const;
     void lookup_window(int& T, bool& from_sfx, int& sfx_match);
+    size_t find_opening();
     void fill_drafts(int T, bool from_sfx);
     bool window_held() const { return false; }
     bool is_tree_draft() const { return n_draft_ > 0 && conf_[0] > 1.5f; }
@@ -417,7 +418,7 @@ private:
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
-    std::vector<int32_t> drafts_, sbuf_;
+    std::vector<int32_t> drafts_, sbuf_, opening_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;

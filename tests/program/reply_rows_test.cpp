@@ -48,6 +48,8 @@ void fixed_cases() {
     CHECK(!r.can_seed_slot(1) && !r.can_seed_slot(2) && r.can_seed_slot(3));
     r = reply_rows(eos_last, 3, 3, 0, 1, kEos, false);
     CHECK(r.eos && !r.can_seed_slot(3));
+    r = reply_rows(picks, 2, 4, 0, 6, kEos, false);   // two prompt rows, the first pick and two of its drafts
+    CHECK(r.emit == 3 && !r.ends && r.keep == 5 && !r.can_seed_slot(4) && r.can_seed_slot(5));
     r = reply_rows(eos_mid, 0, 5, 99, 100, kEos, true);   // scored: every row, nothing ends
     CHECK(!r.ends && r.keep == 6);
 }

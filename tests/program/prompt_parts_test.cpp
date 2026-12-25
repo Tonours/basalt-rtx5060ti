@@ -247,6 +247,28 @@ int run_prompt_parts_test() {
         previous.resize(512);
         check(cut(256, 640) == -1, "a previous prompt ending at the match supplies no changed token");
     }
+    {
+        using basalt::program::serve::reply_opening;
+        using Ids = std::vector<int32_t>;
+        const Ids open = {7, 8, 9};   // what stands before every reply
+        const auto chat_of = [&](std::initializer_list<Ids> replies) {
+            Ids ids = {1, 2};
+            for (const Ids& reply : replies) {
+                ids.insert(ids.end(), open.begin(), open.end());
+                ids.insert(ids.end(), reply.begin(), reply.end());
+            }
+            ids.insert(ids.end(), open.begin(), open.end());
+            return ids;
+        };
+        check(reply_opening(chat_of({}), 3, 15).empty() && reply_opening(chat_of({{4, 5, 6}}), 3, 15).empty(),
+              "an opening takes two replies");
+        check(reply_opening(Ids{7, 8}, 3, 15).empty() && reply_opening(Ids{7, 8, 9}, 3, 15).empty(), "a prompt no longer than the key");
+        check(reply_opening(chat_of({{4, 5, 6, 1}, {4, 5, 3, 1}}), 3, 15) == Ids{4, 5}, "as far as two replies agree");
+        check(reply_opening(chat_of({{6, 6}, {4, 5, 6, 1}, {4, 5, 6, 2}}), 3, 15) == Ids{4, 5, 6}, "the last two of them");
+        check(reply_opening(chat_of({{4, 5, 6, 1}, {4, 5, 6, 1}}), 3, 2) == Ids{4, 5}, "at most what the window takes");
+        check(reply_opening(chat_of({{4, 5}, {4, 5}}), 3, 15) == Ids{4, 5}, "not the prompt's own end");
+        check(reply_opening(chat_of({{}, {}}), 3, 15).empty(), "empty replies open with nothing");
+    }
     // Qwen: the turn token opens every turn, the reply's too
     std::vector<int64_t> chat;
     turn(chat, kSystem, 3000);

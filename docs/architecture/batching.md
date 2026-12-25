@@ -82,6 +82,9 @@ A tail past the turn checkpoint that fits the model's `first_window_rows` (`tail
 first decode window holds it whole, its rows before the last forced and the last one giving the first token. With
 `checkpoint_lag_rows` the tail may start before the turn checkpoint, which is then saved behind that window, once the token
 is out. Beside running slots a model that sets `prompt_fold_rows` leaves the tail to the request's slot, as above.
+With `first_window_drafts` the window that draws the first token goes on behind it with what the conversation's last two
+replies began with, as far as they agree (`reply_opening`): a header the model writes turn after turn comes out with the
+first token, and an admission hands its slot every token the window drew.
 
 ## Shared code and what a model provides
 

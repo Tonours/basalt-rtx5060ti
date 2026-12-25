@@ -48,11 +48,12 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    // rows from `head0` on draw; a prompt's rows ahead of the one that does go as wide as the scratch holds
+    // rows from `head0` on draw, in one call whose logits stay; a prompt's rows ahead go as wide as the scratch holds
     const int head0 = r.row_tokens ? std::clamp(r.forced, 0, r.n_tokens - 1) : r.n_tokens - (r.next_token || r.logits ? 1 : 0);
-    const int cap = r.n_tokens - head0 > 1 ? m_.verify_rows() : std::max(m_.verify_rows(), sh_->R);
-    for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
-        const int n = std::min(cap, r.n_tokens - t0);
+    const int wide = std::max(m_.verify_rows(), sh_->R), cap = r.n_tokens - head0 > 1 ? m_.verify_rows() : wide;
+    for (int t0 = 0, n; t0 < r.n_tokens; t0 += n) {
+        n = r.n_tokens - t0;
+        if (n > cap) n = t0 < head0 ? std::min(wide, head0 - t0) : cap;
         const bool last = t0 + n == r.n_tokens;
         const int head = std::clamp(t0 + n - head0, 0, n), first = t0 + n - head;
         const bool want = head > 0;

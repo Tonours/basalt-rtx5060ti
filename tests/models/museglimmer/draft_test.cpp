@@ -210,21 +210,23 @@ void check_trees(model::ModelSession* const* ss, int vocab, const std::string& n
 
 // The last `rows` rows of a prompt as a request's first window reads them (only the last one draws, by its number in the
 // window), against the same rows a window each: the draw, its logits, the state at a checkpoint among them, which is saved
-// behind the last row, and the block drafted from there.
+// behind the last row, and the block drafted from there. The same with the reply's first two tokens and two wrong ones as
+// drafts behind the prompt's rows.
 void check_tail(model::ModelSession& s, int vocab, const kernels::SamplerParams& sp0) {
     constexpr int kBefore = 7;
     struct End {
         int32_t pick = -1, again = -1, drafts[16] = {};
+        bool drawn = true;   // the drafts taken were the draws ahead of them
         int n = 0;
         std::vector<float> logits, lps;
         std::vector<uint8_t> state;
     };
-    std::vector<int32_t> text((size_t) (kBefore + s.first_window_rows()));
+    std::vector<int32_t> text((size_t) (kBefore + s.first_window_rows() + 2));
     for (size_t i = 0; i < text.size(); ++i) text[i] = (int32_t) (1 + (i * 3967) % (size_t) vocab);
-    const auto run = [&](int rows, int width, bool every_pick) {
+    const auto run = [&](int rows, int width, bool every_pick, int drafts = 0) {
         End e;
         kernels::SamplerParams sp = sp0;
-        std::vector<int32_t> picks((size_t) width);
+        std::vector<int32_t> picks((size_t) width + 2), drafted((size_t) width + 2, 1);
         model::DecodeRequest r;
         r.sampling = &sp;
         r.next_token = &e.pick;
@@ -232,10 +234,16 @@ void check_tail(model::ModelSession& s, int vocab, const kernels::SamplerParams&
         need(s.decode_window(r), "read before the tail");
         for (int t = 0; t < rows; t += width) {
             r.tokens = text.data() + kBefore + t, r.n_tokens = width, r.pos = kBefore + t;
-            r.forced = width - 1, sp.counter = (uint64_t) t;
+            r.forced = width - 1 - drafts, sp.counter = (uint64_t) t;
             if (every_pick) r.row_tokens = picks.data(), r.next_token = nullptr;
+            if (drafts > 0) {
+                std::copy_n(r.tokens, width, drafted.begin());
+                r.tokens = drafted.data(), r.n_tokens = width + 2;
+            }
             need(s.decode_window(r), "read the tail");
-            if (every_pick) e.pick = picks.back();
+            if (every_pick) e.pick = picks[(size_t) width - 1];
+            for (int i = width - 1 - drafts; i < width - 1; ++i) e.drawn &= picks[(size_t) i] == drafted[(size_t) i + 1];
+            if (model::ModelSession* one = &s; drafts > 0) need(s.decode_kept(&one, &width, 1), "decode_kept");
         }
         e.lps.resize((size_t) kernels::kLogprobStride);
         need(s.row_logprobs(width - 1, 1, &e.pick, Talk::kTop, e.lps.data()), "row_logprobs");
@@ -264,6 +272,14 @@ void check_tail(model::ModelSession& s, int vocab, const kernels::SamplerParams&
             check(tail.state == one.state, who + ": the checkpoint inside it");
             check(tail.n == one.n && std::equal(tail.drafts, tail.drafts + tail.n, one.drafts), who + ": the drafts after it");
         }
+        text[(size_t) (kBefore + rows)] = one.pick;
+        text[(size_t) (kBefore + rows) + 1] = run(rows + 1, 1, false).pick;
+        const End plain = run(rows + 2, 1, false), opened = run(rows + 2, rows + 2, true, 2);
+        const std::string who = "a tail of " + std::to_string(rows) + " rows with drafts behind it";
+        check(opened.drawn && opened.pick == plain.pick && opened.again == plain.again, who + ": the draws, and the last one again");
+        check(opened.logits == plain.logits && opened.lps == plain.lps, who + ": the last one's logits and log probabilities");
+        check(opened.state == plain.state, who + ": the checkpoint inside it");
+        check(opened.n == plain.n && std::equal(opened.drafts, opened.drafts + opened.n, plain.drafts), who + ": the drafts after it");
     }
 }
 
