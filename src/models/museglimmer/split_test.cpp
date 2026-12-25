@@ -446,9 +446,9 @@ int main() {
     Pack pack;
     pack.geo.n_embd = 6656;
     cut.n_layers = 52;
-    check(split_ahead(pack, cut, true), "four later taps fit the projection and activation buffers");
-    cut.first[1] = 1;
     check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
+    cut.first[1] = 14;
+    check(split_ahead(pack, cut, true), "three later taps fit the projection and activation buffers");
     cut.first[1] = 26;
     check(split_ahead(pack, cut, true), "two later taps fit");
     cut.first[1] = 50;
@@ -505,9 +505,9 @@ int main() {
         const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
         check(pp_stq > pp_nv && (pp_stq - pp_nv) < 40 * (1ull << 20),
               "PromptPath::bytes aliases STQ activation scratch (< 40 MiB delta vs NVFP4)");
-        check(PromptPath::bytes(ps.geo, false, true, 106496) == pp_stq,
-              "the existing projection buffers cover 106496 INT8 cells");
-        check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + (152ull << 20),
+        check(PromptPath::bytes(ps.geo, false, true, 119808) == pp_stq,
+              "the existing projection buffers cover 119808 INT8 cells");
+        check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + (139ull << 20),
               "host staging reserves the excess of both FP16 planes at 256K");
         // plan_split_memory queries window-GEMM residency, so run this check only when a CUDA device is present.
         int ndev = 0;
@@ -519,7 +519,7 @@ int main() {
                       "single-card device KV stages inside the projection buffers at every context");
             }
             check(attach_bytes(ps, 262144, KvType::I8, 1, false, kRows, true, 0) ==
-                      attach_bytes(ps, 262144, KvType::I8, 1, false) + (168ull << 20),
+                      attach_bytes(ps, 262144, KvType::I8, 1, false) + (156ull << 20),
                   "host INT8 still fits both decode slots in the prompt planes");
             const auto staging = [&](int sessions, int buffers) {
                 return attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, buffers) -

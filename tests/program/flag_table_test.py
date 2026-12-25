@@ -33,8 +33,8 @@ CASES = [
     ("qwen4exp", ["--prefill", "4096"], None, "qwen4exp.prefill_chunk=4096"),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum
     ("museglimmer", [], None, "prompt_cache_every=0"),
-    ("museglimmer", ["--prompt-cache-every", "4096"], None, "prompt_cache_every=4096"),
-    ("museglimmer", ["--prompt-cache-every", "2049"], 2, "--prompt-cache-every must be a multiple of 2048"),
+    ("museglimmer", ["--prompt-cache-every", "4608"], None, "prompt_cache_every=4608"),
+    ("museglimmer", ["--prompt-cache-every", "2049"], 2, "--prompt-cache-every must be a multiple of 2304"),
     ("qwen4exp", ["--prompt-cache-every", "2049"], None, "prompt_cache_every=2049"),
     ("-", ["--prompt-cache-every", "4096"], 2, "unknown argument: --prompt-cache-every"),
     ("mistral5", ["--serve"], None, "late_edit_checkpoint=false"),
