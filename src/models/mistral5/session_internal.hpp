@@ -233,7 +233,7 @@ public:
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
     int first_window_rows() const override { return m_.tp2() || m_.flags().reproducible ? 1 : kRows; }
-    int checkpoint_lag_rows() const override { return m_.tp2() || m_.flags().reproducible ? 0 : kRows; }
+    int64_t checkpoint_lag_rows() const override { return m_.tp2() || m_.flags().reproducible ? 0 : kRows; }
     void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
     bool copy_drafts() const override { return true; }
