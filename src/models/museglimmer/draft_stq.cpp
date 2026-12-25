@@ -32,7 +32,6 @@ void stq_block_layers(const DraftWeights& w, const Geometry& g, const DraftScrat
     const DraftGeometry& dg = w.g;
     const int64_t E = g.n_embd, groups = E / dg.conv_group, ld = 4 * groups;
     const Pass p{sc, std::max(R, kRows), s};
-    const int splits = kernels::gqa_window_splits(d.att_cells, true);
     DraftRings rings;
     rings.segs.n = S;
     for (int k = 0; k < S; ++k) {
@@ -67,7 +66,7 @@ void stq_block_layers(const DraftWeights& w, const Geometry& g, const DraftScrat
         }
         draft_heads(h, rings, R, s);
         kernels::gqa_window_attn_segs(d.bqo, dg.n_head, dg.n_kv, dg.hd, gs, S, d.battn, d.att_cells, nullptr, s, true);
-        draft_merge(d.battn, splits, dg.n_head, p.next({&L.stq_o}), R, s);
+        draft_merge(d.battn, d.att_cells, dg.n_head, gs, S, p.next({&L.stq_o}), s);
         residual(p.run(L.stq_o), L.base_a, L.ffn_norm, &L.stq_conv_f);
         pre_conv(p.run(L.stq_conv_f), L.base_f, L.ffn_norm, {&L.stq_gate, &L.stq_up});
         const StqDenseMat down = dense_of(L.stq_down);

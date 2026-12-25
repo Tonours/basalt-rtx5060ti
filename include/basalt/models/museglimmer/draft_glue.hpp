@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
 
@@ -100,8 +101,9 @@ struct DraftHeads {
 };
 void draft_heads(const DraftHeads& h, const DraftRings& rings, int rows, void* stream);
 
-/// The window attention's output (kernels::gqa_window_attn_segs, its splits' partial rows left in `part`) as a product's input.
-void draft_merge(const float* part, int splits, int n_head, const StqNext& next, int rows, void* stream);
+/// The window attention's output as a product's input: `part` is the scratch where kernels::gqa_window_attn_segs left the splits'
+/// partial rows of `segs` (none of them causal; wide, no output, a scratch of `cells`).
+void draft_merge(const float* part, int64_t cells, int n_head, const kernels::GqaWindowSeg* segs, int n_seg, const StqNext& next, void* stream);
 
 /// Outputs off .. off + n - 1 of what a product left into y [rows][ld], or added to it.
 void stq_turn(const StqInner& in, int64_t off, int64_t n, float* y, int64_t ld, int rows, bool add, void* stream);

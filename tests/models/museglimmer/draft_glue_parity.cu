@@ -309,9 +309,12 @@ void heads(Rig& r, const Case& c, bool commit) {
     ok(rows_same && (commit || same(qa.get(), qb.get(), (size_t) rows * QD)), std::string(commit ? "heads: a commit's, " : "heads: a block's, ") + c.name);
 }
 
+// The merge in a scratch that full windows went through just before: the splits past a short context hold their rows. Then the same
+// launches captured once, at full windows, and replayed at the positions the card holds.
 void merge(Rig& r, const Case& c) {
     const int rows = c.rows(), T = c.T(), S = (int) c.row0.size() - 1;
     constexpr int64_t cap = 2112;
+    constexpr int64_t kAt[4][2] = {{1, 0}, {90, 0}, {600, 0}, {5000, 4970}};   // a segment's first position, the first one its rings hold
     const Buf<float> q(normals((size_t) rows * QD, r.g));
     std::vector<uint16_t> ring((size_t) cap * KD);
     std::normal_distribution<float> nd;
@@ -319,20 +322,65 @@ void merge(Rig& r, const Case& c) {
     const Buf<uint16_t> k(ring);
     std::reverse(ring.begin(), ring.end());
     const Buf<uint16_t> v(ring);
-    std::vector<bk::GqaWindowSeg> gs((size_t) S);
-    for (int i = 0; i < S; ++i) {
-        bk::GqaWindowSeg& g = gs[(size_t) i];
-        g.k_cache = k.p, g.v_cache = v.p, g.pos0 = i ? 5000 + 33 * i : 90, g.T = c.row0[(size_t) i + 1] - c.row0[(size_t) i], g.hi = g.pos0 + g.T;
-        g.window = 2048, g.cap = cap;
-    }
-    Buf<float> part(bk::gqa_decode_scratch_floats(cap, rows, NH, HD)), out((size_t) T * QD);
+    const auto segs = [&](int pass) {   // -1: every window full
+        std::vector<bk::GqaWindowSeg> gs((size_t) S);
+        for (int i = 0; i < S; ++i) {
+            bk::GqaWindowSeg& g = gs[(size_t) i];
+            const int64_t* at = kAt[(i + pass + 1) % 4];
+            g.k_cache = k.p, g.v_cache = v.p, g.pos0 = pass < 0 ? 5000 + 33 * i : at[0] + i, g.min_pos = pass < 0 ? 0 : at[1];
+            g.T = c.row0[(size_t) i + 1] - c.row0[(size_t) i], g.hi = g.pos0 + g.T, g.window = 2048, g.cap = cap;
+        }
+        return gs;
+    };
+    Buf<float> part(bk::gqa_decode_scratch_floats(cap, rows, NH, HD)), alone(part.n), out((size_t) T * QD);
     const mg::StqDenseMat o = r.o.dev();
-    bk::gqa_window_attn_segs(q.p, NH, NKV, HD, gs.data(), S, part.p, cap, nullptr, st, true);
     mg::StqNext next;
     next.n = 1, next.suh[0] = o.suh, next.hi = r.got.s.act_hi, next.inv = r.got.s.act_inv, next.T = T;
-    mg::draft_merge(part.p, bk::gqa_window_splits(cap, true), NH, next, rows, st);
-    bk::gqa_window_attn_segs(q.p, NH, NKV, HD, gs.data(), S, part.p, cap, out.p, st, true);
-    ok(same_input(r.got.s, 0, o, out.get(), rows, T, r.ref.s), std::string("the attention's merge, ") + c.name);
+    const auto fused = [&](const std::vector<bk::GqaWindowSeg>& gs) {
+        bk::gqa_window_attn_segs(q.p, NH, NKV, HD, gs.data(), S, part.p, cap, nullptr, st, true);
+        mg::draft_merge(part.p, cap, NH, gs.data(), S, next, st);
+    };
+    const auto as_plain = [&](const std::vector<bk::GqaWindowSeg>& gs) {
+        bk::gqa_window_attn_segs(q.p, NH, NKV, HD, gs.data(), S, alone.p, cap, out.p, st, true);
+        return same_input(r.got.s, 0, o, out.get(), rows, T, r.ref.s);
+    };
+    bool direct = true, replayed = true;
+    for (int pass = 0; pass < 4; ++pass) {
+        fused(segs(-1));
+        fused(segs(pass));
+        direct = as_plain(segs(pass)) && direct;
+    }
+    ok(direct, std::string("the attention's merge after full windows, ") + c.name);
+    Buf<int32_t> at((size_t) S * 2);
+    const auto place = [&](const std::vector<bk::GqaWindowSeg>& gs) {
+        std::vector<int32_t> p;
+        for (const bk::GqaWindowSeg& g : gs) p.push_back((int32_t) g.pos0), p.push_back((int32_t) g.min_pos);
+        at.put(p);
+    };
+    std::vector<bk::GqaWindowSeg> card = segs(-1);
+    for (int i = 0; i < S; ++i) card[(size_t) i].pos_dev = at.p + 2 * i, card[(size_t) i].min_pos_dev = at.p + 2 * i + 1;
+    place(card);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    need(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    {
+        const bk::PdlScope chain(true, true);
+        fused(card);
+    }
+    need(cudaStreamEndCapture(st, &graph));
+    need(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (int pass = -1; pass < 4; ++pass) {
+        need(cudaStreamSynchronize(st));
+        place(segs(-1));
+        need(cudaGraphLaunch(exec, st));
+        need(cudaStreamSynchronize(st));
+        place(segs(pass));
+        need(cudaGraphLaunch(exec, st));
+        replayed = as_plain(segs(pass)) && replayed;
+    }
+    ok(replayed, std::string("the same in a captured pass, ") + c.name);
+    need(cudaGraphExecDestroy(exec));
+    need(cudaGraphDestroy(graph));
 }
 
 void turn(Rig& r, const Case& c) {

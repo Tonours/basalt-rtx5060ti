@@ -21,11 +21,18 @@
 #include <cstddef>
 #include <cstdint>
 
+#if defined(__CUDACC__)
+#define BASALT_GQA_HD __host__ __device__
+#else
+#define BASALT_GQA_HD
+#endif
+
 namespace basalt::kernels {
 
 constexpr int kGqaMaxWindow = 128;
 /// The most query heads one KV head serves: the entry points refuse a larger group (the kernels' tiling does not depend on it).
 constexpr int kGqaMaxGroup = 16;
+constexpr int kGqaChunk = 32;   ///< the cells of a decode chunk: a row's chunks are dealt to its splits in turn
 
 /// An int8 K/V cache in place of the fp16 one: codes [cell][n_kv][256], fp16 scales [cell][n_kv][4] (one per 64 values,
 /// amax / 127, codes rounded to nearest).  `k` null: the fp16 cache.
@@ -141,12 +148,19 @@ struct GqaWindowSeg {
 /// segment's keys split in a quarter as many splits, set by `scratch_cells` alone; a caller that passes the same
 /// `scratch_cells` for every call gets a segment's rows alike at any segment count and with any other segments.
 /// `out16` (optional): the rows rounded to bf16 as well (a GEMM's activation); `out` may then be null.  With both null the
-/// caller merges the splits: `scratch` holds [rows][n_head][gqa_window_splits][head_dim + 2], each split's {max, sum, values}.
+/// caller merges the splits: `scratch` holds [rows][n_head][gqa_window_splits][head_dim + 2], each split's {max, sum, values},
+/// written for a row's first gqa_window_live_splits only: the others are as the calls before left them.
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
                           float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide = false,
                           uint16_t* out16 = nullptr);
 /// The splits gqa_window_attn_segs deals a row's keys to.
 int gqa_window_splits(int64_t scratch_cells, bool wide);
+/// Of these, the ones that hold a cell of a row whose keys end before `hi`, in a segment at pos0 (the positions its launch reads).
+BASALT_GQA_HD inline int gqa_window_live_splits(int64_t pos0, int64_t min_pos, int64_t window, int64_t hi, int splits) {
+    const int64_t lo = pos0 - window + 1 > min_pos ? pos0 - window + 1 : min_pos;
+    const int64_t chunks = (hi + kGqaChunk - 1) / kGqaChunk - lo / kGqaChunk;
+    return chunks < 1 ? 1 : chunks < splits ? (int) chunks : splits;
+}
 /// The device whose SM count plans the int8 prompt attention's launch (its key splits, so its rounding); -1 (the default):
 /// the current one.  A card that reads some of the main card's layers plans as the main card, so its rows are the main card's.
 void gqa_prompt_plan_device(int device);
@@ -170,3 +184,5 @@ void kv8_rotate_rows(float* x, int64_t rows, void* stream);
 void kv8_rotate_rows(uint16_t* x, int64_t rows, void* stream);
 
 }  // namespace basalt::kernels
+
+#undef BASALT_GQA_HD

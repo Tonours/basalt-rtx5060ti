@@ -13,7 +13,7 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int GMAX = kGqaMaxGroup;    // query heads per KV head
-constexpr int CHUNK = 32;             // cells per decode chunk
+constexpr int CHUNK = kGqaChunk;      // cells per decode chunk
 constexpr int kDecSplits = 64;        // a decode row's blocks per KV head (its chunks dealt round robin)
 constexpr int HD = 256;              // the prompt kernel's head width
 constexpr float kScaleLog2 = 0.0625f * 1.4426950408889634f;   // 1/sqrt(256) * log2(e)

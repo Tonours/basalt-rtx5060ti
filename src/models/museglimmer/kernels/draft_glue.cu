@@ -241,9 +241,24 @@ __global__ void __launch_bounds__(32 * kHeadWarps) draft_heads_kernel(DraftHeads
 
 // ---- the attention's merge
 
-// A warp a (row, head): its splits' partial rows {max, sum, values}, each weighted by 2^(max - the row's), in their order.
+// The attention's segments, for the splits it wrote: a segment's keys end `ahead` past its first position.
+struct MergeSegs {
+    struct Seg {
+        int64_t pos0, min_pos, window, ahead;
+        const int32_t *pos_dev, *min_pos_dev;
+    };
+    bk::WindowSegs rows;
+    Seg s[bk::kWindowSegsMax];
+};
+__device__ __forceinline__ int live_splits(const MergeSegs::Seg& s, int splits) {
+    const int64_t pos0 = s.pos_dev ? (int64_t) *s.pos_dev : s.pos0;
+    return bk::gqa_window_live_splits(pos0, s.min_pos_dev ? (int64_t) *s.min_pos_dev : s.min_pos, s.window, pos0 + s.ahead, splits);
+}
+
+// A warp a (row, head): its splits' partial rows {max, sum, values}, each weighted by 2^(max - the row's), in their order. All of
+// them are read at once and the live ones used.
 constexpr int kSplitsHeld = 16;
-__global__ void __launch_bounds__(32 * kHeadWarps) draft_merge_kernel(const float* part, int splits, int n_head, StqNext next) {
+__global__ void __launch_bounds__(32 * kHeadWarps) draft_merge_kernel(const float* part, int splits, int n_head, MergeSegs segs, StqNext next) {
     __shared__ float wt[kHeadWarps][kSplitsHeld], ls[kHeadWarps][kSplitsHeld];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.y, h = (int) blockIdx.x * kHeadWarps + warp;
     const bool live = h < n_head;
@@ -263,16 +278,18 @@ __global__ void __launch_bounds__(32 * kHeadWarps) draft_merge_kernel(const floa
         const float2* v = reinterpret_cast<const float2*>(p + s * kRow + 2 + 4 * lane);
         v0[s] = v[0], v1[s] = v[1];
     }
+    const int live_to = live_splits(segs.s[bk::seg_of(segs.rows, t)], splits);
+    if (lane >= live_to) ml.x = -INFINITY;
     float m = ml.x;
 #pragma unroll
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    if (lane < splits) wt[warp][lane] = exp2f(__fsub_rn(ml.x, m)), ls[warp][lane] = ml.y;
+    if (lane < live_to) wt[warp][lane] = exp2f(__fsub_rn(ml.x, m)), ls[warp][lane] = ml.y;
     __syncwarp();
     float l = 0.f;
     float4 o{};
 #pragma unroll
     for (int s = 0; s < kSplitsHeld; ++s) {
-        if (s >= splits) break;
+        if (s >= live_to) break;
         const float w = wt[warp][s];
         l = __fmaf_rn(ls[warp][s], w, l);
         o = fma4(make_float4(v0[s].x, v0[s].y, v1[s].x, v1[s].y), make_float4(w, w, w, w), o);
@@ -348,12 +365,21 @@ void draft_heads(const DraftHeads& h, const DraftRings& rings, int rows, void* s
     check("draft_heads");
 }
 
-void draft_merge(const float* part, int splits, int n_head, const StqNext& next, int rows, void* stream) {
-    if (rows <= 0) return;
-    need(splits >= 1 && splits <= kSplitsHeld, "draft_merge: splits");
+void draft_merge(const float* part, int64_t cells, int n_head, const bk::GqaWindowSeg* segs, int n_seg, const StqNext& next, void* stream) {
+    const int splits = bk::gqa_window_splits(cells, true);
+    need(splits <= kSplitsHeld && n_seg >= 1 && n_seg <= bk::kWindowSegsMax, "draft_merge: splits");
+    MergeSegs m{};
+    m.rows.n = n_seg;
+    for (int i = 0; i < n_seg; ++i) {
+        const bk::GqaWindowSeg& g = segs[i];
+        need(!g.causal, "draft_merge: a causal segment");
+        m.rows.row0[i + 1] = m.rows.row0[i] + g.T;
+        m.s[i] = {g.pos0, g.min_pos, g.window, g.pos_dev ? g.T : g.hi - g.pos0, g.pos_dev, g.min_pos_dev};
+    }
+    const int rows = m.rows.row0[n_seg];
     need_next(next, rows, "draft_merge: the next input");
     bk::launch_pdl(draft_merge_kernel, dim3(blocks_of(n_head, kHeadWarps), (unsigned) rows), dim3(32 * kHeadWarps), 0,
-                   static_cast<cudaStream_t>(stream), part, splits, n_head, next);
+                   static_cast<cudaStream_t>(stream), part, splits, n_head, m, next);
     check("draft_merge");
 }
 
