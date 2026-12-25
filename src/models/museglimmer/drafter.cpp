@@ -14,7 +14,15 @@ namespace {
 
 // A tap's rows (bf16 in `act`) through its block of the feature projection, added into `dacc` (tap 0 writes it).
 void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
-              const wg::Workspace& ws, cudaStream_t s) {
+              const wg::Workspace& ws, const StqDecodeScratch& stq, cudaStream_t s) {
+    if (w.stq_fc[j].blob) {   // at least a block's rows a product; the next layer's input may be in the scratch's first slot
+        const StqDenseMat m = dense_of(w.stq_fc[j]);
+        const int T = std::max(rows, kRows);
+        const StqDecodeScratch sc = stq_input_slot(stq, 1, T, E);
+        stq_dense_gemm(m, x, false, nullptr, 0, T, sc, s);
+        stq_turn(stq_inner(m, T, sc), 0, E, dacc, E, rows, j > 0, s);
+        return;
+    }
     wg::pack(x, E, E, rows, act, s);
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
@@ -26,8 +34,8 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
 
 // The context of n rows (dacc: their projected taps) into the session's rings at pos ..
 void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
-                 float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s) {
-    DraftOps ops{w, g, act, nullptr, ws, s};
+                 float* v, const int32_t* cpos, const wg::Workspace& ws, const StqDecodeScratch& stq, cudaStream_t s) {
+    DraftOps ops{w, g, act, nullptr, ws, stq, s};
     wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
     note_commit(ds, pos, n);
@@ -38,7 +46,7 @@ void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const
 void Session::drafter_tap(int j, const float* x, int rows) {
     if (!m_.has_drafter() || (view_ && no_context(*view_))) return;
     DraftScratch& d = x_->draft;
-    tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_);
+    tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, x_->stq, stream_);
 }
 
 // The later card runs no projection in the split. Its activation holds the last tap and its matrix holds the rest.
@@ -55,8 +63,8 @@ void PromptPath::finish_taps(const PromptPath& other, int dev, int rows, cudaStr
     }
 }
 
-// A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
-// attention's): only the drafts depend on them.
+// A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the released weights' values, or an
+// STQ matrix's own): only the drafts depend on them.
 void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     if (!m_->has_drafter()) return;
     const int E = m_->geo().n_embd;
@@ -85,8 +93,10 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
 
 void PromptPath::project_tap(int j, int rows, float* sum, cudaStream_t st) {
     const int E = m_->geo().n_embd;
-    // the chunk's MLP output is spent once its layer has ended
-    product(m_->drafter().fc[j], j == 0 ? sum : mlp_, E, dact_, rows, st);
+    const DraftWeights& w = m_->drafter();
+    float* const y = j == 0 ? sum : mlp_;   // the chunk's MLP output is spent once its layer has ended
+    if (w.stq_fc[j].blob) product(dense_of(w.stq_fc[j]), y, E, dact_, rows, st);
+    else product(w.fc[j], y, E, dact_, rows, st);
     if (j > 0) bk::add_scaled(sum, mlp_, nullptr, (int64_t) rows * E, st);
 }
 
@@ -104,8 +114,14 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
             return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
         }
         void kv(int l, const void* a, float* k, float* v, int n) {
-            p.product(w.layers[(size_t) l].k, k, kd, a, n, s);
-            p.product(w.layers[(size_t) l].v, v, kd, a, n, s);
+            const DraftLayer& L = w.layers[(size_t) l];
+            if (L.stq_qkv.blob) {
+                p.product(rows_of(kv_of(L, w.g), 0, kd), k, kd, a, n, s);
+                p.product(rows_of(kv_of(L, w.g), kd, kd), v, kd, a, n, s);
+                return;
+            }
+            p.product(L.k, k, kd, a, n, s);
+            p.product(L.v, v, kd, a, n, s);
         }
     };
     if (rows <= 0) return;
@@ -128,8 +144,16 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     if (!ds_) return;
     DraftScratch& d = x_->draft;
     if (!placed) upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
+    if (m_.drafter().g.stq) {
+        DraftRings to;
+        to.segs.n = 1, to.segs.row0[1] = n, to.cell0[0] = pos, to.cap = ds_->cells;
+        const DraftState* own = ds_.get();
+        stq_context_layers(m_.drafter(), g_, d, x_->stq, dacc, to, &own, n, s);
+        note_commit(*ds_, pos, n);
+        return;
+    }
     bk::PdlScope pdl(true, true);
-    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
+    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, x_->stq, s);
 }
 
 void Session::draft_reset(int64_t pos) {

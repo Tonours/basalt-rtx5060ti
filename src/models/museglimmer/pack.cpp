@@ -11,6 +11,19 @@ namespace {
 using core::Json;
 using namespace basalt::model::pack_json;
 
+bool drafter_is_stq(const Pack& p) {
+    const auto stq = [&](const std::string& name) {
+        const TensorRef* t = p.find("dflash." + name + ".weight");
+        return t && t->rate_n > 0;
+    };
+    bool all = p.geo.draft.layers > 0;
+    for (int j = 0; all && j < kTaps; ++j) all = stq("fc." + std::to_string(j));
+    for (int l = 0; all && l < p.geo.draft.layers; ++l)
+        for (const char* m : {"attn_conv", "attn_qkv", "attn_output", "ffn_conv", "ffn_gate", "ffn_up", "ffn_down"})
+            all = all && stq("blk." + std::to_string(l) + "." + m);
+    return all;
+}
+
 }  // namespace
 
 bool text_table(Pack& p, std::string& err) {
@@ -190,6 +203,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
+    g.draft.stq = drafter_is_stq(p);
     if (!text_table(p, err)) {
         err = path + ": " + err;
         return false;

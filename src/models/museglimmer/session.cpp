@@ -62,7 +62,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bo
         s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
     }
     if (has_stq) {
-        const int64_t max_k = std::max<int64_t>(2 * std::max(E, qd), g.n_ff);
+        int64_t max_k = std::max<int64_t>(2 * std::max(E, qd), g.n_ff);
+        if (head && drafter && g.draft.stq) max_k = std::max(max_k, g.draft.layers * E);   // its context: every layer's input at once
         const int64_t max_out = std::max<int64_t>(g.n_ff, QG);
         void* p = a(stq_decode_scratch_bytes((int) R, max_k, max_out));
         stq_decode_scratch_init(s.stq, p, (int) R, max_k, max_out);

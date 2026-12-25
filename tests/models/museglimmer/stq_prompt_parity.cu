@@ -1,7 +1,7 @@
 // tests/models/museglimmer/stq_prompt_parity.cu - GPU parity, chunk/row invariance gate, and microbenchmark for
 // Muse Glimmer's dense STQ-Trellis (PAIR1) prompt kernels:
 //   - all 21 even rates n = 24..64 against double-precision CPU reference
-//   - all 5 Muse Glimmer geometries at n = 40, 48, 56, 64
+//   - all 5 Muse Glimmer geometries at n = 40, 48, 56, 64, and the block drafter's over a prompt's rows
 //   - blocking row-invariance & chunk-split gate: exact 32-bit identity across M = 1, 16, 17, 64, 128, 129, 513, 2048
 //     and across 2048 vs (500 + 1548) chunk splits
 //   - fused stripped gate+up+SwiGLU+down prompt MLP parity and M-invariance
@@ -146,6 +146,8 @@ void test_row_and_chunk_invariance(const mg::StqPromptScratch& sc, cudaStream_t 
         {"ffn_gate  19968x6656 n=40", 19968, 6656, 40},
         {"ffn_down  6656x19968 n=48", 6656, 19968, 48},
         {"half tile 2176x4096 n=48", 2176, 4096, 48},   // its last 128 rows fill half a weight tile
+        {"draft_fc  6656x6656 n=42", 6656, 6656, 42},
+        {"draft_kv  2048x6656 n=44", 2048, 6656, 44},
     };
     const int Ms[] = {1, 16, 17, 64, 128, 129, 513};
 

@@ -19,6 +19,7 @@ struct DraftGeometry {
     int conv_kernel = 0, conv_group = 0, rank = 0, top_k = 0;
     float eps = 1e-5f, rope_base = 0.f;
     std::vector<int> targets;   ///< the target layers whose outputs it reads, in its fc's order
+    bool stq = false;           ///< the matrices of all its products are STQ_PAIR1, a layer's q, k and v rows as one (attn_qkv)
 };
 
 struct Geometry {

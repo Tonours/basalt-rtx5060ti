@@ -6,6 +6,8 @@
 // drafter layer, keyed (k, k_norm, RoPE) and valued (v) into the session's ring of that layer at the row's position. Every
 // row a window or a prompt chunk reads is committed: a rejected draft's row sits at a position the next block writes
 // before it attends.
+// The matrices of its products come as the release stores them (NVFP4, the convolutions' BF16) or as STQ_PAIR1, each by its
+// type; a drafter that is STQ throughout (DraftGeometry::stq) runs the fused steps of draft_stq.cpp.
 // A draft: one block of `block` rows at positions pos .. pos + block - 1, the anchor (the token at pos) then the mask
 // token, each the model's NVFP4 embedding row without the model's embedding norm (the drafter was trained on the plain
 // rows); the five layers (spec/dflash2_block.hpp: the shared passes, the products here on the window gemm, NVFP4 as
@@ -19,6 +21,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/core/graph.hpp"
+#include "basalt/models/museglimmer/draft_glue.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
 
@@ -26,7 +29,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::museglimmer {
@@ -34,6 +39,8 @@ namespace basalt::models::museglimmer {
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
+    /// The matrices the pack holds as STQ (a non-null blob, the one above unset); qkv: the rows of q, then k's, then v's.
+    StqMat stq_qkv, stq_o, stq_gate, stq_up, stq_down, stq_conv_a, stq_conv_f;
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
 };
@@ -41,6 +48,7 @@ struct DraftLayer {
 struct DraftWeights {
     DraftGeometry g;
     Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E]
+    StqMat stq_fc[kTaps];                                 ///< the same where the pack holds it as STQ
     const float *hidden_norm = nullptr, *norm = nullptr;
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
@@ -62,6 +70,7 @@ struct DraftScratch {
     void* dact = nullptr;        ///< bf16 rows [R][E] of a tap, then of the context's normed rows
     float *dk = nullptr, *dv = nullptr;   ///< [R][n_kv hd] the context's keys and values before their prep
     int32_t* cpos = nullptr;     ///< [R][3] the context rows' positions
+    float* ss = nullptr;         ///< [R][E / 128] sums of squares of the context's rows or a block's (draft_glue.hpp)
     // a block (kRows rows)
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
@@ -127,14 +136,25 @@ inline spec::dflash2::Shape draft_shape(const Geometry& g) {
     return sh;
 }
 
-// The drafter's products on the window gemm (spec/dflash2_block.hpp's Ops): the NVFP4 projections as released against
-// bf16 rows, the convolutions' BF16 kernel projections likewise.
+/// Rows r0 .. r0 + n - 1 of an STQ matrix (multiples of 128).
+inline StqDenseMat rows_of(StqDenseMat m, int64_t r0, int64_t n) {
+    m.trellis += r0 * m.K * m.rate_n / 128, m.svh += r0, m.rows = n;
+    return m;
+}
+/// The k and v rows of a layer's stacked q, k and v.
+inline StqDenseMat kv_of(const DraftLayer& L, const DraftGeometry& d) {
+    return rows_of(dense_of(L.stq_qkv), (int64_t) d.n_head * d.hd, 2 * (int64_t) d.n_kv * d.hd);
+}
+
+// The drafter's products against bf16 rows (spec/dflash2_block.hpp's Ops): the NVFP4 projections as released and the
+// convolutions' BF16 kernel projections on the window gemm, an STQ matrix on its own kernels.
 struct DraftOps {
     const DraftWeights& w;
     const Geometry& g;
     void* abuf;                 // the products' bf16 rows
     float* xn;                  // the normed fp32 rows (the convolutions read them)
     const kernels::wgemm::Workspace& ws;
+    const StqDecodeScratch& stq;
     cudaStream_t s;
     void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
 
@@ -158,8 +178,25 @@ struct DraftOps {
     }
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
+    // m's outputs in parts of n[i] each, one after the other
+    void parts(const StqDenseMat& m, const void* a, std::initializer_list<std::pair<float*, int64_t>> to, int R) {
+        stq_dense_gemm(m, a, true, nullptr, 0, R, stq, s);
+        int64_t off = 0;
+        for (const auto& [y, n] : to) {
+            stq_turn(stq_inner(m, R, stq), off, n, y, n, R, false, s);
+            off += n;
+        }
+    }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        const StqMat& q = k == spec::dflash2::Kind::ConvA   ? L.stq_conv_a
+                          : k == spec::dflash2::Kind::ConvF ? L.stq_conv_f
+                          : k == spec::dflash2::Kind::O     ? L.stq_o
+                                                            : L.stq_down;
+        if (q.blob) {
+            stq_dense_gemm(dense_of(q), a, true, y, q.rows, R, stq, s);
+            return;
+        }
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const int64_t dyn = ld_dyn();
@@ -176,6 +213,11 @@ struct DraftOps {
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        const int64_t qd = (int64_t) w.g.n_head * w.g.hd, kd = (int64_t) w.g.n_kv * w.g.hd;
+        if (L.stq_qkv.blob) {
+            parts(dense_of(L.stq_qkv), a, {{q, qd}, {k, kd}, {v, kd}}, R);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -187,6 +229,10 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.stq_gate.blob) {
+            stq_dense_swiglu(dense_of(L.stq_gate), dense_of(L.stq_up), a, true, static_cast<uint16_t*>(hbuf), nullptr, R, stq, s);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -199,6 +245,11 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.stq_qkv.blob) {
+            const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
+            parts(kv_of(L, w.g), a, {{k, kd}, {v, kd}}, n);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
@@ -208,6 +259,15 @@ struct DraftOps {
         run(c, a, n);
     }
 };
+
+// draft_stq.cpp: an STQ drafter's steps, one kernel between two products.
+/// spec::dflash2::block_layers over the rows in d.x.
+void stq_block_layers(const DraftWeights& w, const Geometry& g, const DraftScratch& d, const StqDecodeScratch& sc,
+                      const spec::dflash2::Seg* segs, int S, const int* r0, int R, cudaStream_t s);
+/// The context of R rows (dacc: their projected taps, d.cpos their positions) into the rings of the sessions' segments: `to`
+/// has the segments' rows and first cells, ds[i] is segment i's.
+void stq_context_layers(const DraftWeights& w, const Geometry& g, const DraftScratch& d, const StqDecodeScratch& sc, const float* dacc,
+                        DraftRings to, const DraftState* const* ds, int R, cudaStream_t s);
 
 // rows' positions pos .. pos + n - 1 as [n][3] (every axis the same) in pinned `h`, then on the device in `d`
 inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStream_t s) {
@@ -243,6 +303,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.dact = a((size_t) R * E * 2);
     s.dk = f(R * kd), s.dv = f(R * kd);
     s.cpos = i(R * 3);
+    s.ss = f(std::max(R, B) * (E / 128));
     s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);
     s.mask = f(E);
     s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);

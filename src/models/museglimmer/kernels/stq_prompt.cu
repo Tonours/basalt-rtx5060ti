@@ -547,11 +547,10 @@ void stq_rms_norm_f32(const float* x, const float* w, float eps, int rows, int w
 }
 
 void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
-                     const StqPromptScratch& sc, void* stream) {
+                     const StqPromptScratch& sc, void* stream, StqPromptMode mode) {
     if (M <= 0) return;
     validate_prompt_mat(m, M, sc);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    const StqPromptMode mode = stq_prompt_mode();
     if (mode == StqPromptMode::Nvfp4All) {
         stq_prompt_nvfp4_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
         return;

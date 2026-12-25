@@ -107,11 +107,15 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         auto run_body = [&](bool with_logprobs) {
             bk::PdlScope pdl(true, true);
             embed_tokens(m_, d.tok, R, d.x, s, false, {dg.mask_id, d.mask});
-            spec::dflash2::Scratch<float> sc;
-            sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
-            sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
-            spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
+            if (dg.stq) {
+                stq_block_layers(w, g_, d, sh.stq, seg, S, r0, R, s);
+            } else {
+                spec::dflash2::Scratch<float> sc;
+                sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
+                sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
+                DraftOps ops{w, g_, d.act, d.xn, sh.ws, sh.stq, s, d.act_h};
+                spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
+            }
             const float* rows = d.x + E;
             if (S > 1) {
                 for (int k = 0; k < S; ++k) {
@@ -216,8 +220,20 @@ void Session::batch_commit(const model::BatchView& v) {
     DraftScratch& d = sh_->draft;
     const cudaStream_t s = v.stream;
     const int R = v.w.rows, E = g_.n_embd;
+    if (dg.stq) {
+        DraftRings to;
+        const DraftState* ds[kernels::kWindowSegsMax];
+        to.segs.n = v.n, to.segs.row0[v.n] = R, to.cap = ds_->cells;
+        for (int i = 0; i < v.n; ++i) {
+            to.segs.row0[i] = v.w.segs[(size_t) i].row0;
+            to.cell0_dev[i] = x_->io + x_->R + to.segs.row0[i];   // the segment's first position (stage)
+            ds[i] = static_cast<Session*>(v.ss[i])->ds_.get();
+        }
+        stq_context_layers(w, g_, d, sh_->stq, d.dacc, to, ds, R, s);
+        return;
+    }
     wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
-    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
+    DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, sh_->stq, s};
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps;
     ps.n = v.n;

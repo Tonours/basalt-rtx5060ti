@@ -15,8 +15,8 @@ tower's included, and `convert.py --verify` checks that ([model file](../model-f
 
 Dense STQ-Trellis (`PAIR1`) packs use Hadamard-rotated trellis coding and adaptive per-projection mixed-bitrate
 allocation directly from `meta-models/Muse-Glimmer-1.5-30B` BF16 (1.50 to 4.00 bpw, type IDs 192..212 in the `stq`
-section) while keeping the token embedding, output head (`1.41 GiB`), norms, ViT-G/14 vision tower (`1.61 GiB`) and
-DFlash 2 drafter (`1.74 GiB`) in their original formats ([model file](../model-file/museglimmer.md#stq-packs),
+section) while keeping the token embedding, output head (`1.41 GiB`), norms and ViT-G/14 vision tower (`1.61 GiB`) in their
+original formats; the DFlash 2 drafter is the release's (`1.74 GiB`) or in STQ too ([model file](../model-file/museglimmer.md#stq-packs),
 [precision](../precision/museglimmer.md#stq-packs)). They run on a single card or across cards with `--gpu-mode split`,
 including `--spec 16`, `--max-running` continuous batching, and `--vision dynamic`. Published on
 [Hugging Face](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) (4-tier lineup):
@@ -86,8 +86,10 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   Decode is A16 either way.
 - **STQ packs (`PAIR1`):** decode windows (`T = 1..64`) decode trellis weights on the fly against FP16 activations using
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
-  window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
-  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
+  window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run W4A4 (`mxf4nvf4`, FP32 accumulation, the
+  trellis values rounded to NVFP4 a strip of rows at a time) with row-invariant chunk splits and alias STQ activation scratch
+  onto dead attention buffers. A drafter in STQ runs its products on the decode kernels, one kernel between two of them turning
+  what the first left and writing the input of the second; over a prompt's rows its products run in block-scaled MXFP8.
 
 ## Memory
 
@@ -146,7 +148,7 @@ its context from its first drafted round on.
 
 ## Drafter
 
-A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
+A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB, less in STQ):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
 so greedy output is the target's token for token. With one slot and the NVFP4 pack, a greedy request at

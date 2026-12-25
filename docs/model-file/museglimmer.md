@@ -95,12 +95,17 @@ that a flipped byte is refused.
 
 A dense STQ-Trellis (`PAIR1`) pack replaces any or all of the 52 layers' five dense projections (`attn_qgkv`,
 `attn_output`, `ffn_gate`, `ffn_up`, `ffn_down`) with `STQ_PAIR1` blobs while keeping the token embedding, output head,
-norms, vision tower, and DFlash 2 drafter unchanged:
+norms and vision tower unchanged. The DFlash 2 drafter is the release's, or has its products' matrices in STQ as well:
 
 - **Section & types:** STQ projection tensors live in the `stq` section under the same tensor names (`<name>.weight`)
   with type IDs `192..212` corresponding to `rate_n = 24..64` (step 2, 1.50 to 4.00 bpw) and shape `[K, rows]`.
 - **Metadata:** `meta.stq` records the STQ format metadata and per-projection layout (`stq.layout`); `attn_qgkv` keeps the
   same stacked `[q, gate, k, v]` row layout as the NVFP4 pack.
+- **Drafter:** any of `dflash.fc.0` .. `dflash.fc.4` (`6656 x 6656`) and, per layer `dflash.blk.N`, `attn_qkv` (`6144 x 6656`:
+  the rows of q, then k's, then v's, one input scale and one rate for the three, in place of `attn_q`, `attn_k` and `attn_v`),
+  `attn_output`, `ffn_gate` with `ffn_up`, `ffn_down`, and the convolutions' kernel projections `attn_conv` and `ffn_conv`
+  (`1664 x 6656`) may be an `STQ_PAIR1` tensor `<name>.weight` in the `stq` section, without a `.scale`. The norms, base kernels
+  and selector stay BF16. The engine takes each product by its tensor's type.
 - **Verification:** `tools/convert/verify_museglimmer_stq.py` checks section hashes, tensor shapes, `STQ_PAIR1` byte
   lengths, and optional dequantization against a BF16 checkpoint (`tools/convert/test_verify_museglimmer_stq.py`).
 - **Rate maps:** The published 4-tier lineup on

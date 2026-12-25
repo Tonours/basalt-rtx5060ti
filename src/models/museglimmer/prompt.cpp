@@ -102,9 +102,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
-        zero_ = c.take<float>(1);
+        if (!g.draft.stq) {
+            wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+            blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+            zero_ = c.take<float>(1);
+        }
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
 }
@@ -166,29 +168,32 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    if (use_draft) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const bool later = use_draft && m.cut().split() && dev != m.device();   // [split] a later card: its taps go to the main card's path
+    if (use_draft && !m.geo().draft.stq) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             err = "cannot open cuBLAS for the prompt path";
             return false;
         }
         blas_ = h;
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
+        if (later) {   // its products take the main card's algorithms
             main_bits_ = std::make_unique<MainCardBlas>();
             if (!main_bits_->init(m.device(), err)) return false;
-            bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
-            const core::OnDevice on(m.device());
-            ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
-            if (!ok) {
-                cudaGetLastError();
-                err = "cannot create the prompt path's tap events";
-                return false;
-            }
         }
         cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
         cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
+    }
+    if (later) {
+        bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
+        const core::OnDevice on(m.device());
+        ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            cudaGetLastError();
+            err = "cannot create the prompt path's tap events";
+            return false;
+        }
     }
     return unpark(err);
 }
@@ -283,6 +288,16 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
                                           (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
+}
+
+// In MXFP8 whatever the layers run: its rounding is small next to the weights' own, FP4's is not. The rows of the attention's
+// product (qg_, up to att_) are free between two layers; qp_ and tmp_ may hold the next one's input.
+void PromptPath::product(const StqDenseMat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+    StqPromptScratch sc = stq_;
+    sc.hi_in = reinterpret_cast<uint16_t*>(qg_);
+    sc.attn_pool_bytes = (size_t) (reinterpret_cast<uint8_t*>(att_) - reinterpret_cast<uint8_t*>(qg_));
+    sc.spare = nullptr, sc.spare_bytes = 0;
+    stq_prompt_gemm(w, act, true, y, ld, rows, sc, st, StqPromptMode::Mxfp8All);
 }
 
 // The base's products and scales, with gate, up and their SwiGLU in FP32 between them. The attention's rows (qp_, qg_ and att_, one
