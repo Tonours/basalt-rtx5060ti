@@ -96,12 +96,19 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
 int64_t ExpertTier::fit_ext_slots(int64_t cap) const {
     uint64_t free_b = 0, total_b = 0;
     std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return cap;
+    if (!core::device_memory(-1, free_b, total_b, why)) {
+        basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot grow yet: %s", why.c_str());
+        return ext_per_layer_;
+    }
     const uint64_t open = ext_per_layer_ > 0 ? (uint64_t) ext_.mapped_bytes() : 0;
-    const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+    // At attach/replan (token_ == 0), reserve_ + modules_ holds the unallocated session/KV budget;
+    // once decoding (token_ > 0), sessions and mapped KV are already out of free_b, so clamp to free_floor_.
+    const uint64_t room = token_ > 0 ? 0 : (reserve_ + modules_);
+    const int64_t uniform_fit = core::policy::grow_slots(
+        free_b + open, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap);
     return std::min(cap, any_per_expert()
-        ? fit_tiered_ext_slots(free_b + open, room, free_floor_, cap)
-        : core::policy::grow_slots(free_b + open, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap));
+        ? std::max(uniform_fit, fit_tiered_ext_slots(free_b + open, room, free_floor_, cap))
+        : uniform_fit);
 }
 
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
