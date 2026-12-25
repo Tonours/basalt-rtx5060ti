@@ -1,6 +1,6 @@
 // src/models/museglimmer/kernels/attn_prompt.cuh - what the prompt attentions (attn_prompt.cu, attn_prompt_fp4.cu) share: the
-// blocks a chunk's positions are cut into, and the tiles of keys and values as tensor copies (cp.async.bulk.tensor) counted
-// on mbarriers, their tensor maps kernel arguments. Inlines, no kernel.
+// blocks a chunk's positions are cut into, the queries a block prepares, and the tiles of keys and values as tensor copies
+// (cp.async.bulk.tensor) counted on mbarriers, their tensor maps kernel arguments. Inlines, no kernel.
 #pragma once
 
 #include "attn_frag.cuh"
@@ -108,6 +108,42 @@ __device__ __forceinline__ Run run_of(const Blocks& k, int b, int n_kv, int rows
     }
     const int top = big ? rows : k.split, n = big ? per : k.small;
     return {h, max(0, top - (j + 1) * n), top - 1 - j * n};
+}
+// The projection's queries, row r's heads at q + r * ld, and what attn_prep's arithmetic takes besides.
+struct Queries {
+    const float* q;
+    int64_t ld;
+    RopeTab rope;
+    float scale, eps;
+    int rot;
+};
+inline Queries queries_of(const AttnPrompt& p) { return {p.q, p.ld_q, p.rope, p.q_scale, p.eps, p.sh.rot}; }
+// A head's query of row `row` at position pos, normed, scaled and rotated. Lane t of a quad holds N channels in a row of every 4 N:
+// x[i] is channel i / N * 4 N + t N + i % N, and x[i + 16] the one hd / 2 further, its partner in the rotation.
+template <int N>
+__device__ __forceinline__ void prepare_query(float (&x)[32], const Queries& a, int row, int head, int pos, int t) {
+    const auto channel = [&](int i) { return i / N * 4 * N + t * N + i % N; };
+    const float* src = a.q + (size_t) row * a.ld + head * kHeadDim;
+    float ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; i += 2) {
+        const float2 v = *reinterpret_cast<const float2*>(src + channel(i));
+        x[i] = v.x, x[i + 1] = v.y;
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, ss));
+    }
+    const float f = 1.0f / sqrtf(quad_sum(ss) / (float) kHeadDim + a.eps) * a.scale;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) x[i] *= f;
+    const float2* lo = reinterpret_cast<const float2*>(a.rope.lo) + (size_t) (pos & 255) * (kHeadDim / 2);
+    const float2* hi = reinterpret_cast<const float2*>(a.rope.hi) + (size_t) (pos >> 8) * (kHeadDim / 2);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int d = channel(i);
+        if (d >= a.rot) continue;
+        const float2 u = hi[d], v = lo[d];
+        const float c = u.x * v.x - u.y * v.y, s = u.y * v.x + u.x * v.y, y = x[i], z = x[i + 16];
+        x[i] = y * c - z * s, x[i + 16] = z * c + y * s;
+    }
 }
 // Thread i of n: the gates of a block's rows into L2. The block reads them last, and the blocks of a wave end together.
 __device__ __forceinline__ void warm_gates(const float* gate, int64_t ld, const Run& run, int heads, int i, int n) {

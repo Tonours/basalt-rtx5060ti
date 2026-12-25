@@ -466,15 +466,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             adapt(l, {{At::Q, qg_}, {At::Gate, qg_ + qd}, {At::K, qg_ + 2 * qd}, {At::V, qg_ + 2 * qd + kd}}, QG, tmp_);
         }
         Prep p;
-        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
-        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
-        p.q_out = qp_;
+        p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldk = p.ldv = QG, p.pos = pos;
+        p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.kv.c[0] = caches[(size_t) l];
-        // a global layer's NVFP4 cache on the card whose values fit the two idle projection outputs: asked for the whole chunk of
-        // the grid the rows are in, so every cut of it takes the same path
-        const int64_t chunk_end = (pos0 + rows + kChunk - 1) / kChunk * kChunk;
-        p.coded = p.kv_type == KvType::N4 && !s.window && !m.layer_host_vmm(l) && !m.cut().split() &&
-                  prompt_value_bytes(chunk_end, s.hd) <= stage_bytes_;
         attn_prep(p, rows, st);
         if (kv_only && l + 1 == g.n_layers) {
             bool need_tap = false;
@@ -486,8 +480,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             }
         }
         AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
-        a.out = att_, a.coded = p.coded;
+        a.q = qg_, a.ld_q = QG, a.q_scale = g.q_scale / std::sqrt((float) g.hd), a.rope = w.rope, a.eps = g.rms_eps;
+        a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = p.kv_type, a.kv = caches[(size_t) l], a.out = att_;
+        // a global layer's NVFP4 cache on the card whose values fit the two idle projection outputs: asked for the whole chunk of
+        // the grid the rows are in, so every cut of it takes the same path
+        const int64_t chunk_end = (pos0 + rows + kChunk - 1) / kChunk * kChunk;
+        a.coded = a.kv_type == KvType::N4 && !s.window && !m.layer_host_vmm(l) && !m.cut().split() &&
+                  prompt_value_bytes(chunk_end, s.hd) <= stage_bytes_;
         const bool stage_host = m.layer_host_vmm(l) && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {

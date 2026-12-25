@@ -35,15 +35,27 @@ void ck(cudaError_t e) {
 
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
-// One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
+// What attn_prompt makes of a projection's queries in a layer without rotation: a head over its rms, times `scale`.
+std::vector<float> prepared(std::vector<float> x, float scale, float eps) {
+    constexpr size_t HD = mg::kHeadDim;
+    for (size_t h = 0; h < x.size(); h += HD) {
+        double sum = 0;
+        for (size_t i = 0; i < HD; ++i) sum += (double) x[h + i] * x[h + i];
+        for (size_t i = 0; i < HD; ++i) x[h + i] = (float) (x[h + i] / std::sqrt(sum / HD + eps) * scale);
+    }
+    return x;
+}
+
+// One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells;
+// the prompt attention's queries are the projection's, the decode attention's prepared.
 void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std,
          mg::KvType type = mg::KvType::F16, bool decode = false) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<float> q((size_t) rows * H * HD), gate((size_t) rows * H * HD), kf((size_t) keys * KV * HD), vf(kf.size());
-    for (float& x : q) x = (float) (nd(rng) * q_std);
+    std::vector<float> qp((size_t) rows * H * HD), gate((size_t) rows * H * HD), kf((size_t) keys * KV * HD), vf(kf.size());
+    for (float& x : qp) x = nd(rng);
     for (float& x : gate) x = nd(rng);
     for (float& x : kf) x = nd(rng);
     for (float& x : vf) x = nd(rng);
@@ -74,6 +86,8 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         return cache;
     };
     const auto kc = pack(kf, ks), vc = pack(vf, vs);
+    mg::AttnPrompt a;
+    const std::vector<float> q = prepared(qp, (float) q_std, a.eps);
     float *dq, *dg, *dout;
     void *dk, *dv;
     ck(cudaMalloc(&dq, q.size() * 4));
@@ -81,12 +95,12 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     ck(cudaMalloc(&dout, q.size() * 4));
     ck(cudaMalloc(&dk, kc.size()));
     ck(cudaMalloc(&dv, vc.size()));
-    ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dk, kc.data(), kc.size(), cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dv, vc.data(), vc.size(), cudaMemcpyHostToDevice));
-    mg::AttnPrompt a;
-    a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = (int64_t) H * HD, a.out = dout;
+    ck(cudaMemcpy(dq, (decode ? q : qp).data(), q.size() * 4, cudaMemcpyHostToDevice));
+    a.q = dq, a.ld_q = (int64_t) H * HD, a.q_scale = (float) q_std;
+    a.pos0 = pos0, a.gate = dg, a.ld_gate = (int64_t) H * HD, a.out = dout;
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = 0, a.sh.window = window;
     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap;
     a.kv_type = type, a.kv.cs = ks, a.kv.vcs = vs;

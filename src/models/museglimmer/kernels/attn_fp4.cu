@@ -52,6 +52,26 @@ void check(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
+// The lane's part of its row's queries (kv_fp4.cuh).
+__device__ __forceinline__ void load_query(Query<kTerms>& q, const uint32_t* w) {
+    uint32_t v[kTermWords];
+#pragma unroll
+    for (int i = 0; i < kTermWords; i += 4) {
+        const uint4 x = *reinterpret_cast<const uint4*>(w + i);
+        v[i] = x.x, v[i + 1] = x.y, v[i + 2] = x.z, v[i + 3] = x.w;
+    }
+#pragma unroll
+    for (int m = 0; m < kTerms; ++m)
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+#pragma unroll
+            for (int x = 0; x < 4; ++x) q.code[m][s][x] = v[8 * m + 4 * s + x];
+            q.scale[m][s] = v[8 * kTerms + 2 * m + s];
+        }
+#pragma unroll
+    for (int e = 0; e < 2; ++e) q.unit[e] = __uint_as_float(v[10 * kTerms + e]) * kLog2e;
+}
+
 // The tile's scores. Eight sums side by side, a step's products a term after the other.
 template <class At>
 __device__ __forceinline__ void score(float (&s)[kGroups][4], const Query<kTerms>& q, const At& at) {
@@ -145,7 +165,7 @@ __global__ void __launch_bounds__(32 * kRowsBlock, 1) attn_fp4_kernel(Fp4Args a)
         cp_commit();
     }
     Query<kTerms> q;
-    load_query(q, a.q + term_offset(r, h, a.n_head) + lane * kTermWords<kTerms>);
+    load_query(q, a.q + term_offset(r, h, a.n_head) + lane * kTermWords);
     Running run;
     clear(run);
     float s[kGroups][4], old[2];

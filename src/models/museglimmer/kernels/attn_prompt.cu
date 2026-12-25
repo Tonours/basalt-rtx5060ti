@@ -109,7 +109,7 @@ __global__ void __launch_bounds__(256) stage_kv_to_fp16_kernel(const uint8_t* __
 }
 
 struct PromptArgs {
-    const float* q;
+    Queries q;
     int64_t pos0;
     const float* gate;
     int64_t ld_gate;
@@ -275,13 +275,12 @@ __global__ void __launch_bounds__(Cfg<KF>::kThreads, 1) attn_prompt_kernel(const
     }
     unsigned qf[KS][4];
 #pragma unroll
-    for (int ks = 0; ks < KS; ++ks)
+    for (int e = 0; e < 2; ++e) {
+        float x[32];
+        prepare_query<2>(x, a.q, rrow[e], rhead[e], rhi[e], t);
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
-            const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
-            qf[ks][r] = pack_h2(v.x, v.y);
-        }
+        for (int i = 0; i < 16; ++i) qf[i >> 1][2 * (i & 1) + e] = pack_h2(x[2 * i], x[2 * i + 1]);
+    }
     float o[NT][4];
 #pragma unroll
     for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
@@ -581,7 +580,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
     const cudaStream_t st = (cudaStream_t) stream;
     PromptArgs a{};
-    a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
+    a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     if (p.coded) attn_prompt_fp4(p, rows, st);
     else if (p.kv_type == KvType::F16) attend<(int) KvType::F16>(p, a, rows, G, st);
     else if (p.kv_type == KvType::I8) attend<(int) KvType::I8>(p, a, rows, G, st);

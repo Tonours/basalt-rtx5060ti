@@ -105,22 +105,21 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     }
 }
 
-// Query head g + 8 e of its key/value head's group, a row across the warp, as the sum of T NVFP4 terms an attention multiplies
-// an NVFP4 cache by (kv_fp4.cuh), into the group's fragments at `w`.
-template <int T>
+// Query head g + 8 e of its key/value head's group, a row across the warp, as the sum of NVFP4 terms the decode attention
+// multiplies an NVFP4 cache by (kv_fp4.cuh), into the group's fragments at `w`.
 __device__ __forceinline__ void write_terms(float (&x)[D], int lane, int g, int e, uint32_t* w) {
-    const auto word = [&](int t, int i) -> uint32_t& { return w[(4 * g + t) * kTermWords<T> + i]; };
+    const auto word = [&](int t, int i) -> uint32_t& { return w[(4 * g + t) * kTermWords + i]; };
     float m = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
     for (int o = 1; o < 32; o <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     const int up = m > 0x1p-100f ? 134 - (int) (__float_as_uint(m) >> 23) : 0;   // the head's largest into [128, 256)
     const float f = __uint_as_float((uint32_t) (127 + up) << 23);
 #pragma unroll
     for (int i = 0; i < D; ++i) x[i] *= f;
-    if (lane < 4) word(lane, 10 * T + e) = (uint32_t) (127 - up) << 23;
+    if (lane < 4) word(lane, 10 * kTerms + e) = (uint32_t) (127 - up) << 23;
 #pragma unroll
-    for (int term = 0; term < T; ++term) {
+    for (int term = 0; term < kTerms; ++term) {
         uint32_t c[D], codes = 0;
-        uint32_t scales = (T == kTerms ? kv4_term<OverQuad, -1, 4, 1>(x, c) : kv4_term<OverQuad, 0, 5, 5>(x, c)) << (8 * ((lane >> 2) & 3));
+        uint32_t scales = kv4_term<OverQuad, -1, 4, 1>(x, c) << (8 * ((lane >> 2) & 3));
 #pragma unroll
         for (int i = 0; i < D; ++i) codes |= c[i] << (4 * i);
         codes |= __shfl_xor_sync(0xffffffffu, codes, 1) << 16;   // eight channels, on the pair's even lane
@@ -128,7 +127,7 @@ __device__ __forceinline__ void write_terms(float (&x)[D], int lane, int g, int 
         scales |= __shfl_xor_sync(0xffffffffu, scales, 8);       // the step's four
         const int step = lane >> 4, eight = (lane >> 1) & 7;
         if ((lane & 1) == 0) word(eight & 3, 8 * term + 4 * step + 2 * (eight >> 2) + e) = codes;
-        if ((lane & 15) < 2) word(e + 2 * (lane & 1), 8 * T + 2 * term + step) = scales;
+        if ((lane & 15) < 2) word(e + 2 * (lane & 1), 8 * kTerms + 2 * term + step) = scales;
     }
 }
 
@@ -137,8 +136,8 @@ template <int kParts>
 __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     if (p.warm_keys > 0) warm_keys(p, rows);
     const int lane = threadIdx.x & 31;
-    const int item = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
     const LayerShape& sh = p.sh;
+    const int item = (p.q_out ? 0 : sh.n_head) + blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
     const bool on = item < sh.n_head + 2 * sh.n_kv && r < rows;
     const int kind = item < sh.n_head ? 0 : item < sh.n_head + sh.n_kv ? 1 : 2;   // 0 q, 1 k, 2 v
     const int head = kind == 0 ? item : kind == 1 ? item - sh.n_head : item - sh.n_head - sh.n_kv;
@@ -173,11 +172,9 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         for (int i = 0; i < D; ++i) x[i] *= f;
         rotate(x, lane, sh.rot, turn);
     }
-    if (kind == 0 && (p.coded || p.decode) && p.kv_type == KvType::N4) {
+    if (kind == 0 && p.decode && p.kv_type == KvType::N4) {
         const int i = head % kMaxGroup;
-        auto* w = reinterpret_cast<uint32_t*>(p.q_out + term_offset(r, head / kMaxGroup, sh.n_head));
-        if (p.coded) write_terms<kPromptTerms>(x, lane, i & 7, i >> 3, w);
-        else write_terms<kTerms>(x, lane, i & 7, i >> 3, w);
+        write_terms(x, lane, i & 7, i >> 3, reinterpret_cast<uint32_t*>(p.q_out + term_offset(r, head / kMaxGroup, sh.n_head)));
         return;
     }
     if (kind == 0) {
@@ -435,10 +432,10 @@ void launch_merge(const Attn& a, int rows, cudaStream_t st) {
 void attn_prep(const Prep& p, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(p.sh);
-    if ((p.coded || p.decode) && p.kv_type == KvType::N4 && p.sh.n_head != p.sh.n_kv * kMaxGroup)
+    if (p.decode && p.kv_type == KvType::N4 && p.sh.n_head != p.sh.n_kv * kMaxGroup)
         throw std::invalid_argument("museglimmer attn_prep: unsupported shape");
     check_inner(p.qgkv, p.sh, rows);
-    const int items = p.sh.n_head + 2 * p.sh.n_kv;
+    const int items = (p.q_out ? p.sh.n_head : 0) + 2 * p.sh.n_kv;
     const auto kernel = !p.qgkv.u ? prep_kernel<0> : p.qgkv.parts == 1 ? prep_kernel<1> : prep_kernel<stq_detail::kRowsParts>;
     bk::launch_pdl(kernel, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
     check("attn_prep");

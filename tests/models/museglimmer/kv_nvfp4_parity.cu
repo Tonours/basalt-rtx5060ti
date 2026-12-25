@@ -164,6 +164,10 @@ void write_format(int rows) {
     check(k_close, "NVFP4 keys written within a code step of their normed values");
     for (int r = rows; r < rows + 1 && r < cap; ++r) pad_kept &= kc[(size_t) r * cb] == 0xEE;
     check(pad_kept, "a cell not written is left as it was");
+    for (uint8_t* c : {ck_, cv_}) ck(cudaMemset(c, 0xEE, zero.size()));
+    p.q_out = nullptr;
+    mg::attn_prep(p, rows, nullptr);
+    check(down(ck_, zero.size()) == kc && down(cv_, zero.size()) == vc, "the same cells with no queries to prepare");
     for (void* x : {(void*) dq, (void*) dk, (void*) dv, (void*) dout, (void*) dp, (void*) ck_, (void*) cv_, (void*) dlo, (void*) dhi}) cudaFree(x);
 }
 
@@ -249,7 +253,17 @@ void decode(int rows, int pos0) {
         cudaFree(t);
 }
 
-// The prompt attention against a double reference over the decoded values.
+// What attn_prompt makes of a projection's queries in a layer without rotation: a head over its rms, times `scale`.
+std::vector<float> prepared(std::vector<float> x, float scale, float eps) {
+    for (size_t h = 0; h < x.size(); h += HD) {
+        double sum = 0;
+        for (int i = 0; i < HD; ++i) sum += (double) x[h + i] * x[h + i];
+        for (int i = 0; i < HD; ++i) x[h + i] = (float) (x[h + i] / std::sqrt(sum / HD + eps) * scale);
+    }
+    return x;
+}
+
+// The prompt attention over prepared queries `q` against a double reference over the decoded values.
 void prompt_reference(int64_t pos0, int rows, const std::vector<float>& q, const std::vector<float>& gate,
                       const std::vector<float>& kd, const std::vector<float>& vd, const std::vector<float>& out, const char* label,
                       double rel_most = 2e-3, double max_most = 2e-2) {
@@ -304,26 +318,26 @@ void prompt(int64_t pos0, int rows) {
         dequantize_cell(&v4[(size_t) c * cb], &vd[(size_t) c * KV * HD]);
     }
     std::vector<float> q((size_t) rows * H * HD), gate(q.size());
-    for (float& t : q) t = nd(g) * 0.25f;
+    for (float& t : q) t = nd(g);
     for (float& t : gate) t = nd(g);
     float *dq = up(q), *dg = up(gate), *dout = nullptr;
     uint8_t *d4k = up(k4), *d4v = up(v4);
     ck(cudaMalloc(&dout, q.size() * 4));
     mg::AttnPrompt a;
-    a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout;
+    a.q = dq, a.ld_q = H * HD, a.q_scale = 0.25f, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout;
     a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = 0;
     a.kv_type = mg::KvType::N4;
     a.kv.k = d4k, a.kv.v = d4v, a.kv.cap = keys, a.kv.cs = a.kv.vcs = cb;
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
     const std::vector<float> out = down(dout, q.size());
-    prompt_reference(pos0, rows, q, gate, kd, vd, out, "prompt NVFP4 against the double reference");
+    prompt_reference(pos0, rows, prepared(q, a.q_scale, a.eps), gate, kd, vd, out, "prompt NVFP4 against the double reference");
     for (void* t : {(void*) dq, (void*) dg, (void*) dout, (void*) d4k, (void*) d4v}) cudaFree(t);
 }
 
-// The prompt attention on the stored codes: attn_prep's rows after cells of the format, the queries as fp32 for the fp16 kernel
-// and as terms for the coded one, both against the double reference over the cells; then the coded rows' bits with the chunk cut
-// in two, and over cells side by side in place of a layer's among others.
+// The prompt attention on the stored codes: attn_prep's keys and values after cells of the format, in fp16 and coded, both against
+// the double reference over the cells and attn_prep's fp32 queries, rotated; then the coded rows' bits with the chunk cut in
+// two, and over cells side by side in place of a layer's among others.
 void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
     const int64_t keys = pos0 + rows, cb = mg::kv_cell_bytes(mg::KvType::N4, KV, HD), stride = cb * 26;
     std::mt19937 g(501 + (unsigned) pos0);
@@ -340,10 +354,10 @@ void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
         for (float& y : *t) y = nd(g);
     std::vector<int32_t> pos(rows);
     for (int r = 0; r < rows; ++r) pos[r] = (int32_t) (pos0 + r);
-    float *dq = up(q), *dk = up(k), *dv = up(v), *dg = up(gate), *q32 = nullptr, *q4 = nullptr, *out = nullptr;
+    float *dq = up(q), *dk = up(k), *dv = up(v), *dg = up(gate), *q32 = nullptr, *out = nullptr;
     int32_t* dp = up(pos);
     uint8_t *ck4 = up(k4), *cv4 = up(v4);
-    for (float** t : {&q32, &q4, &out}) ck(cudaMalloc(t, q.size() * 4));
+    for (float** t : {&q32, &out}) ck(cudaMalloc(t, q.size() * 4));
     std::vector<float> lo(mg::rope_lo_floats(HD)), hi(mg::rope_hi_floats(HD, keys));
     mg::rope_tables(HD, HD / 2, 5e5, keys, lo.data(), hi.data());
     float *dlo = up(lo), *dhi = up(hi);
@@ -354,8 +368,6 @@ void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
     p.kv.c[0].k = ck4, p.kv.c[0].v = cv4, p.kv.c[0].cap = keys, p.kv.c[0].cs = p.kv.c[0].vcs = stride;
     p.q_out = q32;
     mg::attn_prep(p, rows, nullptr);
-    p.q_out = q4, p.coded = true;
-    mg::attn_prep(p, rows, nullptr);
     ck(cudaDeviceSynchronize());
     k4 = down(ck4, k4.size()), v4 = down(cv4, v4.size());
     std::vector<float> kd((size_t) (keys * KV * HD)), vd(kd.size());
@@ -365,7 +377,8 @@ void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
         dequantize_cell(&kp[(size_t) (c * cb)], &kd[(size_t) (c * KV * HD)]), dequantize_cell(&vp[(size_t) (c * cb)], &vd[(size_t) (c * KV * HD)]);
     }
     mg::AttnPrompt a;
-    a.q = q32, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = out, a.sh = p.sh, a.kv_type = p.kv_type, a.kv = p.kv.c[0];
+    a.q = dq, a.ld_q = p.ldq, a.q_scale = p.q_scale, a.rope = p.rope, a.eps = p.eps;
+    a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = out, a.sh = p.sh, a.kv_type = p.kv_type, a.kv = p.kv.c[0];
     const std::vector<float> ref = down(q32, q.size());
     char what[128];
     const auto run = [&](const mg::AttnPrompt& at, int from, int n) {
@@ -377,7 +390,7 @@ void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
     run(a, 0, rows);
     std::snprintf(what, sizeof what, "prompt NVFP4 through fp16 against the double reference: %d rows at %lld", rows, (long long) pos0);
     prompt_reference(pos0, rows, ref, gate, kd, vd, down(out, q.size()), what);
-    a.q = q4, a.coded = true, a.stage_bytes = mg::prompt_value_bytes(keys, HD);
+    a.coded = true, a.stage_bytes = mg::prompt_value_bytes(keys, HD);
     ck(cudaMalloc(&a.stage_k, a.stage_bytes)), ck(cudaMalloc(&a.stage_v, a.stage_bytes));
     run(a, 0, rows);
     const std::vector<float> whole = down(out, q.size());
@@ -399,7 +412,7 @@ void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
     ck(cudaMemset(out, 0, q.size() * 4));
     run(a, 0, rows);
     check(same(), "prompt NVFP4 on its codes: the same bits over cells side by side");
-    for (void* t : {(void*) dq, (void*) dk, (void*) dv, (void*) dg, (void*) q32, (void*) q4, (void*) out, (void*) dp, (void*) ck4, (void*) cv4,
+    for (void* t : {(void*) dq, (void*) dk, (void*) dv, (void*) dg, (void*) q32, (void*) out, (void*) dp, (void*) ck4, (void*) cv4,
                     (void*) dlo, (void*) dhi, a.stage_k, a.stage_v, (void*) pk, (void*) pv})
         cudaFree(t);
 }
@@ -447,7 +460,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     ck(cudaMalloc(&dout_s, q.size() * 4));
     ck(cudaMalloc(&dout_i, q.size() * 4));
     mg::AttnPrompt a;
-    a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout_s;
+    a.q = dq, a.ld_q = H * HD, a.q_scale = 0.25f, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout_s;
     a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = window;
     a.kv_type = kt;
     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap, a.kv.cs = a.kv.vcs = stride;
@@ -530,7 +543,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
             return values;
         };
         std::snprintf(what, sizeof what, "multi-stage %s against the double reference", label);
-        prompt_reference(pos0, (int) rows, q, gate, decoded(kc), decoded(vc), os, what);
+        prompt_reference(pos0, (int) rows, prepared(q, a.q_scale, a.eps), gate, decoded(kc), decoded(vc), os, what);
     }
     if (window == 0) {   // the chunk in two parts
         const int64_t cut = rows * 3 / 8, row_f = H * HD;
@@ -578,7 +591,7 @@ void bench(mg::KvType kt, const char* label, int64_t keys, int64_t stage_cells =
         for (void** t : {&sk, &sv}) ck(cudaMalloc(t, stage_bytes));
     if (stage_cells > 0) ck(cudaMalloc(&state, state_bytes));
     mg::AttnPrompt a;
-    a.q = dq, a.pos0 = keys - rows, a.gate = dg, a.ld_gate = H * HD, a.out = out;
+    a.q = dq, a.ld_q = H * HD, a.q_scale = 0.1f, a.pos0 = keys - rows, a.gate = dg, a.ld_gate = H * HD, a.out = out;
     a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = 0;
     a.kv_type = kt;
     a.kv.k = k, a.kv.v = v, a.kv.cap = keys, a.kv.cs = a.kv.vcs = stride;

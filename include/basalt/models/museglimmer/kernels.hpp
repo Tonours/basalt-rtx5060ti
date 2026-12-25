@@ -129,11 +129,10 @@ struct Prep {
     float eps = 1e-5f;
     LayerShape sh;
     KvType kv_type = KvType::F16;
-    float* q_out = nullptr;              ///< out: [rows][n_head][hd]
+    float* q_out = nullptr;              ///< out: [rows][n_head][hd]; null: the keys and values alone
     /// q_out is attn_decode's: over an N4 cache each row holds its queries as the NVFP4 terms the scores multiply the stored
-    /// codes by, in place of the fp32 values (which attn_prompt reads, and attn_decode over the other formats)
+    /// codes by, in place of the fp32 values (which attn_decode reads over the other formats)
     bool decode = false;
-    bool coded = false;                  ///< the same for attn_prompt: its terms over an N4 cache (AttnPrompt::coded)
     KvSegs kv;
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
     /// decode: the keys a segment's last row reads before its own position (its window's, at most this many, the
@@ -230,7 +229,11 @@ void attn_decode(const Attn& a, int rows, void* stream);
 /// depend on the call's other rows. `coded`: a global layer's N4 cache, its keys multiplied as they are stored on the
 /// NVFP4 products and its values, rounded to E4M3, on the MXFP8 ones.
 struct AttnPrompt {
-    const float* q = nullptr;            ///< [rows][n_head][hd], prepared
+    const float* q = nullptr;            ///< projection outputs: row r's heads at q + r * ld_q, prepared here as attn_prep's
+    int64_t ld_q = 0;
+    float q_scale = 1.f;
+    RopeTab rope;
+    float eps = 1e-5f;
     int64_t pos0 = 0;
     const float* gate = nullptr;         ///< row r's [n_head * hd] at gate + r * ld_gate
     int64_t ld_gate = 0;
@@ -238,7 +241,7 @@ struct AttnPrompt {
     KvType kv_type = KvType::F16;
     SegKv kv;
     float* out = nullptr;                ///< [rows][n_head][hd]
-    bool coded = false;                 ///< q is Prep::coded's; the planes below take prompt_value_bytes each
+    bool coded = false;                 ///< the planes below take prompt_value_bytes each
     void* stage_k = nullptr;
     void* stage_v = nullptr;
     size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane

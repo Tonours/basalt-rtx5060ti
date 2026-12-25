@@ -37,7 +37,7 @@ constexpr size_t kSmem = kBarsAt + 2 * kStages * sizeof(uint64_t);
 static_assert(kSmem <= 99 * 1024, "one block an SM");
 
 struct Fp4PromptArgs {
-    const float* q;         // attn_prep's terms
+    Queries q;
     int64_t pos0;
     const float* gate;
     int64_t ld_gate;
@@ -127,6 +127,45 @@ struct Ring {
         if (lane == 0) bar_arrive(read + i % kStages);
     }
 };
+
+// The lane's part of the queries of its row's heads h * kMaxGroup + g + 8 e as NVFP4 terms (kv_fp4.cuh), of the E4M3 scales each
+// the better of the nearest to a sixth of the group's largest and the one five codes up.
+__device__ __forceinline__ void make_query(Query<kPromptTerms>& q, const Queries& a, int row, int h, int pos, int g, int t) {
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        float x[32];
+        prepare_query<8>(x, a, row, h * kMaxGroup + g + 8 * e, pos, t);
+        float top = 0.f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) top = fmaxf(top, fabsf(x[i]));
+        top = quad_max(top);
+        const int up = top > 0x1p-100f ? 134 - (int) (__float_as_uint(top) >> 23) : 0;   // the head's largest into [128, 256)
+        q.unit[e] = __uint_as_float((uint32_t) (127 - up) << 23) * kLog2e;
+        const float f = __uint_as_float((uint32_t) (127 + up) << 23);
+#pragma unroll
+        for (int i = 0; i < 32; ++i) x[i] *= f;
+#pragma unroll
+        for (int m = 0; m < kPromptTerms; ++m) {
+            uint32_t scales[2] = {};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {   // channels 32 j + 8 t + 0..7, half of a group of 16
+                float y[8];
+                uint32_t c[8], codes = 0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) y[i] = x[8 * j + i];
+                scales[j >> 1] |= kv4_term<OverPair, 0, 5, 5>(y, c) << (8 * (2 * (j & 1) + (t >> 1)));
+#pragma unroll
+                for (int i = 0; i < 8; ++i) x[8 * j + i] = y[i], codes |= c[i] << (4 * i);
+                q.code[m][j >> 1][2 * (j & 1) + e] = codes;
+            }
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const uint32_t four = scales[s] | __shfl_xor_sync(0xffffffffu, scales[s], 2);
+                if (e == 0 || (t & 1)) q.scale[m][s] = four;
+            }
+        }
+    }
+}
 
 // The lane's rows in a stage, as ldmatrix takes them: of the codes' two halves of 64 channels (a row's four 16-byte pieces
 // where the copies' 64-byte swizzle leaves them), of the keys' scales, of the values.
@@ -227,7 +266,7 @@ __global__ void __launch_bounds__(kWarps * 32, 1) attn_prompt_fp4_kernel(const _
     warm_gates(a.gate, a.ld_gate, run, kMaxGroup, tid, warps * 32);
     const int row = run.first + warp, pos = (int) a.pos0 + row, own = pos / kTile;   // the tile with the row's own key
     Query<kPromptTerms> q;
-    load_query(q, reinterpret_cast<const uint32_t*>(a.q + term_offset(row, run.h, a.n_head)) + lane * kTermWords<kPromptTerms>);
+    make_query(q, a.q, row, run.h, pos, g, t);
     const Rows rows(lane, run.h);
     float o[HD / 8][4] = {}, sum[2] = {};
 #pragma unroll 1
@@ -279,7 +318,7 @@ void attn_prompt_fp4(const AttnPrompt& p, int rows, cudaStream_t st) {
     const int64_t cell = kv_cell_bytes(KvType::N4, sh.n_kv, HD), ks = p.kv.cs ? p.kv.cs : cell, vs = p.kv.vcs ? p.kv.vcs : cell;
     const auto* k = static_cast<const uint8_t*>(p.kv.k);
     Fp4PromptArgs a{};
-    a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.out = p.out;
+    a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.out = p.out;
     a.rows = rows, a.n_head = sh.n_head, a.n_kv = sh.n_kv;
     const cuuint64_t cells = (cuuint64_t) keys, step = (cuuint64_t) ks, tiles = (cells + kTile - 1) / kTile;
     const auto u8 = CU_TENSOR_MAP_DATA_TYPE_UINT8;

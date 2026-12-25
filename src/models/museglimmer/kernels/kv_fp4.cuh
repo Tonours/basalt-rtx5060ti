@@ -86,6 +86,10 @@ __device__ __forceinline__ uint32_t kv4_term(float (&x)[N], uint32_t (&c)[N]) {
     }
     return best;
 }
+struct OverPair {   // two lanes in a row hold eight each
+    __device__ __forceinline__ static float max(float v) { return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1)); }
+    __device__ __forceinline__ static float sum(float v) { return v + __shfl_xor_sync(0xffffffffu, v, 1); }
+};
 struct OverQuad {   // four lanes in a row hold four each
     __device__ __forceinline__ static float max(float v) {
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
@@ -120,49 +124,28 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
     return out;
 }
 
-/// Queries over an NVFP4 cache: a head's 128 values times a power of two (their largest into [128, 256)) as a sum of T NVFP4
-/// rows, each the rounding of what the rows before it leave: kTerms of them for attn_decode, kPromptTerms for attn_prompt. A
-/// term multiplies the cache's codes as they are stored on the NVFP4 products (m16n8k64: 64 channels a step), so the rows are
-/// kept as those products' A fragments, a key/value head's 16 query heads their rows. Lane 4 g + t of (row, key/value head)
-/// reads kTermWords words:
-///   [8 m + 4 s + x]   term m, step s: the codes of channels 64 s + 32 (x >> 1) + 8 t + 0..7 of query head g + 8 (x & 1)
-///   [8 T + 2 m + s]   term m, step s: the four scale bytes of query head g + 8 (t & 1)
-///   [10 T + e]        query head g + 8 e: one over its power of two, fp32
+/// A query over an NVFP4 cache: a head's 128 values times a power of two (their largest into [128, 256)) as a sum of NVFP4 rows,
+/// each the rounding of what the rows before it leave: kTerms of them in attn_decode, kPromptTerms in attn_prompt. A term
+/// multiplies the cache's codes as they are stored on the NVFP4 products (m16n8k64: 64 channels a step), so the rows are kept as
+/// those products' A fragments, a key/value head's 16 query heads their rows. Lane 4 g + t holds of a row
+///   code[m][s][x]   term m, step s: the codes of channels 64 s + 32 (x >> 1) + 8 t + 0..7 of query head g + 8 (x & 1)
+///   scale[m][s]     term m, step s: the four scale bytes of query head g + 8 (t & 1)
+///   unit[e]         what turns a score of query head g + 8 e into log2 units: one over its power of two, times log2 e
 constexpr int kTerms = 3, kPromptTerms = 2;
-template <int T> constexpr int kTermWords = (10 * T + 2 + 3) / 4 * 4;
-/// Key/value head h's fragments of row r in attn_prep's q_out, whose rows keep the stride of fp32 ones.
-__host__ __device__ __forceinline__ size_t term_offset(int r, int h, int n_head) {
-    return ((size_t) r * n_head + (size_t) h * kMaxGroup) * kHeadDim;
-}
-static_assert(32 * kTermWords<kTerms> <= kMaxGroup * kHeadDim, "a group's fragments fit in its fp32 rows");
-
-/// A lane's part of its row's queries: the codes and scales of a term's two steps, and what turns a score of query head
-/// g + 8 e into log2 units.
 template <int T>
 struct Query {
     uint32_t code[T][2][4], scale[T][2];
     float unit[2];
 };
-template <int T>
-__device__ __forceinline__ void load_query(Query<T>& q, const uint32_t* w) {
-    constexpr float log2_e = 1.4426950408889634f;
-    uint32_t v[kTermWords<T>];
-#pragma unroll
-    for (int i = 0; i < kTermWords<T>; i += 4) {
-        const uint4 x = *reinterpret_cast<const uint4*>(w + i);
-        v[i] = x.x, v[i + 1] = x.y, v[i + 2] = x.z, v[i + 3] = x.w;
-    }
-#pragma unroll
-    for (int m = 0; m < T; ++m)
-#pragma unroll
-        for (int s = 0; s < 2; ++s) {
-#pragma unroll
-            for (int x = 0; x < 4; ++x) q.code[m][s][x] = v[8 * m + 4 * s + x];
-            q.scale[m][s] = v[8 * T + 2 * m + s];
-        }
-#pragma unroll
-    for (int e = 0; e < 2; ++e) q.unit[e] = __uint_as_float(v[10 * T + e]) * log2_e;
+
+/// attn_decode's as attn_prep leaves them, kTermWords words a lane of (row, key/value head): code[m][s][x] at 8 m + 4 s + x,
+/// scale[m][s] at 8 kTerms + 2 m + s, one over head g + 8 e's power of two (fp32) at 10 kTerms + e.
+constexpr int kTermWords = (10 * kTerms + 2 + 3) / 4 * 4;
+/// Key/value head h's fragments of row r in attn_prep's q_out, whose rows keep the stride of fp32 ones.
+__host__ __device__ __forceinline__ size_t term_offset(int r, int h, int n_head) {
+    return ((size_t) r * n_head + (size_t) h * kMaxGroup) * kHeadDim;
 }
+static_assert(32 * kTermWords <= kMaxGroup * kHeadDim, "a group's fragments fit in its fp32 rows");
 
 /// c += a x b over 64 channels of 16 queries and 8 keys, both E2M1 codes with an E4M3 scale per 16 channels; the keys' scales
 /// are lane Bt's of the quad.
