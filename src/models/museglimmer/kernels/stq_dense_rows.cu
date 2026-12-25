@@ -71,6 +71,10 @@ __device__ __forceinline__ void rows_stage(const DenseRowsArgs& a, int m, int gr
         for (int i = tid; i < kHalf * 4 * kT / 2; i += 32 * kWarps) cp_async_cg_16(d + i, s + i);
         if (tid < kT / 4) cp_async_cg_16(sm.inv[slot] + 4 * tid, inv + (size_t) (h >> 1) * kT + 4 * tid);
     };
+    // The feed-forward's products let the kernel after them in from their start: it holds its constants, and stands on what this
+    // one's last blocks leave free, when they end.
+    constexpr bool kFeedForward = Rows == kF || K == kF;
+    if constexpr (kFeedForward) bk::pdl_launch_dependents();
     weights(h0, 0);
     cp_async_commit();
     weights(h0 + 1, 1);
@@ -124,7 +128,7 @@ __device__ __forceinline__ void rows_stage(const DenseRowsArgs& a, int m, int gr
 #pragma unroll
             for (int r = 0; r < kTiles; r += 2) fold_f16_block(sum[r][g], sum[r + 1][g], d[r][g], d[r + 1][g], s[g].x, s[g].y);
     }
-    bk::pdl_launch_dependents();
+    if constexpr (!kFeedForward) bk::pdl_launch_dependents();
     float* out = a.out + (size_t) (quarter * a.n_mat + m) * (size_t) (kT * Rows) + 32 * pb + gid;
 #pragma unroll
     for (int r = 0; r < kTiles; ++r)
