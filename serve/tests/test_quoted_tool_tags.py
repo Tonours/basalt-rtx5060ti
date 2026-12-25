@@ -119,6 +119,7 @@ class QuotedToolTags(unittest.TestCase):
             {"ab": "\U000F0E01", "bc": "\U000F0E02"},                      # suffix/prefix overlap
             {"<|end|>\n": "\U000F0E01", "<|end|>": "\U000F0E02"},          # containment
             {"<|end|>": "\U000F0E01", "<|end|>\n": "\U000F0E02"},          # reverse containment
+            {"[<|end|>]": "\U000F0E01", "<|end|>": "\U000F0E02", "<|": "\U000F0E03"},   # inside, and a common start
             {"x": "a", "ab": "Z"},                                         # mark feeds next tag
             {"x": "", "ab": "Z"},                                          # empty mark joins neighbors
             {"<t>": "-", "</t>": "]", "<x>": "^", "</x>": "\\"},           # regex metachar marks
@@ -129,6 +130,7 @@ class QuotedToolTags(unittest.TestCase):
             "中文文本没有任何标记",
             "abc xbc axb <|end|>\n<|end|> [BOS] <t>hi</t> <x>y</x> <m1> <m2>",
             "if a < b and c < d: return x < y",
+            "é [<|end|>] <|<|end|><|end|>] \U000F9999 <| <|en \ud800 <|end|>",
         ]
         for tags in tag_sets:
             for s in samples:
