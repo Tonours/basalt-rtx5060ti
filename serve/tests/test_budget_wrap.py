@@ -143,6 +143,45 @@ class BudgetWrap(unittest.TestCase):
         self.assertNotIn("I have thought about this long enough", next_prompt)
         self.assert_extends()
 
+    def test_a_cap_the_context_leaves_whole_stops_on_the_budget_token_too(self):
+        # a server that may shorten every cap: one that fits has its budget before the pass starts, so where the
+        # thinking ends does not depend on how many tokens the engine writes at a time
+        for window in (1, 7, 16, 80):
+            with self.subTest(window=window):
+                self.start(WindowEngine)
+                self.svc.fit_max_tokens = True
+                self.engine.WINDOW = window
+                budget = 150 - self.svc.wrap_up_cost()
+                code, b = self.chat(max_tokens=300)
+                self.assertEqual(code, 200, b)
+                msg = b["choices"][0]["message"]
+                self.assertEqual(self.thinking(msg), WindowEngine.THOUGHT[:budget])
+                self.assertEqual(msg["content"], WindowEngine.ANSWER)
+                self.assert_extends()
+
+    def test_an_answer_past_the_budget_goes_on_unchanged(self):
+        # the thinking closed inside the pass the budget caps: the next pass goes on with nothing inserted
+        self.start(WindowEngine)
+        self.svc.fit_max_tokens = True
+        self.engine.THOUGHT, self.engine.ANSWER = "Two and two. ", "The answer is 4, as counted. " * 8
+        code, b = self.chat(max_tokens=300)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual((msg["reasoning_content"], msg["content"]), (self.engine.THOUGHT, self.engine.ANSWER))
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assert_extends()
+
+    def test_a_cap_the_context_cuts_has_the_lower_budget(self):
+        self.start(WindowEngine)
+        self.svc.fit_max_tokens = True
+        self.engine.THOUGHT = WindowEngine.THOUGHT * 5
+        code, b = self.chat(max_tokens=CTX)
+        self.assertEqual(code, 200, b)
+        budget, kept = self.clipped_budget(), len(self.thinking(b["choices"][0]["message"]))
+        self.assertTrue(budget <= kept <= budget + WRAP_SOFT_MAX, (budget, kept))
+        self.assertEqual(b["choices"][0]["message"]["content"], WindowEngine.ANSWER)
+        self.assert_extends()
+
     def test_a_clipped_cap_stops_soon_and_keeps_the_window(self):
         # no max_tokens: the engine clips the cap to the context's room, the budget follows the clipped cap, and the
         # pass the budget does not cap stops at the end of its window with every written token kept

@@ -103,6 +103,8 @@ them, and decode speed stays within a few percent.
   wrap-up sentence the server writes at the limit, so the answer keeps the whole reserve. A cap too small to hold the wrap-up past the
   reserve closes the thinking with the bare close instead. A smaller budget (the request's, else the entry's
   `reasoning-budget-tokens`) still wins. Reserved space does not guarantee a complete answer.
+  - The thinking ends on the budget's own token: the drafts and the other requests do not move it. Only a cap that the context
+    shortens lowers the budget once the prompt is counted, and the thinking may then run up to 32 tokens past it.
   - `auto` (the default): the reserve is `min(max(512, cap // 4), cap // 2)`. An 8,192-token cap keeps 2,048 for the answer; a
     700-token cap keeps 350. A cap under 32 tokens is left as it is.
   - A whole number `N`: a fixed reserve at any cap, larger or smaller than `auto`'s, so thinking is limited to `cap - N` less the

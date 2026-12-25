@@ -69,6 +69,7 @@ class ServiceThink:
         only a number below what the pass asked for is a clip (the context's room), and it lowers the total. A pass
         capped by the thinking budget comes back as the budget and must not replace the client's cap. Returns
         (max_new, cap, budget, budget_ready)."""
+        asked = max_new
         # the engine checked this pass's cap, which a thinking budget may have lowered:
         # the whole cap must fit before a token goes out, as an id prompt's does
         ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
@@ -77,8 +78,6 @@ class ServiceThink:
         if ids.max_new and ids.max_new < cap:
             max_new = min(max_new, n_pass0 + ids.max_new)
             cap = ids.max_new
-            if thinking and budget_ready:   # a budget set from the cap the engine cut
-                budget, budget_ready = budget_asked, False
         # When pass 1 was capped by the thinking budget (cap < room), ids.max_new came back
         # unclipped and max_new stayed at ctx - CTX_SLACK; lower it to the actual room left
         # after ids.n so a wrap-up continuation pass does not overflow the context (#595).
@@ -87,6 +86,8 @@ class ServiceThink:
             room = ctx_now - CTX_SLACK - ids.n
             if room >= 1:
                 max_new = min(max_new, n_pass0 + room)
+        if thinking and budget_ready and max_new < asked:   # a budget set from the cap the context cut
+            budget, budget_ready = budget_asked, False
         return max_new, cap, budget, budget_ready
 
     def _continuation(self, *, ended_thinking, wrap, resumed, quoted, force, room_left, parser, tail, n, thought,
