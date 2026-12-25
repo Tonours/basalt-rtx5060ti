@@ -844,6 +844,41 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
     return true;
 }
 
+Tokenizer::Held* Tokenizer::held_start(std::string_view text, bool parse_special, const std::vector<Span>& plain,
+                                       const std::vector<size_t>& cuts, size_t literal_max, size_t& marks) {
+    Held* best = nullptr;
+    marks = 0;
+    for (Held& h : held_) {
+        if (h.special != parse_special) continue;
+        size_t same = 0;
+        const size_t most = std::min(h.text.size(), text.size());
+        for (size_t step = 4096; same < most;) {
+            const size_t k = std::min(step, most - same);
+            if (std::memcmp(h.text.data() + same, text.data() + same, k) == 0) same += k;
+            else if (step == 1) break;
+            else step = step > 64 ? 64 : 1;
+        }
+        // up to the first span or cut the texts do not share
+        for (size_t i = 0; i < std::max(plain.size(), h.plain.size()); ++i) {
+            if (i < plain.size() && i < h.plain.size() && plain[i].begin == h.plain[i].begin && plain[i].end == h.plain[i].end) continue;
+            if (i < plain.size()) same = std::min(same, plain[i].begin + literal_max);
+            if (i < h.plain.size()) same = std::min(same, h.plain[i].begin + literal_max);
+            break;
+        }
+        for (size_t i = 0; i < std::max(cuts.size(), h.cuts.size()); ++i) {
+            if (i < cuts.size() && i < h.cuts.size() && cuts[i] == h.cuts[i]) continue;
+            if (i < cuts.size()) same = std::min(same, cuts[i] + literal_max);
+            if (i < h.cuts.size()) same = std::min(same, h.cuts[i] + literal_max);
+            break;
+        }
+        // a mark stands where no literal that starts before it reaches past the common start
+        const size_t k = (size_t) (std::partition_point(h.marks.begin(), h.marks.end(),
+                                                        [&](const auto& m) { return m.first + literal_max <= same; }) - h.marks.begin());
+        if (k > 0 && (best == nullptr || h.marks[k - 1].first > best->marks[marks - 1].first)) best = &h, marks = k;
+    }
+    return best;
+}
+
 bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
                        const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err) {
     out.clear();
@@ -865,8 +900,8 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
     };
     const Span* plain_spans = nullptr;
     size_t plain_count = 0;
+    bool ordered = true;
     if (!plain.empty() && !set.lits.empty()) {
-        bool ordered = true;
         for (size_t i = 0; i < plain.size(); ++i) {
             if (plain[i].begin >= plain[i].end || (i > 0 && plain[i - 1].end > plain[i].begin)) {
                 ordered = false;
@@ -894,6 +929,15 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
             plain_spans = plain_spans_.data();
             plain_count = plain_spans_.size();
         }
+    }
+    const bool hold = n >= kHeldMin && ordered && !set.lits.empty();
+    std::vector<std::pair<size_t, size_t>> marks;
+    size_t shared = 0;
+    Held* const from = hold ? held_start(text, parse_special, plain, cuts, set.lits.front().text.size(), shared) : nullptr;
+    if (from != nullptr) {
+        marks.assign(from->marks.begin(), from->marks.begin() + (std::ptrdiff_t) shared);
+        pos = scan = marks.back().first;
+        out.assign(from->ids.begin(), from->ids.begin() + (std::ptrdiff_t) marks.back().second);
     }
     size_t plain_idx = 0;
     while (scan < n && !set.lits.empty()) {
@@ -942,8 +986,22 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         if (at > pos && !encode_run(pos, at)) return false;
         out.push_back(hit->id);
         pos = end;
+        if (hold) marks.emplace_back(end, out.size());
     }
     if (pos < n && !encode_run(pos, n)) return false;
+    if (marks.empty()) return true;
+    // in place of the text it goes on from, else of the one not used the longest
+    Held* to = from != nullptr && marks[shared - 1].first >= from->text.size() / 4 * 3 ? from : nullptr;
+    if (to == nullptr && held_.size() < kHeldTexts) to = &held_.emplace_back();
+    if (to == nullptr)
+        to = &*std::min_element(held_.begin(), held_.end(), [](const Held& a, const Held& b) { return a.used < b.used; });
+    to->text.assign(text);
+    to->special = parse_special;
+    to->plain = plain;
+    to->cuts = cuts;
+    to->ids = out;
+    to->marks = std::move(marks);
+    to->used = ++held_clock_;
     return true;
 }
 

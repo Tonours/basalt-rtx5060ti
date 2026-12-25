@@ -851,6 +851,48 @@ void memo_and_map_edges() {
     CHECK(!t.encode("x", false, {}, {}, ids, err));   // missing single byte returns false cleanly
 }
 
+// Long texts that share their starts (a conversation's turns, two at a time, edited in places) on one tokenizer, against a
+// new one for each: with overlapping literals, literals cut by the end of the common start, plain spans and cuts.
+void held_starts() {
+    std::string err;
+    Tokenizer made;
+    made.set_pretokenize(kQwen35);
+    CHECK(made.load(R"({"!":0,"<":1,"x":2,">":3," ":4,"!<x>":5,"<x>":6,"<x>x":7,"xx":8})", "x x", "[1,1,1,1,1,3,4,3,1]", err));
+    Tokenizer kept = made;
+    uint32_t seed = 7;
+    const auto next = [&](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+    const auto grow = [&](std::string& s, size_t by) {
+        static const char* const kPieces[] = {"x", "xx ", " ", "!", "<", ">", "<x>", "!<x>", "<x>x", "<x"};
+        for (const size_t to = s.size() + by; s.size() < to;) s += kPieces[next(10)];
+    };
+    struct Talk { std::string text; std::vector<Tokenizer::Span> plain; std::vector<size_t> cuts; } talks[6];
+    std::vector<int32_t> ids, want;
+    bool same = true;
+    for (int i = 0; i < 400; ++i) {
+        Talk& t = talks[i < 40 ? 0 : next(6)];
+        if (t.text.empty()) grow(t.text, 20000);
+        const size_t before = t.text.size();
+        switch (next(8)) {
+            case 0: t.text.resize(before - next(200)); break;                    // its end taken back
+            case 1: t.text[next((uint32_t) before)] = 'x'; break;                // a byte anywhere
+            case 2: t = talks[next(6)]; if (t.text.empty()) grow(t.text, 20000); break;   // another one's branch
+            case 3: t.plain.clear(); t.cuts.clear(); break;
+            default: break;
+        }
+        const size_t from = t.text.size();
+        grow(t.text, 1 + next(300));
+        std::erase_if(t.plain, [&](const Tokenizer::Span& s) { return s.end > from; });
+        std::erase_if(t.cuts, [&](size_t c) { return c > from; });
+        if (next(2)) { const size_t a = from + next(20); t.plain.push_back({a, a + 1 + next(9)}); }
+        if (next(2)) { const size_t c = from + next(20); if (t.cuts.empty() || c > t.cuts.back()) t.cuts.push_back(c); }
+        const bool special = next(5) != 0;
+        Tokenizer fresh = made;
+        const bool a = kept.encode(t.text, special, t.plain, t.cuts, ids, err), b = fresh.encode(t.text, special, t.plain, t.cuts, want, err);
+        same = same && a && b && ids == want;
+    }
+    CHECK(same);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -860,6 +902,7 @@ int main(int argc, char** argv) {
     glm4_pieces();
     json_scan_edges();
     memo_and_map_edges();
+    held_starts();
     if (failures) return 1;
     if (argc >= 3) return parity(argv[1], argv[2]);
     std::printf("tokenizer_test: synthetic checks passed\n");

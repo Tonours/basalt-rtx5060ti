@@ -46,7 +46,8 @@ public:
     /// Tokenizes UTF-8 `text` into `out`. Type-4 literals always become their token, type-3 ones only with
     /// `parse_special`; a literal that starts inside a `plain` span is text. At each byte offset of `cuts` (ascending)
     /// pre-tokenizing starts afresh, as if the text on each side were tokenized on its own (an encoder's segments).
-    /// False with `err` if a piece cannot be built from the vocabulary.
+    /// A long text that begins as one of the last few did (a conversation's next turn) takes that one's tokens up to the
+    /// last special token of their common start. False with `err` if a piece cannot be built from the vocabulary.
     bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
                 const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err);
 
@@ -119,6 +120,21 @@ private:
         int32_t result;
     };
 
+    // A long text as it was encoded. A special token ends the run before it and the text behind it is tokenized on its
+    // own, so `marks` (the text's offset behind each one, the tokens up to there) are where another text can go on from.
+    struct Held {
+        std::string text;
+        bool special = false;
+        std::vector<Span> plain;
+        std::vector<size_t> cuts;
+        std::vector<int32_t> ids;
+        std::vector<std::pair<size_t, size_t>> marks;
+        uint64_t used = 0;
+    };
+    // The held text with the longest common start; `marks`: how many of its marks both texts share.
+    Held* held_start(std::string_view text, bool parse_special, const std::vector<Span>& plain, const std::vector<size_t>& cuts,
+                     size_t literal_max, size_t& marks);
+
     int32_t find_merge(int32_t left, int32_t right, uint32_t& rank) const;
     void merge_scan(int32_t* sym, size_t count, std::vector<int32_t>& out) const;
     bool merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err);
@@ -153,6 +169,9 @@ private:
     std::vector<uint8_t> dead_;
     std::vector<HeapItem> heap_;
     std::vector<Span> plain_spans_;
+    static constexpr size_t kHeldMin = 1 << 14, kHeldTexts = 4;
+    std::vector<Held> held_;
+    uint64_t held_clock_ = 0;
 };
 
 }  // namespace basalt::program
