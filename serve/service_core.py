@@ -247,7 +247,7 @@ class ServiceCore:
 
     @tok.setter
     def tok(self, value) -> None:
-        self._tok, self._literals, self._stop_ids, self._marks = value, None, None, None
+        self._tok, self._literals, self._literal_lead, self._stop_ids, self._marks = value, None, None, None, None
 
     @property
     def marks(self) -> dict:
@@ -301,6 +301,14 @@ class ServiceCore:
     def literals(self, value) -> None:
         self._literals = value
 
+    @property
+    def literal_lead(self) -> str:
+        """The character that begins every special token's text, "" when they begin with several."""
+        if self._literal_lead is None:
+            leads = {s[:1] for s in getattr(self.tok, "special_tokens", ())}
+            self._literal_lead = leads.pop() if len(leads) == 1 else ""
+        return self._literal_lead
+
     def served_names(self) -> list[str]:
         """The model names a request may use: the one /v1/models lists, and the model file's own name."""
         names = [self.model]
@@ -317,7 +325,7 @@ class ServiceCore:
         self.engine, self.model, self.vision = engine, model_name, vision
         # A single engine starting in the background can prepare these early.
         # Lazy and multi-model starts leave them for the first request.
-        self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
+        self._tok, self._template, self._literals, self._literal_lead, self._marks = tokenizer, template, None, None, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups

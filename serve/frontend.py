@@ -387,22 +387,27 @@ def _tag_matcher(items: tuple[tuple[str, str], ...]):
 
 
 @functools.lru_cache(maxsize=64)
-def _unmark_matcher(items: tuple[tuple[str, str], ...]):
-    """(each mark's UTF-8 -> its tag, the pattern that finds them in UTF-8 text, whether every mark is outside ASCII)."""
-    marks = {v.encode(): k for k, v in items}
+def _unmark_matcher(items: tuple[tuple[str, str], ...], lead: str = ""):
+    """(each mark's UTF-8 -> its tag's, the pattern of a mark in UTF-8 text, the pattern of a run of marks: those with no
+    `lead` between them, or one, whether every mark is outside ASCII)."""
+    marks = {v.encode(): k.encode() for k, v in items}
     if not marks:
-        return marks, None, False
+        return marks, None, None, False
     leads = {m[:1] for m in marks}
     if len(leads) == 1 and all(len(m) == 4 and len(m.decode()) == 1 for m in marks):
         # one first byte: the search skips to it, and `marks` tells a mark from another character that begins so
-        pat = re.compile(re.escape(leads.pop()) + rb"[\x80-\xbf]{3}")
+        one = re.escape(leads.pop()) + rb"[\x80-\xbf]{3}"
     else:
-        pat = re.compile(b"|".join(map(re.escape, marks)))
-    return marks, pat, all(not v.isascii() for _, v in items)
+        one = b"(?:" + b"|".join(map(re.escape, marks)) + b")"
+    run = one + (b"(?:[^" + re.escape(lead.encode()) + b"]*" + one + b")?" if lead.isascii() and len(lead) == 1 else b"")
+    return marks, re.compile(one), re.compile(run), all(not v.isascii() for _, v in items)
 
 
 _LITERAL_MATCHER = _tag_matcher(tuple(LITERAL_TAGS.items()))
 _LITERAL_UNMARK = _unmark_matcher(tuple(LITERAL_TAGS.items()))
+
+
+FEW_TAGS = 16       # up to so many, one replacement a tag is faster than a pass that looks each match up
 
 
 def _matcher_for(tags: dict[str, str]):
@@ -412,7 +417,7 @@ def _matcher_for(tags: dict[str, str]):
 def _mark_with(text: str, tags: dict[str, str], pat, prefix: str, single_pass: bool) -> str:
     if pat is None or (prefix and prefix not in text):
         return text
-    if single_pass:
+    if single_pass and len(tags) > FEW_TAGS:
         return pat.sub(lambda m: tags[m.group(0)], text)
     if pat.search(text) is None:
         return text
@@ -542,22 +547,35 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     return out, _mark_deep_with(tools, tags, pat, prefix, single_pass), True
 
 
-def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
-    """The prompt with marks restored to tag text, and those tags' (start, end) spans to encode as plain text."""
-    marks, mark_re, all_non_ascii = _LITERAL_UNMARK if tags is LITERAL_TAGS else _unmark_matcher(tuple(tags.items()))
-    if mark_re is None or (all_non_ascii and prompt.isascii()):
+def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS,
+                          lead: str = "") -> tuple[str, list[tuple[int, int]]]:
+    """The prompt with marks restored to tag text, and the (start, end) spans to encode as plain text: each tag's, or,
+    given the character that begins every special token's text (`lead`), one for all tags with no `lead` between them."""
+    marks, one, run, all_non_ascii = _LITERAL_UNMARK if tags is LITERAL_TAGS and not lead else \
+        _unmark_matcher(tuple(tags.items()), lead)
+    if one is None or (all_non_ascii and prompt.isascii()):
         return prompt, []
+
+    def restored(marked: bytes) -> bytes:
+        if marked in marks:
+            return marks[marked]
+        if len(marks) > FEW_TAGS or not all_non_ascii:
+            return one.sub(lambda m: marks.get(m.group(0), m.group(0)), marked)
+        for mark, tag in marks.items():
+            marked = marked.replace(mark, tag)
+        return marked
+
     raw = prompt.encode("utf-8", "surrogatepass")
     out, spans, pos, n = [], [], 0, 0
-    for m in mark_re.finditer(raw):
-        tag = marks.get(m.group(0))
-        if tag is None:
+    for m in run.finditer(raw):
+        text = restored(m.group(0))
+        if text == m.group(0):
             continue
-        text = raw[pos:m.start()].decode("utf-8", "surrogatepass")
-        out += (text, tag)
+        before, text = (x.decode("utf-8", "surrogatepass") for x in (raw[pos:m.start()], text))
+        out += (before, text)
+        n += len(before)
+        spans.append((n, n + len(text)))
         n += len(text)
-        spans.append((n, n + len(tag)))
-        n += len(tag)
         pos = m.end()
     if not spans:
         return prompt, []

@@ -2,11 +2,13 @@
 JSON response format."""
 from __future__ import annotations
 
+import re
 import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from serve.frontend import mark_think_literals, unmark_think_literals
 from serve.models import Dialect
 from serve.models.museglimmer import MuseGlimmer
 
@@ -50,6 +52,26 @@ class DateLine(unittest.TestCase):
 
     def test_without_one_the_day_is_written(self):
         self.assertEqual(self.render(), HF.replace("2026-01-02", datetime.now().strftime("%Y-%m-%d")))
+
+
+class QuotedControls(unittest.TestCase):
+    def test_quoted_control_tokens_arrive_as_written_and_as_text(self):
+        d = MuseGlimmer()
+        tags = d.literal_tags(["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|patch|>", "<|reserved_7|>"])
+
+        def render(text):
+            messages = [{"role": "user", "content": text},
+                        {"role": "assistant", "content": text, "reasoning_content": text},
+                        {"role": "tool", "name": "t", "content": text}]
+            marked, _, _ = mark_think_literals(messages, None, tags)
+            return unmark_think_literals(d.template(TEMPLATE).render(marked), tags, "<")
+
+        quoted = "log <|start|>user<|message|>x<|eot|>, <|reserved_7|>, <| and <image> é < <|patch|>."
+        prompt, plain = render(quoted)
+        clean, none = render("log")
+        self.assertEqual((prompt.count(quoted), none), (4, []))
+        starts = [m.start() for m in re.finditer(r"<\|", prompt)]
+        self.assertEqual(len([at for at in starts if not any(a <= at < b for a, b in plain)]), clean.count("<|"))
 
 
 class SessionDate(unittest.TestCase):

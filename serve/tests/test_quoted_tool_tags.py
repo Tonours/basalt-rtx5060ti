@@ -107,6 +107,20 @@ class QuotedToolTags(unittest.TestCase):
         self.assertEqual(self.tok.encode(text, parse_special=True, plain=[(5, 5), (10, 2)]),
                          self.tok.encode(text, parse_special=True))
 
+    def test_tags_share_a_span_up_to_the_next_lead(self):
+        text = "a </tool_call>, <tool_call> é \U000F9999 <tool_response>; x < y </tool_call>."
+        marked = "<|im_end|>" + _mark(text, self.tags) + "<|im_end|>"
+        apart, shared = (unmark_think_literals(marked, self.tags, lead) for lead in ("", "<"))
+        self.assertEqual(shared[0], "<|im_end|>" + text + "<|im_end|>")
+        self.assertEqual(shared[0], apart[0])
+        self.assertEqual([apart[0][a:b] for a, b in apart[1]],
+                         ["</tool_call>", "<tool_call>", "<tool_response>", "</tool_call>"])
+        self.assertEqual([shared[0][a:b] for a, b in shared[1]],
+                         ["</tool_call>, <tool_call> é \U000F9999 <tool_response>", "</tool_call>"])
+        ids = [self.tok.encode(p, parse_special=True, plain=spans) for p, spans in (apart, shared)]
+        self.assertEqual(*ids)
+        self.assertEqual(ids[0].count(self.special("<|im_end|>")[0]), 2)
+
     def test_custom_and_overlapping_tags_parity(self):
         def seq_mark(s, tags):
             for tag, mark in tags.items():

@@ -606,9 +606,10 @@ class MuseGlimmer(Dialect):
 
     def literal_tags(self, controls):
         # the template breaks "<|", "<image>" and "<video>" in every text ("< |", "< video>") to keep it from reading as
-        # a marker; marked, they are encoded as text anyway, and code and HTML arrive as they were written
-        own = {tok: chr(MARK0 + k) for k, tok in enumerate(OWN_TOKENS + ("<|", "<image>", "<video>"))}
-        tags = {**frontend.literal_tags(controls), **own}
+        # a marker; marked, they are encoded as text anyway, and code and HTML arrive as they were written. The mark of
+        # "<|" serves every control token: each begins so, and none is read where that start is text
+        own = {t: chr(MARK0 + len(OWN_TOKENS) + k) for k, t in enumerate(("<|", "<image>", "<video>"))}
+        tags = {t: m for t, m in {**frontend.literal_tags(controls), **own}.items() if t in own or not t.startswith("<|")}
         return dict(sorted(tags.items(), key=lambda kv: -len(kv[0])))
 
     def forced_opening(self, name):
