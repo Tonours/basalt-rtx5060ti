@@ -100,7 +100,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     constexpr int KS = HD / 16, NT = HD / 8;   // 16-dim steps and 8-dim output tiles
     extern __shared__ __align__(16) uint8_t sm[];
     bk::pdl_wait();
-    bk::pdl_launch_dependents();
+    bk::pdl_launch_dependents();   // not before the wait: the merge reads its gate as it starts
     const LayerShape sh = a.sh;
     const int G = sh.n_head / sh.n_kv;
     const int tid = threadIdx.x, lane = tid & 31, rg = tid >> 5;

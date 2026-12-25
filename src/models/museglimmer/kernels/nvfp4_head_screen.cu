@@ -216,12 +216,11 @@ __global__ void __launch_bounds__(kThreads) unit_scales_kernel(float* __restrict
 
 // ---- a pass ----
 //
-// Every kernel lets the next one start only after its own wait: two at most overlap, so no block of the pass before is left
-// to bring a buffer's old lines back into a cache that the next kernel to read it found clean.
+// What the launch before wrote is read by plain loads (no __restrict__, no __ldg), so none moves above pdl_wait.
 
 /// Row r's inputs turned, rounded to int8 with one scale and cut into the fragments the tensor cores read
 /// ([slice][8 x 32 inputs][8 rows][32] uint2); its histogram and count at zero.
-__device__ void turn_row(const uint16_t* __restrict__ x, int n_rows, int r, uint32_t* __restrict__ frags,
+__device__ void turn_row(const uint16_t* x, int n_rows, int r, uint32_t* __restrict__ frags,
                          RowUnits* __restrict__ units, uint32_t* __restrict__ bins, int32_t* __restrict__ kept) {
     constexpr int kWarps = kThreads / 32, kGroups = kInputs / stq_detail::kHad, kHeld = (kGroups + kWarps - 1) / kWarps;
     __shared__ float top[kWarps];
@@ -290,13 +289,13 @@ __device__ __forceinline__ void mma_bits(int32_t (&d)[4], uint32_t a0, uint32_t 
 
 /// A tile's slice against the rows' inputs of it: bit s of every byte is a fragment of 32 inputs.
 template <int kEights>
-__device__ __forceinline__ void add_slice(int32_t (&dot)[kEights][4], const uint4& w, const uint2* __restrict__ frag) {
+__device__ __forceinline__ void add_slice(int32_t (&dot)[kEights][4], const uint4& w, const uint2* frag) {
     constexpr uint32_t kOnes = 0x01010101u;
 #pragma unroll
     for (int s = 0; s < 8; ++s) {
         const uint32_t a0 = w.x >> s & kOnes, a1 = w.y >> s & kOnes, a2 = w.z >> s & kOnes, a3 = w.w >> s & kOnes;
 #pragma unroll
-        for (int e = 0; e < kEights; ++e) mma_bits(dot[e], a0, a1, a2, a3, __ldg(frag + (2 * s + e) * 32));
+        for (int e = 0; e < kEights; ++e) mma_bits(dot[e], a0, a1, a2, a3, frag[(2 * s + e) * 32]);
     }
 }
 
@@ -312,8 +311,8 @@ __device__ __forceinline__ void fold_checks(uint4 (&check)[kChecks], const uint4
 /// their bins into the rows' histograms.
 template <int kEights>
 __device__ __forceinline__ void screen_tile(const uint4* __restrict__ codes, const float* __restrict__ scales,
-                                            const uint2* __restrict__ frags, const RowUnits* __restrict__ units, int n_vocab,
-                                            float floor, int tile, uint32_t* __restrict__ hits, int32_t* __restrict__ listed,
+                                            const uint2* frags, const RowUnits* units, int n_vocab, float floor, int tile,
+                                            uint32_t* __restrict__ hits, int32_t* __restrict__ listed,
                                             uint32_t* __restrict__ bins) {
     const int lane = (int) (threadIdx.x & 31), g = lane >> 2, t = lane & 3;
     const uint4* w = codes + (size_t) tile * kStored * 32 + lane;
@@ -359,7 +358,7 @@ __device__ __forceinline__ void screen_tile(const uint4* __restrict__ codes, con
 
 /// Every row's cut: its lowest bin kept, within kHeadReach of its best one or needed for kHeadLeast tokens, and with no more
 /// than kHeadCandidates in the kept bins together (the best bin always stays).
-__device__ void find_cuts(const uint32_t* __restrict__ bins, int* cut) {
+__device__ void find_cuts(const uint32_t* bins, int* cut) {
     constexpr int kEach = kBins / 32, kReach = (int) (kHeadReach * kBinsPerUnit);
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     for (int r = warp; r < kRows; r += kThreads / 32) {
@@ -393,8 +392,8 @@ __device__ void find_cuts(const uint32_t* __restrict__ bins, int* cut) {
 }
 
 /// The block's share of the list: the tokens over their row's cut into the rows' candidates.
-__device__ void keep_hits(const uint32_t* __restrict__ hits, int listed, const int* cut, int block, int blocks,
-                          int32_t* __restrict__ kept, int32_t* __restrict__ ids) {
+__device__ void keep_hits(const uint32_t* hits, int listed, const int* cut, int block, int blocks, int32_t* __restrict__ kept,
+                          int32_t* __restrict__ ids) {
     for (int i = block * kThreads + (int) threadIdx.x; i * 4 < listed; i += blocks * kThreads) {
         const uint4 four = reinterpret_cast<const uint4*>(hits)[i];
         const uint32_t h[4] = {four.x, four.y, four.z, four.w};
@@ -453,8 +452,8 @@ __device__ __forceinline__ float exact_product(const uint8_t* __restrict__ codes
 /// warp also leaves the rows' counts.
 __device__ void score_candidates(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
                                  const uint8_t* __restrict__ beside, float gscale, const uint16_t* __restrict__ x, int n_rows,
-                                 float out_mult, float softcap, float cap_inv, const int32_t* __restrict__ kept, int warp,
-                                 int warps, const HeadCandidates& to) {
+                                 float out_mult, float softcap, float cap_inv, const int32_t* kept, int warp, int warps,
+                                 const HeadCandidates& to) {
     const int lane = (int) (threadIdx.x & 31);
     const int mine = lane < n_rows ? min(kept[lane * kApart], kHeadCandidates) : 0;   // row `lane`'s
     int end = mine;
@@ -511,7 +510,7 @@ __device__ void best_candidates(const HeadCandidates& in, int r, int k, Take&& t
     }
 }
 
-__global__ void __launch_bounds__(kThreads) turn_kernel(const uint16_t* __restrict__ x, int n_rows, uint32_t* __restrict__ frags,
+__global__ void __launch_bounds__(kThreads) turn_kernel(const uint16_t* x, int n_rows, uint32_t* __restrict__ frags,
                                                         RowUnits* __restrict__ units, uint32_t* __restrict__ bins,
                                                         int32_t* __restrict__ listed, int32_t* __restrict__ kept) {
     bk::pdl_wait();
@@ -522,18 +521,17 @@ __global__ void __launch_bounds__(kThreads) turn_kernel(const uint16_t* __restri
 
 template <int kEights>
 __global__ void __launch_bounds__(kThreads, 2)
-screen_kernel(const uint4* __restrict__ codes, const float* __restrict__ scales, const uint2* __restrict__ frags,
-              const RowUnits* __restrict__ units, int n_vocab, float floor, uint32_t* __restrict__ hits,
-              int32_t* __restrict__ listed, uint32_t* __restrict__ bins) {
+screen_kernel(const uint4* __restrict__ codes, const float* __restrict__ scales, const uint2* frags, const RowUnits* units,
+              int n_vocab, float floor, uint32_t* __restrict__ hits, int32_t* __restrict__ listed,
+              uint32_t* __restrict__ bins) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     screen_tile<kEights>(codes, scales, frags, units, n_vocab, floor, (int) (blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5)),
                          hits, listed, bins);
 }
 
-__global__ void __launch_bounds__(kThreads) keep_kernel(const uint32_t* __restrict__ hits, const int32_t* __restrict__ listed,
-                                                        const uint32_t* __restrict__ bins, int32_t* __restrict__ kept,
-                                                        int32_t* __restrict__ ids) {
+__global__ void __launch_bounds__(kThreads) keep_kernel(const uint32_t* hits, const int32_t* listed, const uint32_t* bins,
+                                                        int32_t* __restrict__ kept, int32_t* __restrict__ ids) {
     __shared__ int cut[kRows];
     bk::pdl_wait();
     bk::pdl_launch_dependents();
@@ -545,7 +543,7 @@ __global__ void __launch_bounds__(kThreads) keep_kernel(const uint32_t* __restri
 __global__ void __launch_bounds__(kThreads) score_kernel(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
                                                          const uint8_t* __restrict__ beside, const float* __restrict__ gscale,
                                                          const uint16_t* __restrict__ x, int n_rows, float out_mult, float softcap,
-                                                         float cap_inv, const int32_t* __restrict__ kept, const HeadCandidates to) {
+                                                         float cap_inv, const int32_t* kept, const HeadCandidates to) {
     constexpr int kWarps = kThreads / 32;
     bk::pdl_wait();
     bk::pdl_launch_dependents();

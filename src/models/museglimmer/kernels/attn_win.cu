@@ -108,7 +108,7 @@ struct Ring {
 __global__ void __launch_bounds__(32 * kRowsBlock, 1) attn_win_kernel(WinArgs a) {
     extern __shared__ __align__(16) uint8_t sm[];
     bk::pdl_wait();
-    bk::pdl_launch_dependents();
+    bk::pdl_launch_dependents();   // not before the wait: the merge reads its gate as it starts
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int gi = blockIdx.x, ch = blockIdx.y, h = blockIdx.z, r0 = a.g.r0[gi], rn = a.g.rn[gi];
     const ChunkKeys keys = chunk_keys(a.pos + r0, rn, warp, a.window, kCut, ch);
