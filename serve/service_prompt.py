@@ -180,7 +180,7 @@ class ServicePrompt:
         else:
             marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
             prompt = self.render_prompt(marked, marked_tools, kwargs)
-            prompt, plain = unmark_think_literals(prompt, self.literals) if changed else (prompt, [])
+            prompt, plain = unmark_think_literals(prompt, self.literals, self.literal_lead) if changed else (prompt, [])
             cuts = []
         if not lead:
             return prompt, plain, cuts
