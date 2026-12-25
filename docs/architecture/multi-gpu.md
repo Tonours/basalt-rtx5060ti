@@ -211,11 +211,11 @@ Model-specific peer behaviour worth knowing when extending:
   each card's prompt path in turn. Window products plan by the main card's SM count and later prompt products run the
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag, but for two kinds of prompt: over an `nvfp4` cache a split decodes the global layers' keys to fp16 where
-  one card multiplies their codes as stored, and in an STQ pack the first layer of a later card keeps its attention
-  projections in FP32 where one card keeps BF16. Prompts are read between the windows, not beside them. The drafter stays
-  on the main card: a tap on a later card's layer comes back with the window's rows (or, in a prompt chunk, to the main
-  card's prompt path) and runs there after the main card's own taps, in their order, so the drafts are those of one card
-  too, but for those prompts.
+  one card multiplies their codes as stored, and in an STQ pack the first layer of a later card rounds its input from the
+  normed rows and keeps its attention projections in FP32, where one card rounds it from the residual and keeps BF16.
+  Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a later card's layer
+  comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs there after the main
+  card's own taps, in their order, so the drafts are those of one card too, but for those prompts.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.
@@ -244,7 +244,7 @@ compares: bitwise steps, greedy identity, KLD (mean, worst), top-1; exit 0 only 
 | peer, experts | per expert: its rows on the main card | bitwise rows (a kernel parity test per expert format) |
 | peer, experts, whole model | the same mode with the tier frozen; a single card is not bitwise, its spill runs on the CPU | greedy identical; decode-path KLD against the BF16 base and top-1 the same or better |
 | peer, Inkling | one card (CPU experts) | KLD and top-1 the same or better; a peer's rows equal the main card's for the same experts; every spilled expert copied back: bitwise |
-| split | one card where the model fits at the check's context; otherwise the same split with every part on one GPU (`--diag-gpu-same`) | bitwise: KLD 0, greedy identical |
+| split | one card where the model fits at the check's context; otherwise the same split with every part on one GPU (`--diag-gpu-same`) | bitwise: KLD 0, greedy identical; Muse Glimmer's prompts over an `nvfp4` cache or with an STQ pack: KLD and top-1 the same or better |
 | tensor (reserved) | one card | KLD and top-1 the same or better; not bitwise if partial sums meet with a different rounding |
 
 KLD is [wikitext KLD](../precision/quality.md#wikitext-kld) through the decode path; the preferred quality check is the
