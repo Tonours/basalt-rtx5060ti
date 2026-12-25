@@ -80,8 +80,9 @@ bool has_spec_gate_up_pair(int ng, int nu);
 /// Specialized constant-dimension weight-stationary dispatcher for Muse Glimmer shapes (returns true if handled).
 bool launch_dense_ws_spec(const DenseRowsArgs& a, cudaStream_t st);
 
-/// The kernels of a full window (T = 16) on Muse Glimmer's shapes (returns true if handled). They leave the sums of K's quarters
-/// in a.out, [kRowsParts][n_mat][T][rows]; dense_rows_parts is a launch's count, 1 when they do not take it.
+/// The kernels of a full window (T = 16) on Muse Glimmer's shapes (returns true if handled). They leave the sums of K's quarters,
+/// or of its halves for a pair of matrices, in a.out, [parts][n_mat][T][rows]; dense_rows_parts is a launch's count, 1 when they do
+/// not take it.
 bool launch_dense_rows(const DenseRowsArgs& a, cudaStream_t st);
 int dense_rows_parts(const DenseRowsArgs& a);
 

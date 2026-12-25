@@ -430,7 +430,7 @@ void launch_out(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDe
 void launch_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat* down, uint16_t* act_h, float* y_f32, int T,
                    const StqDecodeScratch& sc, cudaStream_t st) {
     const int parts = launch_gate_up(gate, up, T, sc, st);
-    const auto kernel = parts == 1 ? stq_dense_swiglu_kernel<1> : stq_dense_swiglu_kernel<kRowsParts>;
+    const auto kernel = parts == 1 ? stq_dense_swiglu_kernel<1> : stq_dense_swiglu_kernel<2>;
     bk::launch_pdl(kernel, dim3((unsigned) (((gate.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st, sc.inner_u, gate.svh,
                    up.svh, act_h, y_f32, down ? down->suh : nullptr, reinterpret_cast<__half*>(sc.act_hi), sc.act_inv, (int) gate.rows);
     check_cuda("stq_dense_swiglu");

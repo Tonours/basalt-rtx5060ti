@@ -379,11 +379,11 @@ __device__ __forceinline__ void pack128held(float4 v, uint2 raw_s, __half* __res
 constexpr int kRowsParts = 4;
 __device__ __forceinline__ float add_quarters(float q0, float q1, float q2, float q3) { return (q0 + q1) + (q2 + q3); }
 
-// Four outputs of a product that left its sum (one part) or its quarters' (kRowsParts), `part` floats apart: the loads first, so
-// that several are in flight together, then the sum.
+// Four outputs of a product that left its sum (one part), its halves' (two) or its quarters' (kRowsParts), `part` floats apart: the
+// loads first, so that several are in flight together, then the sum.
 template<int kParts>
 struct Inner4 {
-    static_assert(kParts == 1 || kParts == kRowsParts);
+    static_assert(kParts == 1 || kParts == 2 || kParts == kRowsParts);
     float4 q[kParts];
     __device__ __forceinline__ void load(const float* u, size_t part) {
 #pragma unroll
@@ -391,6 +391,7 @@ struct Inner4 {
     }
     __device__ __forceinline__ float4 sum() const {
         if constexpr (kParts == 1) return q[0];
+        else if constexpr (kParts == 2) return make_float4(q[0].x + q[1].x, q[0].y + q[1].y, q[0].z + q[1].z, q[0].w + q[1].w);
         else
             return make_float4(add_quarters(q[0].x, q[1].x, q[2].x, q[3].x), add_quarters(q[0].y, q[1].y, q[2].y, q[3].y),
                                add_quarters(q[0].z, q[1].z, q[2].z, q[3].z), add_quarters(q[0].w, q[1].w, q[2].w, q[3].w));
