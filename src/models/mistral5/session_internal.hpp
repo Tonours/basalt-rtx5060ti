@@ -465,8 +465,9 @@ private:
     int adapter_ = adapter::Bank::kBase;     // the conversation's (set_adapter)
     bool adapted_ = false;                   // the rows staged last have adapters
     int layer_ = -1;                         // with adapters: the layer the body is in, by its mixer
-    bool head_exact_ = true;                 // false when mx_vhead ran: the exact head runs when the logits are read
+    bool head_exact_ = true;                 // false when the screened verify head ran: exact head runs if logits are read
     bool last_tp_greedy_ = false;            // the head's finish wrote the greedy picks into pick_
+    HeadCandidates cand_;                    // the screened verify head's per-row candidates (in the session's fixed pool)
     void* vhead_scr_[2] = {};                // mx_vhead's scratch per card (zeroed once)
     std::unordered_set<uint32_t> tp_warmed_; // window shapes whose kernels a capture already loaded
     std::unordered_map<uint64_t, uint64_t> graph_lru_;
