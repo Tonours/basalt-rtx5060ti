@@ -331,16 +331,16 @@ def _can_single_pass(items: tuple[tuple[str, str], ...]) -> bool:
     tag_chars = set("".join(tags))
     if any(ch in tag_chars for m in marks for ch in m):
         return False
-    # Check whether any tag is a proper substring of another tag.
-    tag_set = set(tags)
+    # Check whether a tag inside another one comes before it: the pass takes the longer of the two.
+    place = {t: i for i, t in enumerate(tags)}
     lens = sorted({len(t) for t in tags})
-    for t in tags:
+    for i, t in enumerate(tags):
         lt = len(t)
         for l in lens:
             if l >= lt:
                 break
             for p in range(lt - l + 1):
-                if t[p:p + l] in tag_set:
+                if place.get(t[p:p + l], i) < i:
                     return False
     # Check whether a non-empty proper suffix of one tag equals a proper prefix of a different tag.
     prefixes: dict[str, int] = {}
@@ -357,27 +357,6 @@ def _can_single_pass(items: tuple[tuple[str, str], ...]) -> bool:
     return True
 
 
-def _chars_regex(chars: list[str]) -> re.Pattern[str]:
-    """Build a compact character-class regex with contiguous codepoint ranges for single-char marks."""
-    ords = sorted(ord(c) for c in chars)
-    parts: list[str] = []
-    i = 0
-    n = len(ords)
-    while i < n:
-        lo = hi = ords[i]
-        while i + 1 < n and ords[i + 1] == hi + 1:
-            i += 1
-            hi = ords[i]
-        if hi >= lo + 2:
-            parts.append(f"{re.escape(chr(lo))}-{re.escape(chr(hi))}")
-        elif hi == lo + 1:
-            parts.append(re.escape(chr(lo)) + re.escape(chr(hi)))
-        else:
-            parts.append(re.escape(chr(lo)))
-        i += 1
-    return re.compile("[" + "".join(parts) + "]")
-
-
 @functools.lru_cache(maxsize=64)
 def _tag_matcher(items: tuple[tuple[str, str], ...]):
     if not items:
@@ -390,13 +369,17 @@ def _tag_matcher(items: tuple[tuple[str, str], ...]):
 
 @functools.lru_cache(maxsize=64)
 def _unmark_matcher(items: tuple[tuple[str, str], ...]):
-    marks = {v: k for k, v in items}
+    """(each mark's UTF-8 -> its tag, the pattern that finds them in UTF-8 text, whether every mark is outside ASCII)."""
+    marks = {v.encode(): k for k, v in items}
     if not marks:
         return marks, None, False
-    keys = list(marks)
-    if all(len(m) == 1 for m in keys):
-        return marks, _chars_regex(keys), all(ord(m) > 127 for m in keys)
-    return marks, re.compile("|".join(map(re.escape, keys))), all(not m.isascii() for m in keys)
+    leads = {m[:1] for m in marks}
+    if len(leads) == 1 and all(len(m) == 4 and len(m.decode()) == 1 for m in marks):
+        # one first byte: the search skips to it, and `marks` tells a mark from another character that begins so
+        pat = re.compile(re.escape(leads.pop()) + rb"[\x80-\xbf]{3}")
+    else:
+        pat = re.compile(b"|".join(map(re.escape, marks)))
+    return marks, pat, all(not v.isascii() for _, v in items)
 
 
 _LITERAL_MATCHER = _tag_matcher(tuple(LITERAL_TAGS.items()))
@@ -540,26 +523,26 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     return out, _mark_deep_with(tools, tags, pat, prefix, single_pass), True
 
 
-_THINK_MARK_RE = _LITERAL_UNMARK[1]
-
-
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The prompt with marks restored to tag text, and those tags' (start, end) spans to encode as plain text."""
     marks, mark_re, all_non_ascii = _LITERAL_UNMARK if tags is LITERAL_TAGS else _unmark_matcher(tuple(tags.items()))
     if mark_re is None or (all_non_ascii and prompt.isascii()):
         return prompt, []
+    raw = prompt.encode("utf-8", "surrogatepass")
     out, spans, pos, n = [], [], 0, 0
-    for m in mark_re.finditer(prompt):
-        out.append(prompt[pos:m.start()])
-        n += m.start() - pos
-        tag = marks[m.group(0)]
-        out.append(tag)
+    for m in mark_re.finditer(raw):
+        tag = marks.get(m.group(0))
+        if tag is None:
+            continue
+        text = raw[pos:m.start()].decode("utf-8", "surrogatepass")
+        out += (text, tag)
+        n += len(text)
         spans.append((n, n + len(tag)))
         n += len(tag)
         pos = m.end()
     if not spans:
         return prompt, []
-    out.append(prompt[pos:])
+    out.append(raw[pos:].decode("utf-8", "surrogatepass"))
     return "".join(out), spans
 
 
