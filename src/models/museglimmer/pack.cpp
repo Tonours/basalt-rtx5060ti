@@ -111,10 +111,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": meta.gguf_kv's museglimmer geometry is incomplete";
         return false;
     }
-    if (g.hd != kHeadDim || g.n_kv < 1 || g.n_head % g.n_kv || g.n_head > kMaxHeads || g.n_head / g.n_kv > kMaxGroup ||
-        (g.n_head / g.n_kv & (g.n_head / g.n_kv - 1)) || (g.n_head * g.hd) % 256) {
-        err = path + ": a Muse Glimmer attention layout this engine does not run (heads of 128, at most " +
-              std::to_string(kMaxHeads) + " query heads, a power of two up to " + std::to_string(kMaxGroup) + " per key head)";
+    if (g.hd != kHeadDim || g.n_kv < 1 || g.n_head != g.n_kv * kMaxGroup || g.n_head > kMaxHeads) {
+        err = path + ": a Muse Glimmer attention layout this engine does not run (heads of 128, " + std::to_string(kMaxGroup) +
+              " query heads per key head, at most " + std::to_string(kMaxHeads) + ")";
         return false;
     }
     if (kv->get("museglimmer.dflash.block_count")) {   // the drafter (tools/convert/checkpoint_museglimmer_drafter.py)
