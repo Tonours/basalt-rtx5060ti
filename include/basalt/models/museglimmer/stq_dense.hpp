@@ -75,6 +75,7 @@ void stq_dense_prepare_device();
 // ---- Decode kernels (T = 1..64, per-128-block scaled FP16 activations, bit-identical across T and position) ----------
 
 /// y[t * ld_y + r] = (W * x[t])_r for T in 1..64. `x` is [T][m.K] in BF16 (`x_bf16` true) or FP32 (`x_bf16` false).
+/// A null `y` leaves the inner product to a fused consumer.
 void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int T,
                     const StqDecodeScratch& sc, void* stream);
 
@@ -92,7 +93,7 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
 int stq_dense_parts(const StqDenseMat& m, int T);
 
 /// Same as stq_dense_gemm, skipping input Hadamard+scale when sc.act_hi/sc.act_inv were populated by a fused producer.
-/// A null `y` leaves the inner product to a fused consumer (add_norm_stq, ffn_end).
+/// A null `y` leaves the inner product to a fused consumer (add_norm_stq, ffn_end, draft_glue.hpp's).
 void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDecodeScratch& sc,
                             void* stream);
 

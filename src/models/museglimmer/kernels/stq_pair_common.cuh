@@ -333,17 +333,21 @@ __device__ __forceinline__ float4 fwht128warp(float4 v, int lane) {
                        f[2] * 0.08838834764831845f, f[3] * 0.08838834764831845f);
 }
 
-// Warp-level suh multiply + 128-point Hadamard + power-of-two FP16 block scaling (bit-identical to fwht128 + split128_hi).
-__device__ __forceinline__ void pack128warp(float4 v, const uint16_t* __restrict__ suh,
-                                            __half* __restrict__ hi, float* __restrict__ inv,
+// v times four fp16 scales read as `raw`; explicit __fmul_rn keeps the products out of a contraction with what follows.
+__device__ __forceinline__ float4 scaled4(float4 v, uint2 raw) {
+    const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+    const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+    return make_float4(__fmul_rn(v.x, s0.x), __fmul_rn(v.y, s0.y), __fmul_rn(v.z, s1.x), __fmul_rn(v.w, s1.y));
+}
+
+// Warp-level output turn of a product: the 128-point Hadamard of its inner sums times svh (`raw`, the lane's four).
+__device__ __forceinline__ float4 turn128warp(float4 u, uint2 raw, int lane) { return scaled4(fwht128warp(u, lane), raw); }
+
+// Warp-level suh multiply (`raw_s`, the lane's four) + 128-point Hadamard + power-of-two FP16 block scaling (bit-identical to
+// fwht128 + split128_hi).
+__device__ __forceinline__ void pack128held(float4 v, uint2 raw_s, __half* __restrict__ hi, float* __restrict__ inv,
                                             int m, int row, int T, int width, int b, int lane) {
-    const uint2 raw_s = *reinterpret_cast<const uint2*>(suh + b * kHad + 4 * lane);
-    const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&raw_s.x));
-    const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(&raw_s.y));
-    // Explicit __fmul_rn prevents FMA contraction with the first butterfly add/sub, guaranteeing bit-identity.
-    const float4 scaled = make_float4(__fmul_rn(v.x, s0.x), __fmul_rn(v.y, s0.y),
-                                      __fmul_rn(v.z, s1.x), __fmul_rn(v.w, s1.y));
-    const float4 hv = fwht128warp(scaled, lane);
+    const float4 hv = fwht128warp(scaled4(v, raw_s), lane);
     const float mx = fmaxf(fmaxf(fabsf(hv.x), fabsf(hv.y)), fmaxf(fabsf(hv.z), fabsf(hv.w)));
     const float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(mx)));
     const bool live = amax >= 0x1p-100f;
@@ -362,6 +366,12 @@ __device__ __forceinline__ void pack128warp(float4 v, const uint16_t* __restrict
         inv[((size_t) m * (size_t) (width / kHad) + (size_t) b) * (size_t) T + (size_t) row] =
             live ? __uint_as_float((uint32_t) (127 + ex - 3) << 23) : 0.f;
     }
+}
+
+__device__ __forceinline__ void pack128warp(float4 v, const uint16_t* __restrict__ suh,
+                                            __half* __restrict__ hi, float* __restrict__ inv,
+                                            int m, int row, int T, int width, int b, int lane) {
+    pack128held(v, *reinterpret_cast<const uint2*>(suh + b * kHad + 4 * lane), hi, inv, m, row, T, width, b, lane);
 }
 
 // A decode product sums K in quarters and adds them in pairs, in whichever kernel they meet.

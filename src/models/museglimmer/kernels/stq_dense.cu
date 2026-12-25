@@ -466,12 +466,7 @@ void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, 
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) T), dim3(kHad), 0, st, x, x_bf16,
                    m.suh, m.suh, hi, sc.act_inv, (int) m.K, T);
     check_cuda("stq_dense_in");
-    launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
-    {
-        bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (((m.rows / kHad) + 3) / 4), (unsigned) T), dim3(128), 0, st, sc.inner_u,
-                       m.svh, y, (int) m.rows, ld_y, stq_dense_parts(m, T));
-    }
-    check_cuda("stq_dense_out");
+    stq_dense_gemm_prepped(m, y, ld_y, T, sc, stream);
 }
 
 void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, uint16_t* act_h,

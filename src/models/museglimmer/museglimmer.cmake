@@ -9,7 +9,7 @@ add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu sr
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
   src/models/museglimmer/kernels/stq_dense_ws_spec.cu src/models/museglimmer/kernels/stq_dense_rows.cu
-  src/models/museglimmer/kernels/stq_prompt.cu
+  src/models/museglimmer/kernels/stq_prompt.cu src/models/museglimmer/kernels/draft_glue.cu
   src/models/museglimmer/kernels/nvfp4_head_screen.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -87,6 +87,11 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_glue_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_glue_parity COMMAND museglimmer_glue_parity)
   set_tests_properties(museglimmer_glue_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the block drafter's glue between STQ products against the plain kernels: the same bits (GPU, synthetic)
+  add_executable(museglimmer_draft_glue_parity tests/models/museglimmer/draft_glue_parity.cu)
+  target_link_libraries(museglimmer_draft_glue_parity PRIVATE museglimmer_kernels kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_draft_glue_parity COMMAND museglimmer_draft_glue_parity)
+  set_tests_properties(museglimmer_draft_glue_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # an 8-bit pack's embedding rows against a host reference (GPU, synthetic)
   add_executable(museglimmer_mx8_parity tests/models/museglimmer/mx8_parity.cu)
   target_link_libraries(museglimmer_mx8_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
