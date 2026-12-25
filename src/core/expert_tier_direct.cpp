@@ -430,7 +430,7 @@ bool ExpertTier::save_profile(const char* why) const {
         }
     }
     std::string err;
-    if (core::write_expert_profile(s_.expert_profile_save, total_layers, n_expert_, ranked, err)) {
+    if (core::write_expert_profile(s_.expert_profile_save, s_.path, total_layers, n_expert_, ranked, err)) {
         last_profile_save_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         basalt::log::info(s_.area.c_str(), "expert profile saved to %s (%s, %dx%d, %zu pairs, ticks=%llu)",
