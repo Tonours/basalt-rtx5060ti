@@ -493,17 +493,18 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
     const size_t need = (size_t) rows * a.sh.n_head * 4 * 2 * sizeof(float);
     constexpr bool kCanSlab = KF != (int) KvType::F16;
     // Cap staged slabs to 16K keys (16 MiB FP16 K+V for 2 KV heads) so expanded slabs stay L2-resident across waves
-    // when continuation state is provided, while keeping single-pass staging for shorter contexts.
+    // when continuation state is provided, while keeping single-pass staging for shorter contexts. A slab leaves its sums in `out`
+    // for the next one, also where the last writes `next`.
     constexpr int64_t kL2SlabCells = 16384;
     const bool can_l2_slab = kCanSlab && a.sh.window == 0 && cells == a.pos0 + rows && cells > kL2SlabCells &&
-                             p.stage_state != nullptr && p.stage_state_bytes >= need;
+                             p.stage_state != nullptr && p.stage_state_bytes >= need && p.out != nullptr;
     if (can_l2_slab && stage_cells > kL2SlabCells) stage_cells = kL2SlabCells;
     const bool slabbed = half_bytes > p.stage_bytes || (can_l2_slab && cells > stage_cells);
     if (!slabbed) stage_cells = cells;
     else {
         if constexpr (!kCanSlab) return false;
         stage_cells = stage_cells / kKeys * kKeys;
-        if (a.sh.window > 0 || cells != a.pos0 + rows || stage_cells < kKeys || !p.stage_state || p.stage_state_bytes < need)
+        if (a.sh.window > 0 || cells != a.pos0 + rows || stage_cells < kKeys || !p.stage_state || p.stage_state_bytes < need || !p.out)
             return false;
         a.state = static_cast<float*>(p.stage_state);
     }

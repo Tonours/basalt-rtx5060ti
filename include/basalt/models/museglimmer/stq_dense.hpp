@@ -123,7 +123,8 @@ void stq_dense_mlp_prepped(const StqDenseMat& gate, const StqDenseMat& up, const
 void stq_rms_norm_f32(const float* x, const float* w, float eps, int rows, int width, float* out, void* stream);
 
 /// y[t * ld_y + r] = (W * x[t])_r for M in 1..kChunk. Row-invariant across M, chunk splits, and GPU splits.
-/// `x` is [M][m.K] in FP32 (`x_bf16` false) or BF16 (`x_bf16` true).
+/// `x` is [M][m.K] in FP32 (`x_bf16` false) or BF16 (`x_bf16` true). Here and below, `y` stands on 16 bytes and `ld_y` is a
+/// multiple of 4.
 void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
                      const StqPromptScratch& sc, void* stream, StqPromptMode mode = stq_prompt_mode());
 

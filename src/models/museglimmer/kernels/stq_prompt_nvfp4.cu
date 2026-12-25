@@ -324,6 +324,12 @@ void run_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& 
     run_tiles(dn, true, after, M, st);
 }
 
+// A tile stores a token's outputs four at a time.
+void check_out(const float* y, int64_t ld_y) {
+    if (reinterpret_cast<uintptr_t>(y) % 16 != 0 || ld_y % 4 != 0)
+        throw std::invalid_argument("stq_prompt: y not on 16 bytes, or ld_y not a multiple of 4");
+}
+
 }  // namespace
 
 void stq_prompt_nvfp4_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
@@ -332,6 +338,7 @@ void stq_prompt_nvfp4_gemm(const StqDenseMat& m, const void* x, bool x_bf16, flo
         stq_prompt_mxfp8_gemm(m, x, x_bf16, y, ld_y, M, sc, st);
         return;
     }
+    check_out(y, ld_y);
     uint8_t *act = pool_of(sc), *rest = act + planes_bytes(M, m.K);
     const Places at = places(rest, act + (m.K > sc.max_e ? sc.mlp_pool_bytes : sc.attn_pool_bytes), M);
     if (at.bytes < (size_t) M * (size_t) (m.K / 16) * sizeof(uint16_t)) throw std::runtime_error("stq_prompt_nvfp4_gemm: scratch pool too small");
@@ -349,6 +356,7 @@ void stq_prompt_nvfp4_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, norm_w, eps, y, ld_y, M, sc, st);
         return;
     }
+    check_out(y, ld_y);
     RowsStep r;
     r.w = norm_w, r.eps = eps;
     r.suh[0] = gate.suh, r.suh[1] = up.suh, r.act[0] = p.in[0], r.act[1] = p.in[1], r.steps = p.steps;
