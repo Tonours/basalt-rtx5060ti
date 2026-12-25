@@ -17,34 +17,6 @@ namespace {
 
 namespace bk = basalt::kernels;
 
-// The decode policies of stq_dense.cu's twin kernels here: the dynamic policy resolves the rate and decode
-// parameters per matrix (m = 0: w0, m = 1: w1) of a dual launch, the static one ignores m.
-template<int N>
-struct StaticWsPolicy {
-    using LW = StaticPairWin<N>;
-    static constexpr bool kStatic = true;
-    static constexpr int kN = N;
-    static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
-    static __device__ __forceinline__ int rate_n(const DenseRowsArgs&, int) { return N; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
-                                                uint32_t (&af)[4]) {
-        lw.frag(w, af);
-    }
-};
-
-template<int KIND>
-struct DynWsPolicy {
-    using LW = DynPairWin<KIND>;
-    static constexpr bool kStatic = false;
-    static constexpr int kN = 0;
-    static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n); }
-    static __device__ __forceinline__ int rate_n(const DenseRowsArgs& a, int m) { return m == 0 ? a.n : a.n1; }
-    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
-                                                uint32_t (&af)[4]) {
-        lw.frag(w, pp.mult, pp.mask0, pp.mask1, af);
-    }
-};
-
 // ---- WS16 (T = 9..16) / WS32 (T = 17..64 via grid.y = 1 or 2): unified 4-warp 32-row band-pair kernel ---------------
 // Each warp owns one K-slice (b0..b1) and G_MAX * 8 tokens starting at tok0 = blockIdx.y * T_MAX, decoding every weight
 // tile once with no cross-warp barriers inside the K-loop (ws16: 6 blk/SM, 8 KiB SMEM; ws32: 4 blk/SM, 16 KiB SMEM).
@@ -246,27 +218,27 @@ template<class Launcher>
 void dispatch_ws(const DenseRowsArgs& a, dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st) {
     if (a.n_mat == 2 && a.n != a.n1) {
         // Mixed-rate dual: stq_dense_swiglu / stq_dense_mlp keep both rates within one Dyn bucket.
-        if (a.n <= 42 && a.n1 <= 42) Launcher::template run<DynWsPolicy<1>>(grd, blk, blk_per_sm, st, a);
-        else Launcher::template run<DynWsPolicy<2>>(grd, blk, blk_per_sm, st, a);
+        if (a.n <= 42 && a.n1 <= 42) Launcher::template run<DynDecodePolicy<1>>(grd, blk, blk_per_sm, st, a);
+        else Launcher::template run<DynDecodePolicy<2>>(grd, blk, blk_per_sm, st, a);
     } else {
         // Static rates: the hot 40..64 (the -v2 packs' 46..62 among them); every other rate runs dynamic.
         switch (a.n) {
-            case 40: Launcher::template run<StaticWsPolicy<40>>(grd, blk, blk_per_sm, st, a); break;
-            case 42: Launcher::template run<StaticWsPolicy<42>>(grd, blk, blk_per_sm, st, a); break;
-            case 44: Launcher::template run<StaticWsPolicy<44>>(grd, blk, blk_per_sm, st, a); break;
-            case 46: Launcher::template run<StaticWsPolicy<46>>(grd, blk, blk_per_sm, st, a); break;
-            case 48: Launcher::template run<StaticWsPolicy<48>>(grd, blk, blk_per_sm, st, a); break;
-            case 50: Launcher::template run<StaticWsPolicy<50>>(grd, blk, blk_per_sm, st, a); break;
-            case 52: Launcher::template run<StaticWsPolicy<52>>(grd, blk, blk_per_sm, st, a); break;
-            case 54: Launcher::template run<StaticWsPolicy<54>>(grd, blk, blk_per_sm, st, a); break;
-            case 56: Launcher::template run<StaticWsPolicy<56>>(grd, blk, blk_per_sm, st, a); break;
-            case 58: Launcher::template run<StaticWsPolicy<58>>(grd, blk, blk_per_sm, st, a); break;
-            case 60: Launcher::template run<StaticWsPolicy<60>>(grd, blk, blk_per_sm, st, a); break;
-            case 62: Launcher::template run<StaticWsPolicy<62>>(grd, blk, blk_per_sm, st, a); break;
-            case 64: Launcher::template run<StaticWsPolicy<64>>(grd, blk, blk_per_sm, st, a); break;
+            case 40: Launcher::template run<StaticDecodePolicy<40>>(grd, blk, blk_per_sm, st, a); break;
+            case 42: Launcher::template run<StaticDecodePolicy<42>>(grd, blk, blk_per_sm, st, a); break;
+            case 44: Launcher::template run<StaticDecodePolicy<44>>(grd, blk, blk_per_sm, st, a); break;
+            case 46: Launcher::template run<StaticDecodePolicy<46>>(grd, blk, blk_per_sm, st, a); break;
+            case 48: Launcher::template run<StaticDecodePolicy<48>>(grd, blk, blk_per_sm, st, a); break;
+            case 50: Launcher::template run<StaticDecodePolicy<50>>(grd, blk, blk_per_sm, st, a); break;
+            case 52: Launcher::template run<StaticDecodePolicy<52>>(grd, blk, blk_per_sm, st, a); break;
+            case 54: Launcher::template run<StaticDecodePolicy<54>>(grd, blk, blk_per_sm, st, a); break;
+            case 56: Launcher::template run<StaticDecodePolicy<56>>(grd, blk, blk_per_sm, st, a); break;
+            case 58: Launcher::template run<StaticDecodePolicy<58>>(grd, blk, blk_per_sm, st, a); break;
+            case 60: Launcher::template run<StaticDecodePolicy<60>>(grd, blk, blk_per_sm, st, a); break;
+            case 62: Launcher::template run<StaticDecodePolicy<62>>(grd, blk, blk_per_sm, st, a); break;
+            case 64: Launcher::template run<StaticDecodePolicy<64>>(grd, blk, blk_per_sm, st, a); break;
             default:
-                if (a.n <= 42) Launcher::template run<DynWsPolicy<1>>(grd, blk, blk_per_sm, st, a);
-                else Launcher::template run<DynWsPolicy<2>>(grd, blk, blk_per_sm, st, a);
+                if (a.n <= 42) Launcher::template run<DynDecodePolicy<1>>(grd, blk, blk_per_sm, st, a);
+                else Launcher::template run<DynDecodePolicy<2>>(grd, blk, blk_per_sm, st, a);
                 break;
         }
     }

@@ -39,11 +39,6 @@ constexpr int kMxStageBytes = kMxStageCodes + kMxStageScales; // 16896 B
 constexpr int kMxSmemBytes = kMxNS * 2 * kMxStageBytes;       // 67584 B (also holds 128x128 f32 + 2x128 f32 epilogue)
 static_assert(kMxSmemBytes >= 128 * 128 * 4 + 2 * 128 * 4, "epilogue Hadamard staging must fit in K-loop SMEM");
 
-void check_cuda_mx(const char* what) {
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
-}
-
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
@@ -717,8 +712,6 @@ void ensure_mxfp8_smem() {
     if (dev >= 0 && dev < 64) g_mxfp8_smem_mask.fetch_or(1ULL << dev, std::memory_order_release);
 }
 
-size_t align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
-
 void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_codes, uint8_t* w_scales,
                     int row0, int strip_rows, cudaStream_t st) {
     const PairRow pr = pair_row(m0.rate_n);
@@ -747,7 +740,7 @@ void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_cod
             else bk::launch_pdl(stq_dequant_pair1_mxfp8_kernel<DynDqPolicy<2>>, grd, blk, 0, st, a);
             break;
     }
-    check_cuda_mx("stq_dequant_pair1_mxfp8");
+    check_cuda("stq_dequant_pair1_mxfp8");
 }
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -786,13 +779,13 @@ void launch_mx_gemm(const uint8_t* a_codes, const uint8_t* a_scales, const uint8
         bk::launch_pdl(stq_mxfp8_tma_kernel,
                        dim3((unsigned) ((M + kTmBT - 1) / kTmBT), (unsigned) (n_mat * ((strip_rows + kTmBR - 1) / kTmBR))),
                        dim3(kMxThreads), kTmSmem, st, t);
-        check_cuda_mx("stq_mxfp8_tma");
+        check_cuda("stq_mxfp8_tma");
         return;
     }
     const dim3 grd((unsigned) (n_mat * (strip_rows / kMxBR)), (unsigned) ((M + kMxBT - 1) / kMxBT));
     const dim3 blk(kMxThreads);
     bk::launch_pdl(stq_mxfp8_gemm_kernel, grd, blk, kMxSmemBytes, st, a);
-    check_cuda_mx("stq_mxfp8_gemm");
+    check_cuda("stq_mxfp8_gemm");
 }
 
 int max_strip_rows_for(size_t free_bytes, int K, int n_mat, int cap_rows) {
@@ -842,11 +835,11 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
     if (norm_w) {
         bk::launch_pdl(stq_prompt_norm_mxfp8_in_kernel, dim3((unsigned) M), dim3(kNormMxThreads), 0, st,
                        static_cast<const float*>(x), norm_w, eps, gate.suh, up.suh, a_codes, a_scales, K, M);
-        check_cuda_mx("stq_prompt_norm_mxfp8_in");
+        check_cuda("stq_prompt_norm_mxfp8_in");
     } else {
         bk::launch_pdl(stq_prompt_mxfp8_in_kernel, dim3((unsigned) (2 * (K / kHad)), (unsigned) M), dim3(kHad), 0, st,
                        x, x_bf16, gate.suh, up.suh, a_codes, a_scales, K, M, 2);
-        check_cuda_mx("stq_prompt_mxfp8_in_gu");
+        check_cuda("stq_prompt_mxfp8_in_gu");
     }
     const int n_mat = (gate.rate_n == up.rate_n) ? 2 : 1;
     const int strip_max = max_strip_rows_for(w_pool_bytes, K, n_mat, StqPromptScratch::kStripRows);
@@ -871,7 +864,7 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
         }
         bk::launch_pdl(stq_prompt_mxfp8_swiglu_strip_kernel, dim3((unsigned) (strip / kHad), (unsigned) M), dim3(kHad),
                        0, st, g_out, u_out, f0, strip, F, M, y_f32, act_h, down_suh, down_codes, down_scales);
-        check_cuda_mx("stq_prompt_mxfp8_swiglu_strip");
+        check_cuda("stq_prompt_mxfp8_swiglu_strip");
     }
 }
 
@@ -893,7 +886,7 @@ void stq_prompt_mxfp8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, flo
     if (sc.spare_bytes > w_pool_bytes) w_pool = sc.spare, w_pool_bytes = sc.spare_bytes;
     bk::launch_pdl(stq_prompt_mxfp8_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st,
                    x, x_bf16, m.suh, m.suh, a_codes, a_scales, (int) m.K, M, 1);
-    check_cuda_mx("stq_prompt_mxfp8_in");
+    check_cuda("stq_prompt_mxfp8_in");
     run_single_mxfp8_strips(m, a_codes, a_scales, w_pool, w_pool_bytes, y, ld_y, M, st);
 }
 

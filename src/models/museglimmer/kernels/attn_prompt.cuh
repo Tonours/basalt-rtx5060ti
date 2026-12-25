@@ -48,7 +48,7 @@ __device__ __forceinline__ void tma2(unsigned dst, const void* map, int c0, int 
                  : "memory");
 }
 
-// A tensor map as a kernel argument (as fp4_dense.cu: the bytes at the alignment the hardware needs)
+// A tensor map as a kernel argument (as fp4_dense_tile.cuh: the bytes at the alignment the hardware needs)
 struct alignas(64) MapArg {
     unsigned long long w[16];
 };

@@ -1,5 +1,6 @@
-// src/models/museglimmer/kernels/stq_prompt_internal.cuh - internal declarations shared between stq_prompt.cu
-// (FP16->FP32 / FP16->FP16 prompt GEMMs and mode dispatch) and stq_prompt_mxfp8.cu (Blackwell mxf8f6f4 MXFP8 prompt).
+// src/models/museglimmer/kernels/stq_prompt_internal.cuh - internal declarations of the STQ prompt path: stq_prompt.cu
+// (FP16->FP32 / FP16->FP16 GEMMs and mode dispatch), stq_prompt_mxfp8.cu (MXFP8), stq_prompt_nvfp4.cu (NVFP4: the calls and
+// the rows between two products) and stq_prompt_tile.cu (its products); and the launch check of the STQ files.
 #pragma once
 
 #include "basalt/models/museglimmer/stq_dense.hpp"
@@ -7,9 +8,19 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 namespace basalt::models::museglimmer::stq_detail {
+
+/// Throws the CUDA error a launch left.
+inline void check_cuda(const char* what) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+}
+inline size_t align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
 
 /// Configures dynamic shared memory attributes for MXFP8 prompt kernels on the current device (before graph capture).
 void stq_prompt_mxfp8_prepare_device();
@@ -28,10 +39,10 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
                           bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
                           const StqPromptScratch& sc, cudaStream_t st);
 
-/// Single-matrix NVFP4 (W4A4 via fp4_dense TMA) prompt GEMM.
+/// Single-matrix NVFP4 (W4A4) prompt GEMM.
 void stq_prompt_nvfp4_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int M,
                            const StqPromptScratch& sc, cudaStream_t st);
-/// Fused dense STQ prompt MLP using NVFP4 (W4A4 via fp4_dense TMA).
+/// Fused dense STQ prompt MLP using NVFP4 (W4A4).
 void stq_prompt_nvfp4_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x,
                           bool x_bf16, const float* norm_w, float eps, float* y, int64_t ld_y, int M,
                           const StqPromptScratch& sc, cudaStream_t st);

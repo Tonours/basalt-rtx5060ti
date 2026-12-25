@@ -371,11 +371,6 @@ __global__ void stq_prompt_steps_kernel(const StqSteps a, int M) {
     }
 }
 
-void ck_tile(const char* what) {
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
-}
-
 int this_device() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) throw std::runtime_error("museglimmer stq_prompt_tile: device");
@@ -390,12 +385,12 @@ void launch_tile(const TileArgs& a, cudaStream_t st) {
     const int dev = this_device();
     if (!configured[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(stq_prompt_tile_kernel<OUT, BT>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) != cudaSuccess)
-            ck_tile("stq_prompt_tile shared memory");
+            check_cuda("stq_prompt_tile shared memory");
         configured[dev].store(true, std::memory_order_release);
     }
     bk::launch_pdl(stq_prompt_tile_kernel<OUT, BT>, dim3((unsigned) std::min(a.tiles, stq_prompt_tile_blocks())), dim3(kTileThreads<BT>),
                    (size_t) kSmem, st, a);
-    ck_tile("stq_prompt_tile");
+    check_cuda("stq_prompt_tile");
 }
 
 }  // namespace
@@ -472,7 +467,7 @@ void stq_prompt_tile(const StqTileProduct& p, const StqStrip& w, const StqStrip*
 void stq_prompt_steps(const StqSteps& s, int M, cudaStream_t st) {
     constexpr int kWarps = 8;
     bk::launch_pdl(stq_prompt_steps_kernel, dim3((unsigned) (fp4d::padded(M) / kWarps), s.act[1] ? 2 : 1), dim3(32 * kWarps), 0, st, s, M);
-    ck_tile("stq_prompt_steps");
+    check_cuda("stq_prompt_steps");
 }
 
 }  // namespace basalt::models::museglimmer::stq_detail

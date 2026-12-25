@@ -1,5 +1,6 @@
 // src/models/museglimmer/kernels/stq_dense_internal.cuh - internal declarations shared between stq_dense.cu
-// (T = 1..8 decode + input/output/SwiGLU stages) and stq_dense_ws.cu (T = 9..64 weight-stationary decode).
+// (T = 1..8 decode + input/output/SwiGLU stages), stq_dense_ws.cu and stq_dense_ws_spec.cu (T = 9..64 weight-stationary
+// decode) and stq_dense_rows.cu (a full window, T = 16).
 #pragma once
 
 #include "stq_pair_common.cuh"
@@ -56,6 +57,34 @@ struct DenseRowsArgs {
 /// One matrix's PAIR1 decode parameters (a mixed-rate dual's two matrices differ).
 struct PairParams {
     uint32_t mult, mask0, mask1;
+};
+
+// Compile-time vs runtime PAIR1 decoder policies so one stage body serves static (hot rates) and dynamic rates; the
+// dynamic policy resolves the rate and decode parameters per matrix (m = 0: w0, m = 1: w1) of a dual launch.
+template<int N>
+struct StaticDecodePolicy {
+    using LW = StaticPairWin<N>;
+    static constexpr bool kStatic = true;
+    static constexpr int kN = N;
+    static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
+    static __device__ __forceinline__ int rate_n(const DenseRowsArgs&, int) { return N; }
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
+                                                uint32_t (&af)[4]) {
+        lw.frag(w, af);
+    }
+};
+
+template<int KIND>
+struct DynDecodePolicy {
+    using LW = DynPairWin<KIND>;
+    static constexpr bool kStatic = false;
+    static constexpr int kN = 0;
+    static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n); }
+    static __device__ __forceinline__ int rate_n(const DenseRowsArgs& a, int m) { return m == 0 ? a.n : a.n1; }
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
+                                                uint32_t (&af)[4]) {
+        lw.frag(w, pp.mult, pp.mask0, pp.mask1, af);
+    }
 };
 
 /// Launches the T = 9..64 weight-stationary dense STQ decode kernels (implemented in stq_dense_ws.cu).

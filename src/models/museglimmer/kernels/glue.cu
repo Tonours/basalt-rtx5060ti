@@ -46,14 +46,6 @@ __device__ float block_sum(float v) {
     return total;
 }
 
-// 1 / rms of a row of `width` values.
-template <int T = kThreads>
-__device__ float inv_rms(const float* __restrict__ x, int width, float eps) {
-    float ss = 0.f;
-    for (int i = threadIdx.x; i < width; i += T) ss += x[i] * x[i];
-    return 1.0f / sqrtf(block_sum<T>(ss) / (float) width + eps);
-}
-
 __device__ __forceinline__ float e2m1(int c) {
     constexpr float v[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
     return c & 8 ? -v[c & 7] : v[c & 7];
@@ -149,7 +141,7 @@ __global__ void __launch_bounds__(kThreads) embed_mx8_kernel(const uint8_t* __re
 }
 
 // The rows' kernels below hold a thread's values in registers (thread t: values t, t + T, ...), read their weights before
-// the wait and every row value in one pass after it; the sums and products are the plain loops' (inv_rms, block_sum) in
+// the wait and every row value in one pass after it; the sums and products are the plain loops' (block_sum) in
 // their order, so the bits are those of a thread per value walking the row.
 constexpr int kHeld = 32;        // values a thread holds at kThreads: rows up to 8192
 constexpr int kEndHeld = 8;      // at kEndThreads
@@ -254,15 +246,11 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
         if (j < n) o[tid + j * kPackThreads] = __bfloat16_as_ushort(__float2bfloat16_rn(xv[j] * in * nv[j]));
 }
 
-
 // ---- the row kernels between STQ products: a block's kRowWarps warps hold the row's blocks of 128 four values a lane, so that
 // the Hadamard steps on both sides of a norm need no pass through shared memory; what is older than the chain is loaded
 // before the wait, every row value in one pass after it.
 constexpr int kRowWarps = 26, kRowPer = 2;                    // blocks of 128 a warp holds
 constexpr int kRow = kRowWarps * kRowPer * stq_detail::kHad;   // the widest row: the model's
-
-__device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
-__device__ __forceinline__ void store4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
 
 // The blocks of 128 of a row of `width` values that a warp holds: `on` false past the row's end, where the offset stays valid.
 struct RowBlocks {
@@ -454,7 +442,6 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
         }
 }
 
-
 __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int64_t n, float mult, float cap, float* __restrict__ out) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
@@ -541,7 +528,6 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     }
     check("ffn_end");
 }
-
 
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream) {
     if (rows <= 0) return;

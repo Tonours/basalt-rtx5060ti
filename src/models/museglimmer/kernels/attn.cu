@@ -31,12 +31,6 @@ void check(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-
 __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
     return kv.c[kv.at.n > 0 ? bk::seg_of(kv.at, row) : 0];
 }
@@ -191,7 +185,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         float ss = 0.f;
 #pragma unroll
         for (int i = 0; i < D; ++i) ss += x[i] * x[i];
-        const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kHeadDim + p.eps);
+        const float inv = 1.0f / sqrtf(stq_detail::warp_sum(ss) / (float) kHeadDim + p.eps);
         const float f = kind == 0 ? inv * p.q_scale : inv;
 #pragma unroll
         for (int i = 0; i < D; ++i) x[i] *= f;
@@ -227,11 +221,11 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         for (int i = 0; i < D; ++i) amax = fmaxf(amax, fabsf(x[i]));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-        const uint32_t sb = kv4_scale_code(amax);
-        const float sd = kv4_scale_value(sb);
+        const uint32_t sb = kv4_group_scale(amax);
+        const float sd = kv4_e4m3_value(sb);
         uint32_t q[D];
 #pragma unroll
-        for (int i = 0; i < D; ++i) q[i] = kv4_code(fminf(fmaxf(__fdiv_rn(x[i], sd), -6.0f), 6.0f));
+        for (int i = 0; i < D; ++i) q[i] = kv4_e2m1_code(fminf(fmaxf(__fdiv_rn(x[i], sd), -6.0f), 6.0f));
         uint8_t* cell0 = base + (cs ? cell * cs : cell * kv_cell_bytes(KvType::N4, sh.n_kv, kHeadDim));
         *reinterpret_cast<uint16_t*>(cell0 + head * rb + lane * 2) = (uint16_t) (q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
         if ((lane & 3) == 0) cell0[sh.n_kv * rb + head * (kHeadDim / kKvGroup4) + (lane >> 2)] = (uint8_t) sb;

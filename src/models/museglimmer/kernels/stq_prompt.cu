@@ -1,6 +1,6 @@
 // src/models/museglimmer/kernels/stq_prompt.cu - dense STQ-Trellis (PAIR1) prompt path for Muse Glimmer (M = 1..kChunk):
-//   - Default prompt mode Mxfp8All: block-scaled MXFP8 (mxf8f6f4) for both Attention and MLP;
-//     Hybrid (FP16 Attention + MXFP8 MLP) and Fp16 (FP16->FP32 reference) are retained for parity tests.
+//   - Default prompt mode Nvfp4All: W4A4 NVFP4 for both Attention and MLP (stq_prompt_nvfp4.cu); Mxfp8All (block-scaled
+//     MXFP8), Hybrid (FP16 Attention + MXFP8 MLP) and Fp16 (FP16->FP32 reference) are retained for parity tests.
 //   - Fused FP32 RMS norm + gate/up Hadamard-128 + FP16 block scaling (Fp16 path).
 //   - Row-invariant across M, chunk splits, and multi-GPU splits with zero persistent weight dequantization buffer.
 #include "basalt/models/museglimmer/stq_dense.hpp"
@@ -24,11 +24,6 @@ namespace {
 
 namespace bk = basalt::kernels;
 using namespace stq_detail;
-
-void check_cuda(const char* what) {
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
-}
 
 std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Nvfp4All)};
 
@@ -158,7 +153,7 @@ __global__ void __launch_bounds__(kNormThreads) stq_prompt_norm_fp16_in_kernel(
 }
 
 // ---- Stage 2: fused on-the-fly PAIR1 decode + row-invariant FP16 tensor-core GEMM (64 rows x 128 tokens/CTA) ---------
-// ACC_F16 = false: FP16->FP32 exact block accum; ACC_F16 = true: 2x GeForce sm_120 rate FP16->FP16 per-128-K-block
+// ACC_F16 = false: FP16->FP32 exact block accum; ACC_F16 = true: FP16->FP16 (twice the rate) per-128-K-block
 // partial accum folded into FP32 outer accum (overflow-proof because split128_hi_t scales amax <= 64).
 
 struct PromptGemmArgs {

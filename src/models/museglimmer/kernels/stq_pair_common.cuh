@@ -50,10 +50,9 @@ __host__ __device__ constexpr uint32_t pair_mask1_rot3(const PairRow& p) {
 }
 __host__ __device__ constexpr int pair_step_end(int n, int t) { return ((t + 1) * n) >> 4; }
 
-// Returns raw PAIR1 weights scaled by 2^-12 (note: ~17-18% of raw weights are FP16 subnormals, which
-// sm_120 .f16 MMA preserves; CPU FP64 parity tests guard this behavior against future GPU/driver changes).
-// Callers absorb the exact power-of-2 factor 2^12 (4096) into activation packing or dequant scales,
-// eliminating 32 HMUL2 instructions per K-block across every decode and prompt kernel.
+// Returns raw PAIR1 weights scaled by 2^-12: some are FP16 subnormals, which the .f16 MMA preserves (the parity tests
+// compare against an FP64 reference). Callers absorb the exact power-of-2 factor 2^12 (4096) into activation packing or
+// dequant scales, which saves every decode and prompt kernel a multiply per weight pair.
 __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
     const uint32_t h0 = product & mask0;
@@ -82,7 +81,7 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// 2x GeForce sm_120 rate FP16-accumulate MMA (used for per-128-K-block partial sums folded into FP32 outer accum).
+// FP16-accumulate MMA, at twice the rate of the FP32 one: for per-128-K-block partial sums folded into FP32 outer accum.
 __device__ __forceinline__ void mma16816_f16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
         : "+r"(d[0]), "+r"(d[1])
@@ -263,17 +262,15 @@ __device__ __forceinline__ int frag_pos(int i) {
 // layout hi[((m * (n/16) + kt) * T + t) * 16 + frag_pos16] and inv[(m * (n/128) + blk) * T + t] so every warp's
 // 8-token LDG.E.64 reads 2 contiguous 128-byte cache lines instead of 8 scattered rows.
 __device__ __forceinline__ void split128_hi(float v, float* smax, __half* hi, float* inv,
-                                            int m, int t, int T, int n, int blk, unsigned tx,
-                                            bool active = true) {
+                                            int m, int t, int T, int n, int blk, unsigned tx) {
     const int warp = tx >> 5, lane = tx & 31;
-    float mx = active ? fabsf(v) : 0.f;
+    float mx = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     if (lane == 0) smax[warp] = mx;
     __syncthreads();
     const float amax = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
     __syncthreads();
-    if (!active) return;
     const bool live = amax >= 0x1p-100f;
     // Scale amax to <= 2^6 = 64 so a 128-element partial dot product with PAIR1 weights (|w| <= 4) is bounded by
     // 32768 < 65504 (overflow-proof for FP16-accumulate MMA) while retaining 20 binary orders of normal FP16 range.
@@ -317,6 +314,12 @@ __device__ __forceinline__ void split128_hi_t(float v, float* smax, __half* hi, 
     }
 }
 
+// The sum of v over the warp.
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
 
 // Warp-level 128-point Sylvester-Hadamard transform (bit-identical to fwht128):
 // each lane holds 4 contiguous elements [4*lane .. 4*lane+3], zero SMEM, zero __syncthreads().
@@ -335,6 +338,10 @@ __device__ __forceinline__ float4 fwht128warp(float4 v, int lane) {
     return make_float4(f[0] * 0.08838834764831845f, f[1] * 0.08838834764831845f,
                        f[2] * 0.08838834764831845f, f[3] * 0.08838834764831845f);
 }
+
+// A lane's four values of a row.
+__device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ __forceinline__ void store4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
 
 // A lane's four fp16 scales (suh, svh) as they are stored.
 __device__ __forceinline__ uint2 load_half4(const uint16_t* p) { return *reinterpret_cast<const uint2*>(p); }

@@ -1,4 +1,4 @@
-// src/models/museglimmer/kernels/stq_prompt_nvfp4.cu - Blackwell sm_120 NVFP4 (W4A4 mxf4nvf4.m16n8k64) prompt path
+// src/models/museglimmer/kernels/stq_prompt_nvfp4.cu - NVFP4 (W4A4 mxf4nvf4.m16n8k64) prompt path
 // for Muse Glimmer dense STQ-Trellis (PAIR1) projections:
 //   - on-the-fly PAIR1 -> NVFP4_PLANES strip dequantization, by itself or beside the product before (stq_prompt_tile.cu)
 //   - the rows between two products: the residual's step, the norms, the next input's turn and its E2M1 codes
@@ -26,13 +26,6 @@ namespace {
 
 namespace bk = basalt::kernels;
 namespace nvfp4p = basalt::kernels::nvfp4p;
-
-void check_cuda_nv4(const char* what) {
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
-}
-
-size_t align256_nv4(size_t n) { return (n + 255u) & ~(size_t) 255u; }
 
 __device__ __forceinline__ float4 load_act4(const void* x, bool x_bf16, size_t idx4) {
     if (x_bf16) {
@@ -145,7 +138,7 @@ void launch_strip(const StqStrip& w, cudaStream_t st) {
     const DequantNv4Args a = strip_args(w);
     const int units = a.strip_rows / 32 * (a.K / 64), blocks = std::max(1, std::min(units / 4, 12 * stq_prompt_tile_blocks()));
     bk::launch_pdl(stq_prompt_strip_kernel, dim3((unsigned) blocks), dim3(128), 0, st, a);
-    check_cuda_nv4("stq_prompt_strip");
+    check_cuda("stq_prompt_strip");
 }
 
 // From this many rows a product lasts long enough for its spare warps to decode the strip after it.
@@ -228,7 +221,7 @@ Out held_rows(const StqPromptScratch& sc, int M, int64_t E) {
     return {nullptr, E, reinterpret_cast<uint16_t*>(sc.spare), reinterpret_cast<float*>(sc.spare + (size_t) M * (size_t) E * sizeof(uint16_t))};
 }
 uint8_t* pool_of(const StqPromptScratch& sc) { return reinterpret_cast<uint8_t*>(sc.hi_in); }
-size_t planes_bytes(int M, int64_t K) { return align256_nv4(fp4d::act_bytes(M, K)); }
+size_t planes_bytes(int M, int64_t K) { return align256(fp4d::act_bytes(M, K)); }
 
 // The feed-forward step's pool: gate's and up's inputs, down's, codes' steps, the places.
 struct MlpPlan {
@@ -238,7 +231,7 @@ struct MlpPlan {
     int rows = 0;    // of a gate and up strip
     int first = 0;   // the place of the first strip, from which down's last one lies in the second
 };
-size_t steps_bytes(int M, int64_t E, int64_t F) { return align256_nv4((size_t) M * (size_t) std::max(F, 2 * E) / 16 * sizeof(uint16_t)); }
+size_t steps_bytes(int M, int64_t E, int64_t F) { return align256((size_t) M * (size_t) std::max(F, 2 * E) / 16 * sizeof(uint16_t)); }
 MlpPlan mlp_plan(const StqDenseMat& gate, const StqDenseMat& down, int M, const StqPromptScratch& sc) {
     MlpPlan p;
     const size_t a_in = planes_bytes(M, gate.K), a_dn = planes_bytes(M, down.K);
@@ -302,7 +295,7 @@ void run_rows(void* x, bool x_bf16, const RowsStep& r, int64_t K, int M, const S
     else if (r.add.size() == 2) bk::launch_pdl(stq_prompt_rows_kernel<2, 0>, grd, dim3(128), 0, st, a);
     else if (mats == 2) bk::launch_pdl(stq_prompt_rows_kernel<0, 2>, grd, dim3(128), 0, st, a);
     else bk::launch_pdl(stq_prompt_rows_kernel<0, 1>, grd, dim3(128), 0, st, a);
-    check_cuda_nv4("stq_prompt_rows");
+    check_cuda("stq_prompt_rows");
     if (mats) stq_prompt_steps(s, M, st);
 }
 

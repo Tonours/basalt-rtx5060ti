@@ -31,9 +31,6 @@ void need(bool ok, const char* what) {
 }
 unsigned blocks_of(int64_t n, int64_t a_block) { return (unsigned) ((n + a_block - 1) / a_block); }
 
-__device__ __forceinline__ float4 at4(const float* p) { return *reinterpret_cast<const float4*>(p); }
-__device__ __forceinline__ uint2 at2(const uint16_t* p) { return *reinterpret_cast<const uint2*>(p); }
-__device__ __forceinline__ void to4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
 __device__ __forceinline__ float4 mul4(float4 a, float4 b) {
     return make_float4(__fmul_rn(a.x, b.x), __fmul_rn(a.y, b.y), __fmul_rn(a.z, b.z), __fmul_rn(a.w, b.w));
 }
@@ -75,15 +72,15 @@ __global__ void __launch_bounds__(32 * (kGroupRows + 1)) draft_residual_kernel(D
     const bool sub = a.y.u != nullptr, held = t >= 0 && t < rows, own = held && warp > 0;
     float4 b0{}, b1{}, w{};
     uint2 sy{}, sn[Next];
-    if (sub) b0 = at4(a.conv.base + c), b1 = at4(a.conv.base + a.E + c), sy = at2(a.y.svh + c);
-    if (a.w) w = at4(a.w + c);
+    if (sub) b0 = load4(a.conv.base + c), b1 = load4(a.conv.base + a.E + c), sy = load_half4(a.y.svh + c);
+    if (a.w) w = load4(a.w + c);
 #pragma unroll
-    for (int m = 0; m < Next; ++m) sn[m] = a.w && m < a.next.n ? at2(a.next.suh[m] + c) : make_uint2(0, 0);
+    for (int m = 0; m < Next; ++m) sn[m] = a.w && m < a.next.n ? load_half4(a.next.suh[m] + c) : make_uint2(0, 0);
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int64_t i = t * a.E + c;
     float4 x{};
-    if (own) x = at4(a.x + i);
+    if (own) x = load4(a.x + i);
     if (sub) {
         float d0 = 0.f, d1 = 0.f;
         if (own) {
@@ -91,11 +88,11 @@ __global__ void __launch_bounds__(32 * (kGroupRows + 1)) draft_residual_kernel(D
             d0 = d[0], d1 = d[a.E / a.conv.group];
         }
         const float4 y = held ? turn128warp(inner4(a.y.u + i, (size_t) a.y.T * a.E, a.y.parts), sy, lane) : make_float4(0.f, 0.f, 0.f, 0.f);
-        to4(ys[warp] + 4 * lane, y);
+        store4(ys[warp] + 4 * lane, y);
         __syncthreads();
         if (!own) return;
-        x = add4(x, conv2(b0, d0, y, b1, d1, at4(ys[warp - 1] + 4 * lane), t > bk::seg_first(segs, t)));
-        to4(a.out + i, x);
+        x = add4(x, conv2(b0, d0, y, b1, d1, load4(ys[warp - 1] + 4 * lane), t > bk::seg_first(segs, t)));
+        store4(a.out + i, x);
     }
     if (!own || !a.w) return;
     const float s = warp_sum(__fmaf_rn(x.w, x.w, __fmaf_rn(x.z, x.z, __fmaf_rn(x.y, x.y, __fmul_rn(x.x, x.x)))));
@@ -123,12 +120,12 @@ __global__ void __launch_bounds__(32 * kRowWarps) draft_pre_conv_kernel(DraftPre
     for (int j = 0; j < kHeldBlocks; ++j) {
         if (warp + j * kRowWarps >= nb) continue;
         const int c = off + j * kRowWarps * kHad;
-        b0[j] = at4(a.conv.base + c), b1[j] = at4(a.conv.base + a.E + c), w[j] = at4(a.w + c);
-        s0[j] = at2(a.next.suh[0] + c);
-        if (a.next.n > 1) s1[j] = at2(a.next.suh[1] + c);
+        b0[j] = load4(a.conv.base + c), b1[j] = load4(a.conv.base + a.E + c), w[j] = load4(a.w + c);
+        s0[j] = load_half4(a.next.suh[0] + c);
+        if (a.next.n > 1) s1[j] = load_half4(a.next.suh[1] + c);
     }
     uint2 sd{};
-    if (proj) sd = at2(a.d.svh + off);
+    if (proj) sd = load_half4(a.d.svh + off);
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const bool two = t > bk::seg_first(segs, t);
@@ -137,8 +134,8 @@ __global__ void __launch_bounds__(32 * kRowWarps) draft_pre_conv_kernel(DraftPre
     for (int j = 0; j < kHeldBlocks; ++j) {
         if (warp + j * kRowWarps >= nb) continue;
         const float* x = a.x + t * a.E + off + j * kRowWarps * kHad;
-        x0[j] = at4(x);
-        if (two) x1[j] = at4(x - a.E);
+        x0[j] = load4(x);
+        if (two) x1[j] = load4(x - a.E);
     }
     float q0 = 0.f, q1 = 0.f;
     if (tid < nb) {
@@ -152,10 +149,10 @@ __global__ void __launch_bounds__(32 * kRowWarps) draft_pre_conv_kernel(DraftPre
         q0 = warp_sum(q0), q1 = warp_sum(q1);
         if (lane == 0) part[0][warp] = q0, part[1][warp] = q1;
     }
-    to4(dr + off, y);
+    store4(dr + off, y);
     __syncthreads();
     const float in0 = inv_rms(part[0], a.E, a.eps), in1 = two ? inv_rms(part[1], a.E, a.eps) : 0.f;
-    if (proj) to4(a.conv.dyn + t * a.conv.ld + off, mul4(y, in0));
+    if (proj) store4(a.conv.dyn + t * a.conv.ld + off, mul4(y, in0));
 #pragma unroll
     for (int j = 0; j < kHeldBlocks; ++j) {
         const int b = warp + j * kRowWarps;
@@ -197,8 +194,8 @@ __global__ void __launch_bounds__(32 * kHeadWarps) draft_heads_kernel(DraftHeads
     const int off = j * kHad + 4 * lane;
     uint2 sy{};
     float4 nw{};
-    if (live) sy = at2(a.y.svh + off);
-    if (live && !is_v) nw = at4((is_q ? a.q_norm : a.k_norm) + 4 * lane);
+    if (live) sy = load_half4(a.y.svh + off);
+    if (live && !is_v) nw = load4((is_q ? a.q_norm : a.k_norm) + 4 * lane);
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int k = bk::seg_of(r.segs, t);
@@ -235,7 +232,7 @@ __global__ void __launch_bounds__(32 * kHeadWarps) draft_heads_kernel(DraftHeads
         return __fmaf_rn(v, cs, low ? -m : m);
     };
     y = make_float4(turned(y.x, p.x, 0), turned(y.y, p.y, 1), turned(y.z, p.z, 2), turned(y.w, p.w, 3));
-    if (is_q) to4(a.q_out + ((int64_t) t * a.n_head + j) * kHad + 4 * lane, y);
+    if (is_q) store4(a.q_out + ((int64_t) t * a.n_head + j) * kHad + 4 * lane, y);
     else *reinterpret_cast<uint2*>(r.k[k] + (cell * a.n_kv + (j - a.n_head)) * kHad + 4 * lane) = halves4(y);
 }
 
@@ -263,7 +260,7 @@ __global__ void __launch_bounds__(32 * kHeadWarps) draft_merge_kernel(const floa
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.y, h = (int) blockIdx.x * kHeadWarps + warp;
     const bool live = h < n_head;
     uint2 sn{};
-    if (live) sn = at2(next.suh[0] + h * kHad + 4 * lane);
+    if (live) sn = load_half4(next.suh[0] + h * kHad + 4 * lane);
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     if (!live) return;
@@ -304,15 +301,15 @@ __global__ void __launch_bounds__(128) stq_turn_kernel(StqInner a, int64_t off, 
     const int lane = threadIdx.x & 31, t = blockIdx.y;
     const int64_t i = ((int64_t) blockIdx.x * 4 + (threadIdx.x >> 5)) * kHad + 4 * lane;
     uint2 s{};
-    if (i < n) s = at2(a.svh + off + i);
+    if (i < n) s = load_half4(a.svh + off + i);
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     if (i >= n) return;
     float* out = y + t * ld + i;
     float4 was{};
-    if (add) was = at4(out);
+    if (add) was = load4(out);
     const float4 v = turn128warp(inner4(a.u + t * a.rows + off + i, (size_t) a.T * a.rows, a.parts), s, lane);
-    to4(out, add ? add4(was, v) : v);
+    store4(out, add ? add4(was, v) : v);
 }
 
 void need_next(const StqNext& n, int rows, const char* what) {

@@ -27,8 +27,9 @@
 //     rounds, each over the logits after the previous pick.
 // `sampled_tail_warp` and `sampled_tail_pair` run top_p / min_p / temperature / draw with the same arithmetic.
 // A list longer than 64 (top_k 0 = the whole vocabulary, or top_k > 64) takes the WIDE PATH: each row's penalised
-// logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,
-// the same arithmetic over the sorted list.
+// logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then the terms, scan, search and out
+// kernels of sampler_wide.cuh, the same arithmetic over the sorted list.
+// Rows known at a few tokens only (`sample_lists`) take `sampler_lists_kernel`, one block a row.
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/diag.hpp"
 #include "philox.cuh"
