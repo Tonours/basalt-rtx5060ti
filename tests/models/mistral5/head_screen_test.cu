@@ -95,7 +95,7 @@ double cpu_ref_dot(const uint8_t* mxfp8_row, const uint8_t* xq_col, int K) {
 int run_geom(int K, int V, int rows, bool bench) {
     std::printf("Testing mx_head_screen K=%d V=%d rows=%d...\n", K, V, rows);
     std::mt19937 rng(42 + K + V);
-    std::normal_distribution<float> nd(0.f, 0.06f);
+    std::normal_distribution<float> nd(0.f, 0.06f * std::sqrt(3072.f / (float) K));
     std::vector<float> h_w((size_t) V * K);
     for (float& v : h_w) v = nd(rng);
     // Add shared mean shift (tests centering).
