@@ -37,7 +37,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
                            x_->head_scr != nullptr && vhead_x_ != nullptr;
     const bool use_vgreedy = use_vhead && vhead_greedy;
     claim();
-    tree_head_ = false;
+    tree_head_ = false, head_rows_ = 0;   // the last window's head is gone
     stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);

@@ -192,6 +192,18 @@ void check_trees(model::ModelSession* const* ss, int vocab, const std::string& n
         std::printf("  %s: %d tree windows, %d kept a branch, %d rows asked\n", who.c_str(), b.trees, b.branched, asked);
     }
     check(tree[0].trees > 0 && tree[1].trees > 0 && tree[0].branched + tree[1].branched > 0, name + ": trees and branches were verified");
+    for (Talk& t : tree) {   // a read without a head after a window whose kept rows are not its first ones
+        for (int n = t.branched, i = 0; i < 16 && t.branched == n; ++i) t.window(true, false);
+        std::vector<float> row((size_t) vocab), lp(kernels::kLogprobStride);
+        const bool held = t.s.copy_logits(1, row.data()).ok();
+        model::PrefillRequest r;
+        r.tokens = t.ids.data(), r.n_tokens = 4, r.pos = 0;
+        need(t.s.prefill_chunk(r), "read a short prompt");
+        int32_t token = 0;
+        check(held && !t.s.copy_logits(1, row.data()).ok() && !t.s.row_logprobs(1, 1, &token, 1, lp.data()).ok() &&
+                  !t.s.resample_row(1, nullptr, nullptr, token).ok(),
+              name + ": a short prompt leaves no row of the last tree to ask for");
+    }
 }
 
 }  // namespace
