@@ -50,6 +50,27 @@ class _Generation(Extension):
         return caller()
 
 
+class _Sandbox(ImmutableSandboxedEnvironment):
+    """The sandbox, keeping its verdict on the attributes of the types a template walks: its checks read an object's type
+    and the attribute's name, and a conversation repeats a handful of pairs in every message."""
+
+    KEPT = frozenset((dict, list, tuple, str, int, float, bool, type(None), jinja2.runtime.Macro,
+                      jinja2.runtime.LoopContext, jinja2.utils.Namespace))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.verdicts: dict[tuple[type, str], bool] = {}
+
+    def is_safe_attribute(self, obj, attr, value):
+        kind = type(obj)
+        if kind not in self.KEPT:
+            return super().is_safe_attribute(obj, attr, value)
+        safe = self.verdicts.get((kind, attr))
+        if safe is None:
+            safe = self.verdicts[kind, attr] = super().is_safe_attribute(obj, attr, value)
+        return safe
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the Jinja settings of transformers' apply_chat_template."""
 
@@ -64,8 +85,7 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                            extensions=["jinja2.ext.loopcontrols", _Generation])
+        env = _Sandbox(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _Generation])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = source
