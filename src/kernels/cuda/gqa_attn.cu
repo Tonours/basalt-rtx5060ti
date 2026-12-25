@@ -168,7 +168,7 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     const int64_t lo = std::max<int64_t>(min_pos, pos0 - window + 1);
     r.base = (int) (lo / CHUNK);
     const int used = (int) ((hi + CHUNK - 1) / CHUNK) - r.base;
-    const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
+    const int n_chunks = window_chunks(scratch_cells);
     if (used > n_chunks) {
         basalt::log::error("basalt", "gqa_window_attn: the window passes its scratch");
         std::exit(1);
@@ -177,6 +177,8 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     else launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8);
 }
 
+int gqa_window_splits(int64_t scratch_cells, bool wide) { return window_splits(window_chunks(scratch_cells), wide); }
+
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,
                           float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
@@ -184,7 +186,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         basalt::log::error("basalt", "gqa_window_attn_segs: invalid arguments");
         std::exit(1);
     }
-    const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
+    const int n_chunks = window_chunks(scratch_cells);
     DecSegs d;
     d.n = n_seg;
     for (int k = 0; k < n_seg; ++k) {

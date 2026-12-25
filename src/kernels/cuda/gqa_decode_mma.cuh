@@ -593,7 +593,7 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
                  const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
     check_prior("gqa decode attention");
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
-    const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
+    const int gx = window_splits(n_chunks, wide);
     int tiles_max = 0;
     for (int k = 0; k < segs.n; ++k)
         tiles_max = std::max(tiles_max, ((segs.row0[k + 1] - segs.row0[k]) * (n_head / n_kv) + 15) / 16);
@@ -630,6 +630,7 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
         else run(decode_mma_kernel<HD, false, false, 1, DecSegs>);
     }
     check("gqa decode attention");
+    if (!out && !gated16) return;
     launch_pdl(decode_merge_kernel<HD, DecSegs>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
                (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
     check("gqa decode attention/merge");

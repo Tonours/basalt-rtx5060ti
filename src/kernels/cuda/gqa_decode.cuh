@@ -142,6 +142,9 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
 
 // the splits a row's chunks go to: from the capacity's chunks alone
 int decode_splits(int64_t n_chunks) { return (int) std::max<int64_t>(1, std::min<int64_t>(kDecSplits, n_chunks)); }
+// a window call's chunks from its scratch's cells (one more: a window starts inside one), and its splits from them
+int window_chunks(int64_t scratch_cells) { return (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1; }
+int window_splits(int n_chunks, bool wide) { return decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks); }
 
 }  // namespace
 }  // namespace basalt::kernels
