@@ -66,7 +66,8 @@ Rounding the attention's projections too moves the rows after the prompt three t
 channels (272 bytes per position and layer against 512); `fp8` unit-scale E4M3; `nvfp4` stores the 13 global layers as Meta
 publishes the cache (E2M1 codes, an E4M3 scale per 16 channels, 144 bytes) and keeps the window layers' rings fp16.
 Decode multiplies those keys as they are stored: a query, times a power of two, is held as the sum of three NVFP4 rows, each
-the rounding of what the rows before it leave. The values are decoded to fp16 exactly.
+the rounding of what the rows before it leave. The values are decoded to fp16 exactly. A prompt chunk on one card takes two
+such rows a query, and rounds the values and the softmax's weights to E4M3.
 Eight prompts as above, against A16:
 
 | `--kv` | mean KLD | top-1 |

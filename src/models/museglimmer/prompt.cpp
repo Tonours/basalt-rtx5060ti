@@ -470,6 +470,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
+        // a global layer's NVFP4 cache on the card whose values fit the two idle projection outputs: asked for the whole chunk of
+        // the grid the rows are in, so every cut of it takes the same path
+        const int64_t chunk_end = (pos0 + rows + kChunk - 1) / kChunk * kChunk;
+        p.coded = p.kv_type == KvType::N4 && !s.window && !m.layer_host_vmm(l) && !m.cut().split() &&
+                  prompt_value_bytes(chunk_end, s.hd) <= stage_bytes_;
         attn_prep(p, rows, st);
         if (kv_only && l + 1 == g.n_layers) {
             bool need_tap = false;
@@ -482,7 +487,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
-        a.out = att_;
+        a.out = att_, a.coded = p.coded;
         const bool stage_host = m.layer_host_vmm(l) && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {
@@ -501,7 +506,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             prefetched_l = -1;
         }
         const SplitStage stage = split_stage(m.pack(), m.cut(), l0, a.kv_type);
-        const bool need_stage = (stage_host && !used_prefetch) ||
+        const bool need_stage = a.coded || (stage_host && !used_prefetch) ||
                                 (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= 128 && pos0 + rows >= 4096);
         a.host_vmm = stage_host && !used_prefetch;
         if (need_stage) {

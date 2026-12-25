@@ -4,7 +4,8 @@
 //    E2M1 codes to nearest with ties to the even code, no tensor scale);
 //  - the decode attention over an NVFP4 cache against the same cache held as fp16 (the decoded values are exact in fp16), whose
 //    scores take the fp32 queries where the NVFP4 cache's take their terms; a window's rows together or alone, bit for bit;
-//  - the prompt attention over an NVFP4 cache against a double reference over the decoded values.
+//  - the prompt attention over an NVFP4 cache against a double reference over the decoded values: through fp16, and on the codes
+//    as they are stored (AttnPrompt::coded), whose rows keep their bits in any cut of the chunk and any layout of the cells.
 // Exits 77 without a GPU.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -250,7 +251,8 @@ void decode(int rows, int pos0) {
 
 // The prompt attention against a double reference over the decoded values.
 void prompt_reference(int64_t pos0, int rows, const std::vector<float>& q, const std::vector<float>& gate,
-                      const std::vector<float>& kd, const std::vector<float>& vd, const std::vector<float>& out, const char* label) {
+                      const std::vector<float>& kd, const std::vector<float>& vd, const std::vector<float>& out, const char* label,
+                      double rel_most = 2e-3, double max_most = 2e-2) {
     double max_err = 0, max_rel = 0, ref_at_max_rel = 0, sum_sq = 0, ref_sq = 0;
     std::vector<double> s;
     for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
@@ -284,7 +286,7 @@ void prompt_reference(int64_t pos0, int rows, const std::vector<float>& q, const
     const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
     std::printf("  prompt pos0 %lld rows %d: max abs error %.3g, max rel %.3g (ref %.3g), relative rms %.3g\n",
                 (long long) pos0, rows, max_err, max_rel, ref_at_max_rel, rel);
-    check(rel < 2e-3 && max_err < 2e-2, label);
+    check(rel < rel_most && max_err < max_most, label);
 }
 
 void prompt(int64_t pos0, int rows) {
@@ -319,6 +321,88 @@ void prompt(int64_t pos0, int rows) {
     for (void* t : {(void*) dq, (void*) dg, (void*) dout, (void*) d4k, (void*) d4v}) cudaFree(t);
 }
 
+// The prompt attention on the stored codes: attn_prep's rows after cells of the format, the queries as fp32 for the fp16 kernel
+// and as terms for the coded one, both against the double reference over the cells; then the coded rows' bits with the chunk cut
+// in two, and over cells side by side in place of a layer's among others.
+void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
+    const int64_t keys = pos0 + rows, cb = mg::kv_cell_bytes(mg::KvType::N4, KV, HD), stride = cb * 26;
+    std::mt19937 g(501 + (unsigned) pos0);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint8_t> k4((size_t) (keys * stride), 0xA5), v4(k4.size(), 0x5A);
+    std::vector<float> x((size_t) KV * HD);
+    const auto fill = [&](std::vector<uint8_t>& cells, int64_t c, bool even) {   // values of uneven size
+        for (size_t i = 0; i < x.size(); ++i) x[i] = nd(g) * (even || i % 48 >= 16 ? 1.f : 0.05f);
+        quantize_cell(x.data(), &cells[(size_t) (c * stride)]);
+    };
+    for (int64_t c = 0; c < pos0; ++c) fill(k4, c, true), fill(v4, c, false);
+    std::vector<float> q((size_t) rows * H * HD), k((size_t) rows * KV * HD), v(k.size()), gate(q.size());
+    for (std::vector<float>* t : {&q, &k, &v, &gate})
+        for (float& y : *t) y = nd(g);
+    std::vector<int32_t> pos(rows);
+    for (int r = 0; r < rows; ++r) pos[r] = (int32_t) (pos0 + r);
+    float *dq = up(q), *dk = up(k), *dv = up(v), *dg = up(gate), *q32 = nullptr, *q4 = nullptr, *out = nullptr;
+    int32_t* dp = up(pos);
+    uint8_t *ck4 = up(k4), *cv4 = up(v4);
+    for (float** t : {&q32, &q4, &out}) ck(cudaMalloc(t, q.size() * 4));
+    std::vector<float> lo(mg::rope_lo_floats(HD)), hi(mg::rope_hi_floats(HD, keys));
+    mg::rope_tables(HD, HD / 2, 5e5, keys, lo.data(), hi.data());
+    float *dlo = up(lo), *dhi = up(hi);
+    mg::Prep p;
+    p.q = dq, p.k = dk, p.v = dv, p.ldq = H * HD, p.ldk = p.ldv = KV * HD, p.pos = dp, p.rope = {dlo, dhi};
+    p.q_scale = 3.87f / std::sqrt((float) HD);
+    p.sh.n_head = H, p.sh.n_kv = KV, p.sh.rot = HD / 2, p.sh.window = 0, p.kv_type = mg::KvType::N4;
+    p.kv.c[0].k = ck4, p.kv.c[0].v = cv4, p.kv.c[0].cap = keys, p.kv.c[0].cs = p.kv.c[0].vcs = stride;
+    p.q_out = q32;
+    mg::attn_prep(p, rows, nullptr);
+    p.q_out = q4, p.coded = true;
+    mg::attn_prep(p, rows, nullptr);
+    ck(cudaDeviceSynchronize());
+    k4 = down(ck4, k4.size()), v4 = down(cv4, v4.size());
+    std::vector<float> kd((size_t) (keys * KV * HD)), vd(kd.size());
+    std::vector<uint8_t> kp((size_t) (keys * cb)), vp(kp.size());
+    for (int64_t c = 0; c < keys; ++c) {
+        std::copy_n(&k4[(size_t) (c * stride)], cb, &kp[(size_t) (c * cb)]), std::copy_n(&v4[(size_t) (c * stride)], cb, &vp[(size_t) (c * cb)]);
+        dequantize_cell(&kp[(size_t) (c * cb)], &kd[(size_t) (c * KV * HD)]), dequantize_cell(&vp[(size_t) (c * cb)], &vd[(size_t) (c * KV * HD)]);
+    }
+    mg::AttnPrompt a;
+    a.q = q32, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = out, a.sh = p.sh, a.kv_type = p.kv_type, a.kv = p.kv.c[0];
+    const std::vector<float> ref = down(q32, q.size());
+    char what[128];
+    const auto run = [&](const mg::AttnPrompt& at, int from, int n) {
+        mg::AttnPrompt b = at;
+        const size_t row = (size_t) from * H * HD;
+        b.q += row, b.gate += row, b.out += row, b.pos0 += from;
+        mg::attn_prompt(b, n, nullptr);
+    };
+    run(a, 0, rows);
+    std::snprintf(what, sizeof what, "prompt NVFP4 through fp16 against the double reference: %d rows at %lld", rows, (long long) pos0);
+    prompt_reference(pos0, rows, ref, gate, kd, vd, down(out, q.size()), what);
+    a.q = q4, a.coded = true, a.stage_bytes = mg::prompt_value_bytes(keys, HD);
+    ck(cudaMalloc(&a.stage_k, a.stage_bytes)), ck(cudaMalloc(&a.stage_v, a.stage_bytes));
+    run(a, 0, rows);
+    const std::vector<float> whole = down(out, q.size());
+    std::snprintf(what, sizeof what, "prompt NVFP4 on its codes against the double reference: %d rows at %lld", rows, (long long) pos0);
+    prompt_reference(pos0, rows, ref, gate, kd, vd, whole, what, 4e-2, 0.25);
+    const auto same = [&] {
+        const std::vector<float> now = down(out, q.size());
+        return std::memcmp(now.data(), whole.data(), whole.size() * sizeof(float)) == 0;
+    };
+    bool cut_ok = true;
+    for (const int cut : cuts) {
+        ck(cudaMemset(out, 0, q.size() * 4));
+        run(a, 0, cut), run(a, cut, rows - cut);
+        cut_ok &= same();
+    }
+    check(cut_ok, "prompt NVFP4 on its codes: a row's bits in any cut of the chunk");
+    uint8_t *pk = up(kp), *pv = up(vp);
+    a.kv.k = pk, a.kv.v = pv, a.kv.cs = a.kv.vcs = 0;
+    ck(cudaMemset(out, 0, q.size() * 4));
+    run(a, 0, rows);
+    check(same(), "prompt NVFP4 on its codes: the same bits over cells side by side");
+    for (void* t : {(void*) dq, (void*) dk, (void*) dv, (void*) dg, (void*) q32, (void*) q4, (void*) out, (void*) dp, (void*) ck4, (void*) cv4,
+                    (void*) dlo, (void*) dhi, a.stage_k, a.stage_v, (void*) pk, (void*) pv})
+        cudaFree(t);
+}
 
 // ---- prompt attention matches inline conversion bit for bit, including short prompts and strided caches
 enum class Stage { Expanded, Inline, HostRaw, HostStrided };
@@ -537,6 +621,10 @@ int main(int argc, char** argv) {
     prompt(0, 200);
     prompt(2048, 300);
     prompt(3000, 777);
+    prompt_coded(0, 200, {1, 63, 64, 65, 199});
+    prompt_coded(37, 5, {1, 3});
+    prompt_coded(2048, 300, {27, 64, 150});
+    prompt_coded(4001, 777, {1, 95, 640, 776});
     struct Case { mg::KvType kt; const char* label; };
     for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
         prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided", Stage::Expanded);

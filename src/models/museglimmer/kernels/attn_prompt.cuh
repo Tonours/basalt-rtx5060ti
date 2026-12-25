@@ -1,0 +1,128 @@
+// src/models/museglimmer/kernels/attn_prompt.cuh - what the prompt attentions (attn_prompt.cu, attn_prompt_fp4.cu) share: the
+// blocks a chunk's positions are cut into, and the tiles of keys and values as tensor copies (cp.async.bulk.tensor) counted
+// on mbarriers, their tensor maps kernel arguments. Inlines, no kernel.
+#pragma once
+
+#include "attn_frag.cuh"
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+
+namespace basalt::models::museglimmer {
+
+/// attn_prompt of AttnPrompt::coded (attn_prompt_fp4.cu).
+void attn_prompt_fp4(const AttnPrompt& p, int rows, cudaStream_t st);
+
+__device__ __forceinline__ void bar_init(uint64_t* b, unsigned n) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(smem_u32(b)), "r"(n));
+}
+__device__ __forceinline__ void bar_expect(uint64_t* b, unsigned bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void bar_arrive(uint64_t* b) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(smem_u32(b)) : "memory");
+}
+__device__ __forceinline__ void bar_wait(uint64_t* b, unsigned parity) {
+    asm volatile(
+        "{\n .reg .pred p;\n W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W;\n}\n" ::"r"(smem_u32(b)),
+        "r"(parity)
+        : "memory");
+}
+// a box of the map at (c0, c1, c2) into shared memory, its bytes counted on b
+__device__ __forceinline__ void tma3(unsigned dst, const void* map, int c0, int c1, int c2, uint64_t* b) {
+    asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
+                 " [%0], [%1, {%2, %3, %4}], [%5];\n" ::"r"(dst),
+                 "l"(map), "r"(c0), "r"(c1), "r"(c2), "r"(smem_u32(b))
+                 : "memory");
+}
+__device__ __forceinline__ void tma2(unsigned dst, const void* map, int c0, int c1, uint64_t* b) {
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
+                 " [%0], [%1, {%2, %3}], [%4];\n" ::"r"(dst),
+                 "l"(map), "r"(c0), "r"(c1), "r"(smem_u32(b))
+                 : "memory");
+}
+
+// A tensor map as a kernel argument (as fp4_dense.cu: the bytes at the alignment the hardware needs)
+struct alignas(64) MapArg {
+    unsigned long long w[16];
+};
+static_assert(sizeof(MapArg) == sizeof(CUtensorMap), "a map argument is the map's size");
+
+using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
+                              const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
+                              CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
+inline EncodeFn encode_fn() {
+    static const EncodeFn f = [] {
+        void* q = nullptr;
+        cudaDriverEntryPointQueryResult r{};
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
+            r != cudaDriverEntryPointSuccess) {
+            cudaGetLastError();
+            return (EncodeFn) nullptr;
+        }
+        return reinterpret_cast<EncodeFn>(q);
+    }();
+    return f;
+}
+
+// Elements past the map's last cell come in as zeros.
+inline MapArg encode(CUtensorMapDataType type, int rank, const void* base, const cuuint64_t* dim, const cuuint64_t* stride,
+                     const cuuint32_t* box, CUtensorMapSwizzle swz) {
+    const EncodeFn f = encode_fn();
+    if (f == nullptr) throw std::runtime_error("museglimmer attn_prompt: cuTensorMapEncodeTiled is unavailable");
+    const cuuint32_t es[3] = {1, 1, 1};
+    CUtensorMap m;
+    if (f(&m, type, (cuuint32_t) rank, const_cast<void*>(base), dim, stride, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, swz,
+          CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+        throw std::runtime_error("museglimmer attn_prompt: a cache's tensor map failed");
+    MapArg d;
+    std::memcpy(&d, &m, sizeof d);
+    return d;
+}
+
+// The blocks of a chunk, grouped by key/value head: the first `big` take `per` positions each from the chunk's end down, the rest
+// `small` positions each from row `split` down.
+struct Blocks {
+    int big = 0, small = 0, split = 0;
+};
+struct Run {
+    int h, first, last;   // a block's key/value head and rows
+};
+__device__ __forceinline__ Run run_of(const Blocks& k, int b, int n_kv, int rows, int per) {
+    const bool big = b < k.big;
+    int h, j;
+    if (big) {
+        const int big_per_h = k.big / n_kv;
+        h = b / big_per_h;
+        j = b - h * big_per_h;
+    } else {
+        const int small_per_h = (k.split + k.small - 1) / k.small;
+        const int rem = b - k.big;
+        h = rem / small_per_h;
+        j = rem - h * small_per_h;
+    }
+    const int top = big ? rows : k.split, n = big ? per : k.small;
+    return {h, max(0, top - (j + 1) * n), top - 1 - j * n};
+}
+// Full blocks while they fill whole waves of the card's SMs (one block an SM), then the remaining positions in at most one wave
+// of smaller blocks, so the last wave's positions spread over every SM (a warp alone on its scheduler runs faster than two
+// sharing one). Every row's arithmetic is the same in any block. Returns their count.
+inline int cut_blocks(Blocks& k, int rows, int n_kv, int per) {
+    int dev = 0, sms = 1;   // the card it runs on (a split's cards differ)
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const int full = n_kv * ((rows + per - 1) / per);
+    k.big = full / sms * sms / n_kv * n_kv;   // whole waves, whole kv heads
+    const int covered = std::min(rows, k.big / n_kv * per);
+    k.split = rows - covered;
+    if (k.split == 0) return k.big;
+    k.small = std::min(per, (k.split * n_kv + sms - 1) / sms);
+    return k.big + n_kv * ((k.split + k.small - 1) / k.small);
+}
+
+}  // namespace basalt::models::museglimmer
