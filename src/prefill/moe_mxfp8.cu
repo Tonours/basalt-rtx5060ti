@@ -609,11 +609,13 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         }
     } else if (a.mx_codes) {
         // A warp's 32 columns of a row are one MXFP8 block, spread over the 4 lanes of its group (8 values each):
-        // the block's amax over those lanes, then each lane's codes, and lane 0 of the group the scale (the same
-        // codes and scale as relu2 followed by quantize_tokens).
+        // the block's amax over those lanes, then each lane's codes transposed across the 4-lane group into one
+        // coalesced 8B (uint2) store per lane (bit-exact with relu2 followed by quantize_tokens).
         const float cap = a.relu2_cap;
+        const bool cap16 = (cap == 16.0f);
         const int64_t F = (int64_t) a.row_tiles * kBR;
         const int blk = rb * (kBR / 32) + warp_n;
+        const bool aligned8 = (reinterpret_cast<uintptr_t>(a.mx_codes) & 7u) == 0u;
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
 
@@ -630,21 +632,43 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 for (int r = 0; r < 4; ++r)
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
-                        const float c = fmaxf(cap * tanhf(acc[mt][r][2 * h + e] / cap), 0.0f);
-                        v[2 * r + e] = c * c;
-                        amax = fmaxf(amax, v[2 * r + e]);
+                        const float x = acc[mt][r][2 * h + e];
+                        const float c = fmaxf(cap * tanhf(cap16 ? (x * 0.0625f) : (x / cap)), 0.0f);
+                        const float sq = c * c;
+                        v[2 * r + e] = sq;
+                        amax = fmaxf(amax, sq);
                     }
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                if (!row_live) continue;
                 float inv;
                 const uint8_t sb = block_scale(amax, inv);
-                const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
-                uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
+                unsigned pp[4];
 #pragma unroll
                 for (int r = 0; r < 4; ++r)
-                    *reinterpret_cast<uint16_t*>(row + r * 8) = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                    pp[r] = (unsigned) (uint16_t) __nv_cvt_float2_to_fp8x2(
                         make_float2(v[2 * r] * inv, v[2 * r + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+                // Transpose 4 lanes x 4 uint16_t pairs -> 1 coalesced 8B (uint2) store per lane (32B sector).
+                const unsigned odd_q = (unsigned) (tig & 1);
+                const unsigned y01 = __shfl_xor_sync(0xffffffffu, odd_q ? pp[0] : pp[1], 1);
+                const unsigned r01 = odd_q ? (y01 | (pp[1] << 16)) : (pp[0] | (y01 << 16));
+                const unsigned y23 = __shfl_xor_sync(0xffffffffu, odd_q ? pp[2] : pp[3], 1);
+                const unsigned r23 = odd_q ? (y23 | (pp[3] << 16)) : (pp[2] | (y23 << 16));
+                const bool hi_q = (tig & 2) != 0;
+                const unsigned got = __shfl_xor_sync(0xffffffffu, hi_q ? r01 : r23, 2);
+                const uint2 packed = hi_q ? make_uint2(got, r23) : make_uint2(r01, got);
+                if (!row_live) continue;
+                const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
+                uint8_t* blk_ptr = a.mx_codes + out_row * F + rb * kBR + warp_n * 32;
+                if (aligned8) {
+                    *reinterpret_cast<uint2*>(blk_ptr + tig * 8) = packed;
+                } else {
+                    uint8_t* row = blk_ptr + 2 * tig;
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        row[r * 8] = (uint8_t) (pp[r] & 0xffu);
+                        row[r * 8 + 1] = (uint8_t) ((pp[r] >> 8) & 0xffu);
+                    }
+                }
                 if (tig == 0) a.mx_scales[out_row * (F >> 5) + blk] = sb;
             }
         }
