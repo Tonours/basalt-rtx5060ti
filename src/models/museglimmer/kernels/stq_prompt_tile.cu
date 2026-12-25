@@ -6,6 +6,7 @@
 // the accumulators.  A consumer warp holds 128 weight rows, one Hadamard block of the output, of 32 tokens: the output turn,
 // the SwiGLU and the next product's input turn need no other warp.  One warp produces; the others of its groups have no part in
 // the product and decode rows of the strip after this one, more of them in a tile of half the tokens.
+#include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
 #include "stq_prompt_strip.cuh"
 
@@ -388,24 +389,12 @@ void launch_tile(const TileArgs& a, cudaStream_t st) {
             check_cuda("stq_prompt_tile shared memory");
         configured[dev].store(true, std::memory_order_release);
     }
-    bk::launch_pdl(stq_prompt_tile_kernel<OUT, BT>, dim3((unsigned) std::min(a.tiles, stq_prompt_tile_blocks())), dim3(kTileThreads<BT>),
+    bk::launch_pdl(stq_prompt_tile_kernel<OUT, BT>, dim3((unsigned) std::min(a.tiles, current_device_sm_count())), dim3(kTileThreads<BT>),
                    (size_t) kSmem, st, a);
     check_cuda("stq_prompt_tile");
 }
 
 }  // namespace
-
-int stq_prompt_tile_blocks() {   // one an SM
-    static std::atomic<int> known[64];
-    const int dev = this_device();
-    int n = known[dev].load(std::memory_order_relaxed);
-    if (n == 0) {
-        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0)
-            throw std::runtime_error("museglimmer stq_prompt_tile: device attribute");
-        known[dev].store(n, std::memory_order_relaxed);
-    }
-    return n;
-}
 
 int stq_prompt_tile_tokens(int M) { return M <= kBT ? kBT / 2 : kBT; }
 

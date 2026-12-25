@@ -93,9 +93,8 @@ struct StqTileProduct {
     uint16_t* steps = nullptr;       ///< Down: and their steps [M][cols / 16], for stq_prompt_steps
     int cols = 0;                    ///< Rows: the matrix's rows; Down: the next product's columns
 };
-/// Blocks of a tile product that run at once on the current device, and the tokens of a tile where M rows are multiplied (half a tile
-/// in a short call, whose products take less time than the decoding beside them).
-int stq_prompt_tile_blocks();
+/// The tokens of a tile where M rows are multiplied: half a tile in a short call, whose products take less time than the decoding
+/// beside them.
 int stq_prompt_tile_tokens(int M);
 /// The strip `w` times M rows; `next` (optional): a strip decoded meanwhile, elsewhere than anything the product reads.
 void stq_prompt_tile(const StqTileProduct& p, const StqStrip& w, const StqStrip* next, int M, cudaStream_t st);

@@ -3,6 +3,7 @@
 //   - on-the-fly PAIR1 -> NVFP4_PLANES strip dequantization, by itself or beside the product before (stq_prompt_tile.cu)
 //   - the rows between two products: the residual's step, the norms, the next input's turn and its E2M1 codes
 //   - Row-invariant across M and chunk splits, without a persistent copy of the converted weights
+#include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
 #include "stq_prompt_strip.cuh"
 
@@ -136,7 +137,7 @@ __global__ void __launch_bounds__(128, 8) stq_prompt_strip_kernel(const DequantN
 // A strip decoded before its product: every block of the card at once, a dozen an SM.
 void launch_strip(const StqStrip& w, cudaStream_t st) {
     const DequantNv4Args a = strip_args(w);
-    const int units = a.strip_rows / 32 * (a.K / 64), blocks = std::max(1, std::min(units / 4, 12 * stq_prompt_tile_blocks()));
+    const int units = a.strip_rows / 32 * (a.K / 64), blocks = std::max(1, std::min(units / 4, 12 * current_device_sm_count()));
     bk::launch_pdl(stq_prompt_strip_kernel, dim3((unsigned) blocks), dim3(128), 0, st, a);
     check_cuda("stq_prompt_strip");
 }
@@ -161,7 +162,7 @@ Places places(uint8_t* from, const uint8_t* end, int M, size_t most = ~(size_t) 
 // to kWeights.
 int strip_rows_of(const StqDenseMat& m, int M, size_t place_bytes, int64_t most = INT32_MAX) {
     constexpr int64_t kWeights = 512 * 6656;
-    const int all = (int) m.rows / kHad, near = (int) (kWeights / (m.K * kHad)), blocks = stq_prompt_tile_blocks();
+    const int all = (int) m.rows / kHad, near = (int) (kWeights / (m.K * kHad)), blocks = current_device_sm_count();
     const int bt = stq_prompt_tile_tokens(M), tok = (M + bt - 1) / bt, fit = (int) std::min({(int64_t) all, most / kHad, (int64_t) (place_bytes / nvfp4p::bytes(kHad, m.K))});
     const auto rounds = [&](int r) { return all / r * ((r * tok + blocks - 1) / blocks) + (all % r * tok + blocks - 1) / blocks; };
     int best = std::min(fit, 1);
