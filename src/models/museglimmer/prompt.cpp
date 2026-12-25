@@ -526,35 +526,33 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         attn_prompt(a, rows, st);
         if (used_prefetch) start_prefetch(next_global(l + 1));
         if (fused) {
+            const StqDenseMat gate = dense_of(w.stq_gate), up = dense_of(w.stq_up), down = dense_of(w.stq_down);
             StqPromptResidual res_o{};
             res_o.x = x_;
             res_o.post_w = w.post_attn;
             res_o.post_eps = g.post_eps;
             res_o.next_w = w.ffn_norm;
             res_o.next_eps = g.rms_eps;
-            res_o.next_suh0 = w.stq_gate.suh();
-            res_o.next_suh1 = w.stq_up.suh();
+            res_o.next_gate = &gate, res_o.next_up = &up, res_o.next_down = &down;
             stq_prompt_gemm_residual(dense_of(w.stq_o), att_, res_o, rows, stq_, st);
 
-            const bool next_in_range = (l + 1 < l1);
-            const bool next_fused = next_in_range && layer_fuses(l + 1);
-            const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
+            const bool next_fused = l + 1 < l1 && layer_fuses(l + 1);
             StqPromptResidual res_mlp{};
+            StqDenseMat qgkv;
             res_mlp.x = x_;
             res_mlp.post_w = w.post_ffw;
             res_mlp.post_eps = g.post_eps;
+            res_mlp.held_w = w.post_attn;
+            res_mlp.held_eps = g.post_eps;
             if (next_fused) {
+                qgkv = dense_of(m.layer(l + 1).stq_qgkv);
                 res_mlp.next_w = m.layer(l + 1).attn_norm;
                 res_mlp.next_eps = g.rms_eps;
-                res_mlp.next_suh0 = m.layer(l + 1).stq_qgkv.suh();
-            } else if (next_stq) {
-                res_mlp.next_w = m.layer(l + 1).attn_norm;
-                res_mlp.next_eps = g.rms_eps;
-                res_mlp.next_xn = tmp_;
+                res_mlp.next_qgkv = &qgkv;
             }
-            stq_prompt_mlp_residual(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), res_mlp, rows, stq_, st);
+            stq_prompt_mlp_residual(gate, up, down, res_mlp, rows, stq_, st);
             prepped = next_fused;
-            if (l + 1 < g.n_layers && !next_fused && !next_stq) attn_input(l + 1);
+            if (l + 1 < g.n_layers && !next_fused) attn_input(l + 1);
         } else {
             if (mx8) {
                 mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);

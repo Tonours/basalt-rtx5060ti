@@ -1,8 +1,8 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
 add_library(museglimmer_stq_mxfp8 STATIC src/models/museglimmer/kernels/stq_prompt_mxfp8.cu
-  src/models/museglimmer/kernels/stq_prompt_nvfp4.cu)
+  src/models/museglimmer/kernels/stq_prompt_nvfp4.cu src/models/museglimmer/kernels/stq_prompt_tile.cu)
 set_target_properties(museglimmer_stq_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # block-scaled mxf8f6f4/nvfp4 mma
-target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(museglimmer_stq_mxfp8 PUBLIC prefill_fp4 ${_gpu_runtime_target})
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
   src/models/museglimmer/kernels/attn_fp4.cu src/models/museglimmer/kernels/attn_win.cu
@@ -113,8 +113,9 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_stq_dense_parity PRIVATE museglimmer_kernels kernels kernels_cpu window_gemm ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_stq_dense_parity COMMAND museglimmer_stq_dense_parity)
   set_tests_properties(museglimmer_stq_dense_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-  # dense STQ_PAIR1 prompt kernels: all 21 rates, all 5 geometries, M & chunk-split bit-identity, stripped MLP (GPU, synthetic)
+  # dense STQ_PAIR1 prompt kernels: all 21 rates, all 5 geometries, M & chunk-split bit-identity, stripped MLP, a layer (GPU, synthetic)
   add_executable(museglimmer_stq_prompt_parity tests/models/museglimmer/stq_prompt_parity.cu)
+  target_include_directories(museglimmer_stq_prompt_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(museglimmer_stq_prompt_parity PRIVATE museglimmer_kernels kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_stq_prompt_parity COMMAND museglimmer_stq_prompt_parity)
   set_tests_properties(museglimmer_stq_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)

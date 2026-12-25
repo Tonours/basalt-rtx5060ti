@@ -41,8 +41,10 @@ struct StqPromptScratch {
     int64_t max_f = 0;
     size_t attn_pool_bytes = 0;    ///< contiguous bytes available at hi_in during single-matrix attention calls
     size_t mlp_pool_bytes = 0;     ///< contiguous bytes available at hi_in during MLP (gate+up+down) calls
-    uint8_t* spare = nullptr;      ///< memory dead during single-matrix attention calls, for wider weight strips
+    uint8_t* spare = nullptr;      ///< memory dead during single-matrix attention calls, for wider weight strips, and from a fused
+                                   ///< layer's attention output product to its end, for that product's rows
     size_t spare_bytes = 0;
+    const uint8_t* ahead = nullptr;   ///< the matrix (its trellis) whose first strip a fused NVFP4 call left decoded for the next one
 };
 
 /// Prompt precision mode for dense STQ-Trellis projections (decode T = 1..64 is always FP16).
@@ -140,30 +142,32 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
                          const float* norm_w, float eps, float* y, int64_t ld_y, int M, const StqPromptScratch& sc,
                          void* stream);
 
+/// The step of the residual behind a product of a fused layer, x += RMSNorm(product) * post_w, and the inputs of the products after it.
+/// x is written once a layer: stq_prompt_gemm_residual holds its product back in the scratch's spare memory, stq_prompt_mlp_residual adds both.
 struct StqPromptResidual {
-    float* x = nullptr;                ///< residual stream [M][E] FP32 (updated in-place)
+    float* x = nullptr;                ///< residual stream [M][E] FP32 (updated in-place by stq_prompt_mlp_residual)
     const float* post_w = nullptr;     ///< post-projection RMSNorm weight [E]
     float post_eps = 0.0f;
-    const float* next_w = nullptr;     ///< optional next RMSNorm weight [E]
+    const float* held_w = nullptr;     ///< stq_prompt_mlp_residual: the same of the product held back
+    float held_eps = 0.0f;
+    const float* next_w = nullptr;     ///< the next input's RMSNorm weight [E]
     float next_eps = 0.0f;
-    const uint16_t* next_suh0 = nullptr;  ///< optional next STQ suh[0] (prep NVFP4 into sc.hi_in)
-    const uint16_t* next_suh1 = nullptr;  ///< optional next STQ suh[1] (for fused gate+up)
-    float* next_xn = nullptr;          ///< optional FP32 normed output when next_suh0 is null
+    const StqDenseMat *next_gate = nullptr, *next_up = nullptr, *next_down = nullptr;   ///< stq_prompt_gemm_residual: the MLP after it
+    const StqDenseMat* next_qgkv = nullptr;   ///< stq_prompt_mlp_residual: the next layer's matrix, if that one fuses
 };
 
 bool stq_prompt_fuses(const StqDenseMat& qgkv, const StqDenseMat& o, const StqDenseMat& gate,
                       const StqDenseMat& up, const StqDenseMat& down, int M, const StqPromptScratch& sc);
 
 void stq_prompt_prep_in(const StqDenseMat& m, const float* x, const float* norm_w, float eps, int M,
-                        const StqPromptScratch& sc, void* stream);
+                        StqPromptScratch& sc, void* stream);
 
-void stq_prompt_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int M,
-                             const StqPromptScratch& sc, void* stream);
+void stq_prompt_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int M, StqPromptScratch& sc, void* stream);
 
 void stq_prompt_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
-                              const StqPromptScratch& sc, void* stream);
+                              StqPromptScratch& sc, void* stream);
 
 void stq_prompt_mlp_residual(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,
-                             const StqPromptResidual& res, int M, const StqPromptScratch& sc, void* stream);
+                             const StqPromptResidual& res, int M, StqPromptScratch& sc, void* stream);
 
 }  // namespace basalt::models::museglimmer

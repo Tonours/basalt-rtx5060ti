@@ -89,9 +89,10 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **STQ packs (`PAIR1`):** decode windows (`T = 1..64`) decode trellis weights on the fly against FP16 activations using
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run W4A4 (`mxf4nvf4`, FP32 accumulation, the
-  trellis values rounded to NVFP4 a strip of rows at a time) with row-invariant chunk splits and alias STQ activation scratch
-  onto dead attention buffers. A drafter in STQ runs its products on the decode kernels, one kernel between two of them turning
-  what the first left and writing the input of the second; over a prompt's rows its products run in block-scaled MXFP8.
+  trellis values rounded to NVFP4 a strip of rows at a time, beside the product of the strip before) with row-invariant chunk
+  splits and alias STQ activation scratch onto dead attention buffers. A drafter in STQ runs its products on the decode
+  kernels, one kernel between two of them turning what the first left and writing the input of the second; over a prompt's rows
+  its products run in block-scaled MXFP8.
 
 ## Memory
 

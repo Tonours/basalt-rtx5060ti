@@ -648,22 +648,22 @@ bool stq_prompt_fuses(const StqDenseMat& qgkv, const StqDenseMat& o, const StqDe
 }
 
 void stq_prompt_prep_in(const StqDenseMat& m, const float* x, const float* norm_w, float eps, int M,
-                        const StqPromptScratch& sc, void* stream) {
+                        StqPromptScratch& sc, void* stream) {
     stq_prompt_nvfp4_prep_in(m, x, norm_w, eps, M, sc, static_cast<cudaStream_t>(stream));
 }
 
 void stq_prompt_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int M,
-                             const StqPromptScratch& sc, void* stream) {
+                             StqPromptScratch& sc, void* stream) {
     stq_prompt_nvfp4_gemm_prepped(m, y, ld_y, M, sc, static_cast<cudaStream_t>(stream));
 }
 
 void stq_prompt_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
-                              const StqPromptScratch& sc, void* stream) {
+                              StqPromptScratch& sc, void* stream) {
     stq_prompt_nvfp4_gemm_residual(m, x, res, M, sc, static_cast<cudaStream_t>(stream));
 }
 
 void stq_prompt_mlp_residual(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,
-                             const StqPromptResidual& res, int M, const StqPromptScratch& sc, void* stream) {
+                             const StqPromptResidual& res, int M, StqPromptScratch& sc, void* stream) {
     stq_prompt_nvfp4_mlp_residual(gate, up, down, res, M, sc, static_cast<cudaStream_t>(stream));
 }
 
