@@ -7,6 +7,9 @@ import sys
 import unittest
 from pathlib import Path
 
+from jinja2.exceptions import SecurityError
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
@@ -243,6 +246,36 @@ class MalformedInputValidation(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+
+class TemplateSandbox(unittest.TestCase):
+    """The chat template's sandbox refuses what Jinja's own does, the first time as the next."""
+
+    def test_the_verdicts_are_jinjas(self):
+        class Mine(dict):
+            pass
+
+        def function():
+            yield 1
+
+        kept, plain = ChatTemplate("").template.environment, ImmutableSandboxedEnvironment()
+        module = kept.from_string("{% macro m() %}{% endmacro %}{% set ns = namespace(a=1) %}").module
+        objects = [{}, {"a": 1}, Mine(a=1), [], [1], (1,), {1}, "x", 1, 1.5, True, None, module.m, module.ns, dict, len, function,
+                   function(), "x".format]
+        for _ in range(2):
+            for obj in objects:
+                for attr in dir(obj):
+                    value = getattr(obj, attr, None)
+                    self.assertEqual(kept.is_safe_attribute(obj, attr, value), plain.is_safe_attribute(obj, attr, value),
+                                     (type(obj), attr))
+
+    def test_a_refused_attribute_stays_refused(self):
+        for source in ("{{ messages.append(m) }}", "{{ m.update({}) }}", "{{ m.content.__class__.__mro__ }}"):
+            template = ChatTemplate("{% for m in messages %}" + source + "{% endfor %}")
+            for _ in range(2):
+                with self.assertRaises(SecurityError):
+                    template.render([{"role": "user", "content": "hi"}] * 2)
 
 
 if __name__ == "__main__":
