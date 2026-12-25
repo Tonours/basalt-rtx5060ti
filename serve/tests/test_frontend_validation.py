@@ -270,6 +270,22 @@ class TemplateSandbox(unittest.TestCase):
                     self.assertEqual(kept.is_safe_attribute(obj, attr, value), plain.is_safe_attribute(obj, attr, value),
                                      (type(obj), attr))
 
+    def test_macros_are_called_as_jinja_calls_them(self):
+        kept, plain = ChatTemplate("").template.environment, ImmutableSandboxedEnvironment()
+        for source in (
+                "{% macro m(a, b=2) %}{{ a }}{{ b }}{% endmacro %}{{ m(1) }} {{ m(1, 3) }} {{ m(b=4, a=5) }} {{ m() }}",
+                "{% macro m(context, obj) %}{{ context }}{{ obj }}{% endmacro %}{{ m(context=1, obj=2) }}",
+                "{% macro m() %}{{ varargs }}{{ kwargs }}{% endmacro %}"
+                "{% for x in [1, 2] %}{{ m(x, loop.index, y=x) }}{% endfor %}",
+                "{% macro m() %}<{{ caller() }}>{% endmacro %}"
+                "{% for x in [1, 2] %}{% call m() %}{{ x }}{% endcall %}{% endfor %}",
+                "{% macro n(x) %}{{ x }}{% endmacro %}{% macro m(x) %}{{ n(x) }}!{% endmacro %}{{ 'ab' | join(m(3)) }}"):
+            self.assertEqual(kept.from_string(source).render(), plain.from_string(source).render(), source)
+        for source in ("{% macro m(a) %}{% endmacro %}{{ m(1, 2) }}", "{% macro m(a) %}{% endmacro %}{{ m(b=2) }}"):
+            for env in (kept, plain):
+                with self.assertRaises(TypeError):
+                    env.from_string(source).render()
+
     def test_a_refused_attribute_stays_refused(self):
         for source in ("{{ messages.append(m) }}", "{{ m.update({}) }}", "{{ m.content.__class__.__mro__ }}"):
             template = ChatTemplate("{% for m in messages %}" + source + "{% endfor %}")

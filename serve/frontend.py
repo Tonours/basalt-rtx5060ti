@@ -52,7 +52,8 @@ class _Generation(Extension):
 
 class _Sandbox(ImmutableSandboxedEnvironment):
     """The sandbox, keeping its verdict on the attributes of the types a template walks: its checks read an object's type
-    and the attribute's name, and a conversation repeats a handful of pairs in every message."""
+    and the attribute's name, and a conversation repeats a handful of pairs in every message. A template's macros are
+    called straight."""
 
     KEPT = frozenset((dict, list, tuple, str, int, float, bool, type(None), jinja2.runtime.Macro,
                       jinja2.runtime.LoopContext, jinja2.utils.Namespace))
@@ -69,6 +70,14 @@ class _Sandbox(ImmutableSandboxedEnvironment):
         if safe is None:
             safe = self.verdicts[kind, attr] = super().is_safe_attribute(obj, attr, value)
         return safe
+
+    def call(self, context, obj, /, *args, **kwargs):
+        if type(obj) is not jinja2.runtime.Macro:
+            return super().call(context, obj, *args, **kwargs)
+        # the template's own: the lookups Jinja makes at every call end here for all of them
+        kwargs.pop("_block_vars", None)
+        kwargs.pop("_loop_vars", None)
+        return obj(context.eval_ctx, *args, **kwargs)
 
 
 class ChatTemplate:
