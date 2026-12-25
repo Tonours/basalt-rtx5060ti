@@ -63,10 +63,12 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     // drafter buffers take one pass at a time
     Shared& sh = *sh_;
     DraftScratch& d = sh.draft;
-    const cudaStream_t s = ss[act[0].slot]->stream_;
+    Session& lead = *ss[act[0].slot];
+    const cudaStream_t s = lead.stream_;
+    std::string err;
     for (size_t a = 1; a < act.size(); ++a)
         if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
-    cudaStreamWaitEvent(s, sh.draft_done, 0);
+    if (!lead.claim(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
     // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
@@ -209,11 +211,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             ds.tree_ready = tree;
         }
     }
-    cudaEventRecord(sh.draft_done, s);
+    if (!lead.leave(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
     // each session's draft_end syncs its own stream: it waits for the passes
-    for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a].slot]->stream_, sh.draft_done, 0);
-    std::string err;
-    if (!check(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
+    for (size_t a = 1; a < act.size(); ++a)
+        if (!ss[act[a].slot]->claim(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
     return {};
 }
 

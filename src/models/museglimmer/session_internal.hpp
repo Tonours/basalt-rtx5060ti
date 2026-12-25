@@ -269,14 +269,16 @@ private:
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
-    void commit_behind(int n, int64_t pos);
+    bool commit_behind(int n, int64_t pos, std::string& err);
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_, tree_head_ ? kept_ : nullptr}; }
     bool alone() const { return m_.sessions() == 1; }
     // Takes the shared scratch: what this call launches runs after what the last one left running on it. A solo window
-    // returns with its picks, its kept path's moves and its drafter commit still running.
-    void claim() {
-        if (sh_->draft_done) cudaStreamWaitEvent(stream_, sh_->draft_done, 0);
-    }
+    // returns with its picks, its kept path's moves and its drafter commit still running. False: this stream cannot wait
+    // for them, and must not launch on the scratch.
+    bool claim(std::string& err);
+    // Leaves what this stream still runs on the scratch to the next claim. False: a launch failed, or nobody can be told
+    // when it ends; the stream has been drained.
+    bool leave(std::string& err);
     // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index
     // `pre_picked`: true when `pick_` was already populated by the screened greedy head inside forward()
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,

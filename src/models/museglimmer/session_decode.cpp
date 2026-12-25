@@ -62,7 +62,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         head_rows_ = head;
         const int32_t* p = want ? draw(r, t0, head, err, stream_, nullptr, !head_exact_ && vh.greedy) : nullptr;
         if (want && (!p || cudaEventRecord(copied_, stream_) != cudaSuccess)) return {model::Status::Error, "museglimmer: the pick failed"};
-        commit_behind(n, r.pos + t0);
+        if (!commit_behind(n, r.pos + t0, err)) return {model::Status::Error, "museglimmer: " + err};
         if (!want) {   // the next rows' staging waits for these
             if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the window failed"};
             continue;
@@ -78,10 +78,10 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 
 // The drafter's commit of a solo window's n rows at pos (their positions in the scratch's cpos), behind its picks: the call
 // returns while it runs, and the drafter's next block or whatever takes the scratch waits for it on the card.
-void Session::commit_behind(int n, int64_t pos) {
-    if (!ds_) return;
+bool Session::commit_behind(int n, int64_t pos, std::string& err) {
+    if (!ds_) return true;
     draft_commit(x_->draft.dacc, n, pos, stream_, true);
-    cudaEventRecord(sh_->draft_done, stream_);
+    return leave(err);
 }
 
 // A solo window over the drafter's tree: the request's drafts are the tree's first nodes (draft_end; best-first, so a
@@ -142,7 +142,10 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     std::copy(par, par + N, tc.parents);
     tc.rows = x_->draft.dacc, tc.row_bytes = (int64_t) g_.n_embd * 4, tc.pos = x_->draft.cpos;
     tree_compact(tc, stream_);
-    commit_behind(N, r.pos);
+    if (!commit_behind(N, r.pos, err)) {
+        res = {model::Status::Error, "museglimmer: " + err};
+        return true;
+    }
     if (core::window_sync::host_sync(copied_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
@@ -164,7 +167,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     keep_before(0);
-    claim();
+    if (!claim(err)) return false;
     if (stale_) {
         err = stale().message;
         return false;
