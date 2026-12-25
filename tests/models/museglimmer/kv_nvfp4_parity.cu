@@ -22,6 +22,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
@@ -103,6 +104,13 @@ void dequantize_cell(const uint8_t* cell, float* x) {
         }
 }
 
+// The BF16 bits of `x`, which keeps their values.
+std::vector<uint16_t> to_bf16(std::vector<float>& x) {
+    std::vector<uint16_t> bits(x.size());
+    for (size_t i = 0; i < x.size(); ++i) x[i] = basalt::kernels::f32_from_bf16(bits[i] = basalt::kernels::bf16_from_f32(x[i]));
+    return bits;
+}
+
 // ---- the written cells
 void write_format(int rows) {
     std::mt19937 g(11);
@@ -168,6 +176,18 @@ void write_format(int rows) {
     p.q_out = nullptr;
     mg::attn_prep(p, rows, nullptr);
     check(down(ck_, zero.size()) == kc && down(cv_, zero.size()) == vc, "the same cells with no queries to prepare");
+    const auto prep = [&](const void* x, const void* y, const void* z, bool bf16) {
+        const size_t bytes = bf16 ? 2 : 4;
+        ck(cudaMemcpy(dq, x, q.size() * bytes, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dk, y, k.size() * bytes, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dv, z, v.size() * bytes, cudaMemcpyHostToDevice));
+        p.q_out = dout, p.bf16 = bf16;
+        mg::attn_prep(p, rows, nullptr);
+        return std::make_tuple(down(dout, q.size()), down(ck_, zero.size()), down(cv_, zero.size()));
+    };
+    const auto qb = to_bf16(q), kb = to_bf16(k), vb = to_bf16(v);
+    check(prep(qb.data(), kb.data(), vb.data(), true) == prep(q.data(), k.data(), v.data(), false),
+          "BF16 projections: the bits of their fp32 values");
     for (void* x : {(void*) dq, (void*) dk, (void*) dv, (void*) dout, (void*) dp, (void*) ck_, (void*) cv_, (void*) dlo, (void*) dhi}) cudaFree(x);
 }
 
@@ -412,6 +432,21 @@ void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
     ck(cudaMemset(out, 0, q.size() * 4));
     run(a, 0, rows);
     check(same(), "prompt NVFP4 on its codes: the same bits over cells side by side");
+    const auto qb = to_bf16(q), gb = to_bf16(gate);
+    const auto attend = [&](const void* x, const void* y, bool bf16) {
+        const size_t bytes = q.size() * (bf16 ? 2 : 4);
+        ck(cudaMemcpy(dq, x, bytes, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dg, y, bytes, cudaMemcpyHostToDevice));
+        a.bf16 = bf16;
+        mg::attn_prompt(a, rows, nullptr);
+        return down(out, q.size());
+    };
+    for (const bool coded : {true, false}) {
+        a.coded = coded;
+        check(attend(qb.data(), gb.data(), true) == attend(q.data(), gate.data(), false),
+              coded ? "prompt NVFP4 on its codes, BF16 queries and gates: the bits of their fp32 values"
+                    : "prompt NVFP4 through fp16, BF16 queries and gates: the bits of their fp32 values");
+    }
     for (void* t : {(void*) dq, (void*) dk, (void*) dv, (void*) dg, (void*) q32, (void*) out, (void*) dp, (void*) ck4, (void*) cv4,
                     (void*) dlo, (void*) dhi, a.stage_k, a.stage_v, (void*) pk, (void*) pv})
         cudaFree(t);

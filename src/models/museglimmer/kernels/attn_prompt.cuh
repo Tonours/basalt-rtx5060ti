@@ -109,27 +109,43 @@ __device__ __forceinline__ Run run_of(const Blocks& k, int b, int n_kv, int rows
     const int top = big ? rows : k.split, n = big ? per : k.small;
     return {h, max(0, top - (j + 1) * n), top - 1 - j * n};
 }
+// The pairs of values at(0) .. at(N - 1), even, of a projection's rows, every one asked for before the first is used.
+template <int N, class At>
+__device__ __forceinline__ void load_pairs(float2 (&y)[N], const float* x, bool bf16, const At& at) {
+    if (bf16) {
+        uint32_t w[N];
+#pragma unroll
+        for (int i = 0; i < N; ++i) w[i] = reinterpret_cast<const uint32_t*>(x)[at(i) / 2];
+#pragma unroll
+        for (int i = 0; i < N; ++i) y[i] = make_float2(__uint_as_float(w[i] << 16), __uint_as_float(w[i] & 0xffff0000u));
+    } else {
+#pragma unroll
+        for (int i = 0; i < N; ++i) y[i] = *reinterpret_cast<const float2*>(x + at(i));
+    }
+}
 // The projection's queries, row r's heads at q + r * ld, and what attn_prep's arithmetic takes besides.
 struct Queries {
     const float* q;
+    bool bf16;
     int64_t ld;
     RopeTab rope;
     float scale, eps;
     int rot;
 };
-inline Queries queries_of(const AttnPrompt& p) { return {p.q, p.ld_q, p.rope, p.q_scale, p.eps, p.sh.rot}; }
+inline Queries queries_of(const AttnPrompt& p) { return {p.q, p.bf16, p.ld_q, p.rope, p.q_scale, p.eps, p.sh.rot}; }
 // A head's query of row `row` at position pos, normed, scaled and rotated. Lane t of a quad holds N channels in a row of every 4 N:
 // x[i] is channel i / N * 4 N + t N + i % N, and x[i + 16] the one hd / 2 further, its partner in the rotation.
 template <int N>
 __device__ __forceinline__ void prepare_query(float (&x)[32], const Queries& a, int row, int head, int pos, int t) {
     const auto channel = [&](int i) { return i / N * 4 * N + t * N + i % N; };
-    const float* src = a.q + (size_t) row * a.ld + head * kHeadDim;
+    const size_t first = (size_t) row * a.ld + head * kHeadDim;
+    float2 v[16];
+    load_pairs(v, a.q, a.bf16, [&](int i) { return first + channel(2 * i); });
     float ss = 0.f;
 #pragma unroll
-    for (int i = 0; i < 32; i += 2) {
-        const float2 v = *reinterpret_cast<const float2*>(src + channel(i));
-        x[i] = v.x, x[i + 1] = v.y;
-        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, ss));
+    for (int i = 0; i < 16; ++i) {
+        x[2 * i] = v[i].x, x[2 * i + 1] = v[i].y;
+        ss = fmaf(v[i].x, v[i].x, fmaf(v[i].y, v[i].y, ss));
     }
     const float f = 1.0f / sqrtf(quad_sum(ss) / (float) kHeadDim + a.eps) * a.scale;
 #pragma unroll
@@ -146,12 +162,11 @@ __device__ __forceinline__ void prepare_query(float (&x)[32], const Queries& a, 
     }
 }
 // Thread i of n: the gates of a block's rows into L2. The block reads them last, and the blocks of a wave end together.
-__device__ __forceinline__ void warm_gates(const float* gate, int64_t ld, const Run& run, int heads, int i, int n) {
-    constexpr int kLine = 32;   // floats
-    const int lines = heads * kHeadDim / kLine;
+__device__ __forceinline__ void warm_gates(const float* gate, bool bf16, int64_t ld, const Run& run, int heads, int i, int n) {
+    const int size = bf16 ? 2 : 4, lines = heads * kHeadDim * size / 128;   // of 128 bytes
     for (; i < (run.last - run.first + 1) * lines; i += n) {
-        const float* at = gate + (size_t) (run.first + i / lines) * ld + run.h * heads * kHeadDim + i % lines * kLine;
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(at));
+        const size_t row = (size_t) (run.first + i / lines) * ld + run.h * heads * kHeadDim;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const char*>(gate) + row * size + i % lines * 128));
     }
 }
 // Full blocks while they fill whole waves of the card's SMs (one block an SM), then the remaining positions in at most one wave

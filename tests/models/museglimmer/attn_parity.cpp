@@ -36,6 +36,13 @@ void ck(cudaError_t e) {
 
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
+// The BF16 bits of `x`, which keeps their values.
+std::vector<uint16_t> to_bf16(std::vector<float>& x) {
+    std::vector<uint16_t> bits(x.size());
+    for (size_t i = 0; i < x.size(); ++i) x[i] = basalt::kernels::f32_from_bf16(bits[i] = basalt::kernels::bf16_from_f32(x[i]));
+    return bits;
+}
+
 // What attn_prompt makes of a projection's queries in a layer without rotation: a head over its rms, times `scale`.
 std::vector<float> prepared(std::vector<float> x, float scale, float eps) {
     constexpr size_t HD = mg::kHeadDim;
@@ -213,6 +220,22 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     check(rel < 2e-3 && max_err < 2e-2, name);
     check(std::equal(out.begin(), out.end(), again.begin(), [](float x, float y) { return std::memcmp(&x, &y, 4) == 0; }),
           "the same bits on a second call");
+    if (!decode) {
+        const auto qb = to_bf16(qp), gb = to_bf16(gate);
+        std::vector<float> wide(q.size()), half(q.size());
+        const auto load = [&](const void* x, const void* y, size_t bytes) {
+            ck(cudaMemcpy(dq, x, bytes, cudaMemcpyHostToDevice));
+            ck(cudaMemcpy(dg, y, bytes, cudaMemcpyHostToDevice));
+        };
+        load(qb.data(), gb.data(), q.size() * 2);
+        a.bf16 = true;
+        attend(rows, half.data());
+        load(qp.data(), gate.data(), q.size() * 4);
+        a.bf16 = false;
+        attend(rows, wide.data());
+        check(std::memcmp(half.data(), wide.data(), q.size() * 4) == 0, "BF16 queries and gates: the bits of their fp32 values");
+        out = wide;
+    }
     // Recompute the last position alone with the same prefix and ring contents.
     const size_t at = (size_t) (rows - 1) * H * HD;
     a.q = dq + at, a.gate = dg + at, a.pos0 += rows - 1;

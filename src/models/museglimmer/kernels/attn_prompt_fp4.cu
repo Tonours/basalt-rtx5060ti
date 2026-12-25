@@ -41,6 +41,7 @@ struct Fp4PromptArgs {
     int64_t pos0;
     const float* gate;
     int64_t ld_gate;
+    bool bf16;              // the gates
     float* out;
     int rows, n_head, n_kv;
     Blocks blocks;          // of kWarps positions
@@ -263,7 +264,7 @@ __global__ void __launch_bounds__(kWarps * 32, 1) attn_prompt_fp4_kernel(const _
     if (tid == 0)
         for (int i = 0; i < min(kStages, tiles); ++i) ring.fetch(a, run.h, i);
     if (warp >= warps) return;
-    warm_gates(a.gate, a.ld_gate, run, kMaxGroup, tid, warps * 32);
+    warm_gates(a.gate, a.bf16, a.ld_gate, run, kMaxGroup, tid, warps * 32);
     const int row = run.first + warp, pos = (int) a.pos0 + row, own = pos / kTile;   // the tile with the row's own key
     Query<kPromptTerms> q;
     make_query(q, a.q, row, run.h, pos, g, t);
@@ -287,13 +288,8 @@ __global__ void __launch_bounds__(kWarps * 32, 1) attn_prompt_fp4_kernel(const _
         ring.done(i, lane);
     }
     const size_t head = run.h * kMaxGroup + g;
-    float2 y[2][HD / 8];   // every gate is asked for before the first is used
-#pragma unroll
-    for (int e = 0; e < 2; ++e) {
-        const float* gate = a.gate + (size_t) row * a.ld_gate + (head + 8 * e) * HD + 2 * t;
-#pragma unroll
-        for (int d = 0; d < HD / 8; ++d) y[e][d] = *reinterpret_cast<const float2*>(gate + 8 * d);
-    }
+    float2 y[HD / 4];   // the gates
+    load_pairs(y, a.gate, a.bf16, [&](int i) { return (size_t) row * a.ld_gate + (head + 8 * (i / (HD / 8))) * HD + 2 * t + 8 * (i % (HD / 8)); });
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
         const float inv = 1.f / quad_sum(sum[e]);
@@ -301,7 +297,7 @@ __global__ void __launch_bounds__(kWarps * 32, 1) attn_prompt_fp4_kernel(const _
 #pragma unroll
         for (int d = 0; d < HD / 8; ++d)
             *reinterpret_cast<float2*>(out + 8 * d) =
-                make_float2(o[d][2 * e] * inv * (1.f / (1.f + expf(-y[e][d].x))), o[d][2 * e + 1] * inv * (1.f / (1.f + expf(-y[e][d].y))));
+                make_float2(o[d][2 * e] * inv * (1.f / (1.f + expf(-y[HD / 8 * e + d].x))), o[d][2 * e + 1] * inv * (1.f / (1.f + expf(-y[HD / 8 * e + d].y))));
     }
 }
 
@@ -318,7 +314,7 @@ void attn_prompt_fp4(const AttnPrompt& p, int rows, cudaStream_t st) {
     const int64_t cell = kv_cell_bytes(KvType::N4, sh.n_kv, HD), ks = p.kv.cs ? p.kv.cs : cell, vs = p.kv.vcs ? p.kv.vcs : cell;
     const auto* k = static_cast<const uint8_t*>(p.kv.k);
     Fp4PromptArgs a{};
-    a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.out = p.out;
+    a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.bf16 = p.bf16, a.out = p.out;
     a.rows = rows, a.n_head = sh.n_head, a.n_kv = sh.n_kv;
     const cuuint64_t cells = (cuuint64_t) keys, step = (cuuint64_t) ks, tiles = (cells + kTile - 1) / kTile;
     const auto u8 = CU_TENSOR_MAP_DATA_TYPE_UINT8;

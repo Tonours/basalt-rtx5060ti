@@ -177,8 +177,14 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         const StqInner& y = p.qgkv;
         v4 = stq_detail::turn128warp(stq_detail::inner4<kParts>(y.u + (size_t) r * y.rows + out, (size_t) y.T * y.rows), svh, lane);
     } else {
-        const float* src = kind == 0 ? p.q + (size_t) r * p.ldq : kind == 1 ? p.k + (size_t) r * p.ldk : p.v + (size_t) r * p.ldv;
-        v4 = *reinterpret_cast<const float4*>(src + head * kHeadDim + lane * D);
+        const float* src = kind == 0 ? p.q : kind == 1 ? p.k : p.v;
+        const size_t at = (size_t) r * (kind == 0 ? p.ldq : kind == 1 ? p.ldk : p.ldv) + head * kHeadDim + lane * D;
+        if (p.bf16) {
+            const uint2 w = reinterpret_cast<const uint2*>(src)[at / D];
+            v4 = make_float4(__uint_as_float(w.x << 16), __uint_as_float(w.x & 0xffff0000u), __uint_as_float(w.y << 16), __uint_as_float(w.y & 0xffff0000u));
+        } else {
+            v4 = *reinterpret_cast<const float4*>(src + at);
+        }
     }
     float x[D] = {v4.x, v4.y, v4.z, v4.w};
     if (kind < 2) {   // the weightless norm (eps inside the root, as the reference's pow(mean + eps, -0.5))

@@ -193,7 +193,7 @@ void run_tiles(const std::vector<Tile>& tiles, bool ready, const StqStrip* after
     }
 }
 
-// Where a product's rows go: FP32 `y` (Turned), or BF16 `rows` and their `sums` (Rows).
+// Where a product's rows go, `ld` apart: FP32 `y` (Turned), or BF16 `rows` and, optional, their `sums` (Rows).
 struct Out {
     float* y = nullptr;
     int64_t ld = 0;
@@ -208,9 +208,9 @@ std::vector<Tile> matrix_tiles(const StqDenseMat& m, const void* act, const floa
     std::vector<Tile> v;
     for (int r0 = 0; r0 < total; r0 += rows) {
         Tile t;
-        t.p.act = act, t.p.gs = gs;
-        if (out.rows) t.p.out = StqTileOut::Rows, t.p.dst = out.rows + r0, t.p.ld = total, t.p.sums = out.sums, t.p.cols = total;
-        else t.p.out = StqTileOut::Turned, t.p.dst = out.y + r0, t.p.ld = out.ld;
+        t.p.act = act, t.p.gs = gs, t.p.ld = out.ld;
+        if (out.rows) t.p.out = StqTileOut::Rows, t.p.dst = out.rows + r0, t.p.sums = out.sums, t.p.cols = total;
+        else t.p.out = StqTileOut::Turned, t.p.dst = out.y + r0;
         t.w = {&m, r0, std::min(rows, total - r0), at.place(first + (int) v.size())};
         v.push_back(t);
     }
@@ -223,9 +223,9 @@ std::vector<Tile> matrix_tiles(const StqDenseMat& m, const void* act, const floa
 int gs_stride(int M) { return (M + 15) & ~15; }
 float* input_scales(const StqPromptScratch& sc, int M, int i) { return sc.inv_in + i * gs_stride(M); }
 float* residual_sums(const StqPromptScratch& sc, int M) { return sc.inv_in + 2 * gs_stride(M); }
-Out down_rows(const StqPromptScratch& sc, int M) { return {nullptr, 0, reinterpret_cast<uint16_t*>(sc.u_gu), sc.inv_down + gs_stride(M)}; }
+Out down_rows(const StqPromptScratch& sc, int M, int64_t E) { return {nullptr, E, reinterpret_cast<uint16_t*>(sc.u_gu), sc.inv_down + gs_stride(M)}; }
 Out held_rows(const StqPromptScratch& sc, int M, int64_t E) {
-    return {nullptr, 0, reinterpret_cast<uint16_t*>(sc.spare), reinterpret_cast<float*>(sc.spare + (size_t) M * (size_t) E * sizeof(uint16_t))};
+    return {nullptr, E, reinterpret_cast<uint16_t*>(sc.spare), reinterpret_cast<float*>(sc.spare + (size_t) M * (size_t) E * sizeof(uint16_t))};
 }
 uint8_t* pool_of(const StqPromptScratch& sc) { return reinterpret_cast<uint8_t*>(sc.hi_in); }
 size_t planes_bytes(int M, int64_t K) { return align256_nv4(fp4d::act_bytes(M, K)); }
@@ -387,9 +387,9 @@ void stq_prompt_nvfp4_prep_in(const StqDenseMat& m, const float* x, const float*
     run_rows(const_cast<float*>(x), false, r, m.K, M, sc, st);
 }
 
-void stq_prompt_nvfp4_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int M, StqPromptScratch& sc, cudaStream_t st) {
+void stq_prompt_nvfp4_gemm_prepped(const StqDenseMat& m, uint16_t* y, int64_t ld_y, int M, StqPromptScratch& sc, cudaStream_t st) {
     const bool ready = std::exchange(sc.ahead, nullptr) == m.trellis;
-    run_tiles(matrix_tiles(m, sc.hi_in, input_scales(sc, M, 0), {y, ld_y}, attn_places(m, M, sc), 0, M), ready, nullptr, M, st);
+    run_tiles(matrix_tiles(m, sc.hi_in, input_scales(sc, M, 0), {nullptr, ld_y, y}, attn_places(m, M, sc), 0, M), ready, nullptr, M, st);
 }
 
 void stq_prompt_nvfp4_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
@@ -413,7 +413,7 @@ void stq_prompt_nvfp4_mlp_residual(const StqDenseMat& gate, const StqDenseMat& u
                                    const StqPromptResidual& res, int M, StqPromptScratch& sc, cudaStream_t st) {
     const bool ready = std::exchange(sc.ahead, nullptr) == gate.trellis;
     const MlpPlan p = mlp_plan(gate, down, M, sc);
-    const Out held = held_rows(sc, M, down.rows), out = down_rows(sc, M);
+    const Out held = held_rows(sc, M, down.rows), out = down_rows(sc, M, down.rows);
     RowsStep r;
     r.add = {{held.rows, held.sums, res.held_w, res.held_eps}, {out.rows, out.sums, res.post_w, res.post_eps}};
     StqStrip first;   // the next layer's first strip

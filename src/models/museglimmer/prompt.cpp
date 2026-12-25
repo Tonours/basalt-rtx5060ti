@@ -19,6 +19,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <cublas_v2.h>
 
@@ -454,19 +455,20 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             p.dst = qg_, p.ld_dst = QG;
             mx::run(p, st);
         } else if (prepped) {
-            stq_prompt_gemm_prepped(dense_of(w.stq_qgkv), qg_, QG, rows, stq_, st);
+            stq_prompt_gemm_prepped(dense_of(w.stq_qgkv), reinterpret_cast<uint16_t*>(qg_), QG, rows, stq_, st);
         } else if (w.stq_qgkv.blob) {
             stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         } else {
             fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         }
-        prepped = false;
+        const bool bf16 = std::exchange(prepped, false);   // the prepped product's outputs are BF16
+        const auto outputs = [&](int64_t from) { return bf16 ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(qg_) + from) : qg_ + from; };
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
             stq_rms_norm_f32(x_, w.attn_norm, g.rms_eps, rows, E, tmp_, st);
             adapt(l, {{At::Q, qg_}, {At::Gate, qg_ + qd}, {At::K, qg_ + 2 * qd}, {At::V, qg_ + 2 * qd + kd}}, QG, tmp_);
         }
         Prep p;
-        p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldk = p.ldv = QG, p.pos = pos;
+        p.k = outputs(2 * qd), p.v = outputs(2 * qd + kd), p.ldk = p.ldv = QG, p.bf16 = bf16, p.pos = pos;
         p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
@@ -480,8 +482,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             }
         }
         AttnPrompt a;
-        a.q = qg_, a.ld_q = QG, a.q_scale = g.q_scale / std::sqrt((float) g.hd), a.rope = w.rope, a.eps = g.rms_eps;
-        a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = p.kv_type, a.kv = caches[(size_t) l], a.out = att_;
+        a.q = outputs(0), a.ld_q = QG, a.bf16 = bf16, a.q_scale = g.q_scale / std::sqrt((float) g.hd), a.rope = w.rope, a.eps = g.rms_eps;
+        a.pos0 = pos0, a.gate = outputs(qd), a.ld_gate = QG, a.sh = s, a.kv_type = p.kv_type, a.kv = caches[(size_t) l], a.out = att_;
         // a global layer's NVFP4 cache on the card whose values fit the two idle projection outputs: asked for the whole chunk of
         // the grid the rows are in, so every cut of it takes the same path
         const int64_t chunk_end = (pos0 + rows + kChunk - 1) / kChunk * kChunk;

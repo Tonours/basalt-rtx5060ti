@@ -42,7 +42,7 @@ bool stq_prompt_nvfp4_fuses(const StqDenseMat& qgkv, const StqDenseMat& o, const
 void stq_prompt_nvfp4_prep_in(const StqDenseMat& m, const float* x, const float* norm_w, float eps, int M,
                               StqPromptScratch& sc, cudaStream_t st);
 
-void stq_prompt_nvfp4_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int M, StqPromptScratch& sc, cudaStream_t st);
+void stq_prompt_nvfp4_gemm_prepped(const StqDenseMat& m, uint16_t* y, int64_t ld_y, int M, StqPromptScratch& sc, cudaStream_t st);
 
 void stq_prompt_nvfp4_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
                                     StqPromptScratch& sc, cudaStream_t st);
@@ -74,7 +74,7 @@ struct StqTileProduct {
     StqTileOut out = StqTileOut::Turned;
     void* dst = nullptr;             ///< token t's outputs from the strip's first row at t * ld (16-byte aligned, ld a multiple of 8)
     int64_t ld = 0;
-    float* sums = nullptr;           ///< Rows: the sums of squares by 128 rows of the matrix [M][cols / 128]
+    float* sums = nullptr;           ///< Rows: the sums of squares by 128 rows of the matrix [M][cols / 128] (optional)
     const uint16_t* gate = nullptr;  ///< Down: Gate's outputs for the same strip, `ld` apart
     const uint16_t* suh = nullptr;   ///< Down: the next product's input signs [cols]
     uint8_t* codes = nullptr;        ///< Down: its codes [M][cols / 2]

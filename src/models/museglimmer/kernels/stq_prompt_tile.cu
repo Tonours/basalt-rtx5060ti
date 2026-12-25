@@ -347,7 +347,7 @@ __global__ void __launch_bounds__(kTileThreads<BT>, 1) stq_prompt_tile_kernel(co
                     if constexpr (OUT == StqTileOut::Rows) {
                         ss += __shfl_xor_sync(0xffffffffu, ss, 1);
                         ss += __shfl_xor_sync(0xffffffffu, ss, 2);
-                        if (in && l == 0) p.sums[((int64_t) t * p.cols + p.row0 + row_begin) / kTileRows] = ss;
+                        if (p.sums && in && l == 0) p.sums[((int64_t) t * p.cols + p.row0 + row_begin) / kTileRows] = ss;
                     }
                 }
             }

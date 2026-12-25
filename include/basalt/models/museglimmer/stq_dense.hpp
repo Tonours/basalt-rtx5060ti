@@ -162,7 +162,8 @@ bool stq_prompt_fuses(const StqDenseMat& qgkv, const StqDenseMat& o, const StqDe
 void stq_prompt_prep_in(const StqDenseMat& m, const float* x, const float* norm_w, float eps, int M,
                         StqPromptScratch& sc, void* stream);
 
-void stq_prompt_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int M, StqPromptScratch& sc, void* stream);
+/// The product of the input a call before prepared: y [M][ld_y] in BF16.
+void stq_prompt_gemm_prepped(const StqDenseMat& m, uint16_t* y, int64_t ld_y, int M, StqPromptScratch& sc, void* stream);
 
 void stq_prompt_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
                               StqPromptScratch& sc, void* stream);

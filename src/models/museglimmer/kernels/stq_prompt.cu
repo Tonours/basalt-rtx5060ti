@@ -652,7 +652,7 @@ void stq_prompt_prep_in(const StqDenseMat& m, const float* x, const float* norm_
     stq_prompt_nvfp4_prep_in(m, x, norm_w, eps, M, sc, static_cast<cudaStream_t>(stream));
 }
 
-void stq_prompt_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int M,
+void stq_prompt_gemm_prepped(const StqDenseMat& m, uint16_t* y, int64_t ld_y, int M,
                              StqPromptScratch& sc, void* stream) {
     stq_prompt_nvfp4_gemm_prepped(m, y, ld_y, M, sc, static_cast<cudaStream_t>(stream));
 }

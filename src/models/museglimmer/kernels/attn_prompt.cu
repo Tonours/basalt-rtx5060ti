@@ -113,6 +113,7 @@ struct PromptArgs {
     int64_t pos0;
     const float* gate;
     int64_t ld_gate;
+    bool bf16;   // the gates
     LayerShape sh;
     SegKv kv;
     float* out;
@@ -260,7 +261,7 @@ __global__ void __launch_bounds__(Cfg<KF>::kThreads, 1) attn_prompt_kernel(const
         return;
     }
     if (wp >= active) return;   // no rows: off the tensor pipe
-    if (!kSlabs || kmax < a.key_end) warm_gates(a.gate, a.ld_gate, run, G, tid, active * 32);
+    if (!kSlabs || kmax < a.key_end) warm_gates(a.gate, a.bf16, a.ld_gate, run, G, tid, active * 32);
     int rlo[2], rhi[2], rrow[2], rhead[2];
     bool rok[2];
 #pragma unroll
@@ -426,14 +427,14 @@ __global__ void __launch_bounds__(Cfg<KF>::kThreads, 1) attn_prompt_kernel(const
             continue;
         }
         const float inv = 1.f / L;
-        const float* gt = a.gate + (size_t) rrow[e] * a.ld_gate + (size_t) rhead[e] * HD + 2 * t;
+        const size_t gt = (size_t) rrow[e] * a.ld_gate + (size_t) rhead[e] * HD + 2 * t;
+        float2 gv[NT];
+        load_pairs(gv, a.gate, a.bf16, [&](int dt) { return gt + dt * 8; });
 #pragma unroll
-        for (int dt = 0; dt < NT; ++dt) {
-            const float2 gv = *reinterpret_cast<const float2*>(gt + dt * 8);
+        for (int dt = 0; dt < NT; ++dt)
             *reinterpret_cast<float2*>(out + dt * 8) =
-                make_float2(o[dt][2 * e] * inv * (1.0f / (1.0f + expf(-gv.x))),
-                            o[dt][2 * e + 1] * inv * (1.0f / (1.0f + expf(-gv.y))));
-        }
+                make_float2(o[dt][2 * e] * inv * (1.0f / (1.0f + expf(-gv[dt].x))),
+                            o[dt][2 * e + 1] * inv * (1.0f / (1.0f + expf(-gv[dt].y))));
     }
 }
 
@@ -580,7 +581,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
     const cudaStream_t st = (cudaStream_t) stream;
     PromptArgs a{};
-    a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
+    a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.bf16 = p.bf16, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     if (p.coded) attn_prompt_fp4(p, rows, st);
     else if (p.kv_type == KvType::F16) attend<(int) KvType::F16>(p, a, rows, G, st);
     else if (p.kv_type == KvType::I8) attend<(int) KvType::I8>(p, a, rows, G, st);

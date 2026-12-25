@@ -220,6 +220,33 @@ void test_row_and_chunk_invariance(const mg::StqPromptScratch& sc, cudaStream_t 
     }
 }
 
+// Device memory of a test, freed with it.
+template <class T>
+struct Dev {
+    T* p = nullptr;
+    size_t n;
+    explicit Dev(size_t n_) : n(n_) {
+        need_cuda(cudaMalloc(&p, n * sizeof(T)), "malloc");
+        need_cuda(cudaMemset(p, 0, n * sizeof(T)), "memset");
+    }
+    explicit Dev(const std::vector<T>& h) : Dev(h.size()) { need_cuda(cudaMemcpy(p, h.data(), n * sizeof(T), cudaMemcpyHostToDevice), "to device"); }
+    Dev(const Dev&) = delete;
+    Dev& operator=(const Dev&) = delete;
+    ~Dev() { cudaFree(p); }
+    std::vector<T> host(size_t count = 0) const {
+        std::vector<T> h(count ? count : n);
+        need_cuda(cudaMemcpy(h.data(), p, h.size() * sizeof(T), cudaMemcpyDeviceToHost), "to host");
+        return h;
+    }
+};
+
+float bf16_value(uint16_t v) {
+    const uint32_t u = (uint32_t) v << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
 // m times the rows of x, in double.
 std::vector<float> times(const HostStqMat& m, const std::vector<float>& x) {
     const int M = (int) (x.size() / (size_t) m.K);
@@ -398,7 +425,8 @@ void test_prompt_fused_layer(mg::StqPromptScratch& sc, cudaStream_t st) {
 
         // Fused NVFP4 path
         mg::stq_prompt_prep_in(qgkv.dev(), d_x_fus, d_an, eps, M, sc, st);
-        mg::stq_prompt_gemm_prepped(qgkv.dev(), d_qg_fus, QG, M, sc, st);
+        Dev<uint16_t> qg_bf16((size_t) M * QG);
+        mg::stq_prompt_gemm_prepped(qgkv.dev(), qg_bf16.p, QG, M, sc, st);
         mg::StqPromptResidual res_o{};
         res_o.x = d_x_fus; res_o.post_w = d_pa; res_o.post_eps = eps;
         res_o.next_w = d_fn; res_o.next_eps = eps;
@@ -411,6 +439,9 @@ void test_prompt_fused_layer(mg::StqPromptScratch& sc, cudaStream_t st) {
         mg::stq_prompt_mlp_residual(gate.dev(), up.dev(), down.dev(), res_mlp, M, sc, st);
         need_cuda(cudaStreamSynchronize(st), "sync fused");
 
+        std::vector<float> qg_fus;
+        for (const uint16_t v : qg_bf16.host()) qg_fus.push_back(bf16_value(v));
+        need_cuda(cudaMemcpy(d_qg_fus, qg_fus.data(), qg_fus.size() * 4, cudaMemcpyHostToDevice), "copy qg_fus");
         const std::vector<float> qg = times(qgkv, normed(h_x, h_an, eps)), attn = normed(times(o, h_att), h_pa, eps);
         std::vector<float> x_mid(h_x), delta(h_x.size());   // the residual after the attention; what the layer adds to it
         for (size_t i = 0; i < x_mid.size(); ++i) x_mid[i] += attn[i];
@@ -437,33 +468,6 @@ void test_prompt_fused_layer(mg::StqPromptScratch& sc, cudaStream_t st) {
         cudaFree(d_an); cudaFree(d_pa); cudaFree(d_fn); cudaFree(d_pf); cudaFree(d_na);
     }
     mg::stq_set_prompt_mode(prev);
-}
-
-// Device memory of a test, freed with it.
-template <class T>
-struct Dev {
-    T* p = nullptr;
-    size_t n;
-    explicit Dev(size_t n_) : n(n_) {
-        need_cuda(cudaMalloc(&p, n * sizeof(T)), "malloc");
-        need_cuda(cudaMemset(p, 0, n * sizeof(T)), "memset");
-    }
-    explicit Dev(const std::vector<T>& h) : Dev(h.size()) { need_cuda(cudaMemcpy(p, h.data(), n * sizeof(T), cudaMemcpyHostToDevice), "to device"); }
-    Dev(const Dev&) = delete;
-    Dev& operator=(const Dev&) = delete;
-    ~Dev() { cudaFree(p); }
-    std::vector<T> host(size_t count = 0) const {
-        std::vector<T> h(count ? count : n);
-        need_cuda(cudaMemcpy(h.data(), p, h.size() * sizeof(T), cudaMemcpyDeviceToHost), "to host");
-        return h;
-    }
-};
-
-float bf16_value(uint16_t v) {
-    const uint32_t u = (uint32_t) v << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
 }
 
 void had128(double* v) {
@@ -580,8 +584,10 @@ void test_prompt_layer_rows(mg::StqPromptScratch& sc, cudaStream_t st) {
     const mg::StqDenseMat qgkv = hq.dev(), o = ho.dev(), gate = hg.dev(), up = hu.dev(), down = hd.dev();
     const std::vector<float> h_x = make_inputs(kFull, E, 9210);
     const Dev<float> att(make_inputs(kFull, OK, 9211)), norm(std::vector<float>((size_t) E, 0.9f));
-    Dev<float> x((size_t) kFull * E), y((size_t) kFull * QG);
-    std::vector<float> x_full, y_full;
+    Dev<float> x((size_t) kFull * E);
+    Dev<uint16_t> y((size_t) kFull * QG);
+    std::vector<float> x_full;
+    std::vector<uint16_t> y_full;
     const mg::StqPromptMode prev = mg::stq_prompt_mode();
     mg::stq_set_prompt_mode(mg::StqPromptMode::Nvfp4All);
     for (const int M : {kFull, 1600, 1100, 700, 300, 200, 77, 1}) {
@@ -599,14 +605,15 @@ void test_prompt_layer_rows(mg::StqPromptScratch& sc, cudaStream_t st) {
         }
         mg::stq_prompt_gemm_prepped(qgkv, y.p, QG, M, sc, st);
         need_cuda(cudaStreamSynchronize(st), "sync layer rows");
-        const std::vector<float> x_m = x.host((size_t) M * E), y_m = y.host((size_t) M * QG);
+        const std::vector<float> x_m = x.host((size_t) M * E);
+        const std::vector<uint16_t> y_m = y.host((size_t) M * QG);
         if (M == kFull) {
             x_full = x_m, y_full = y_m;
             double s = 0;
-            for (const float v : y_m) s += std::isfinite(v) ? 0 : 1;
+            for (const uint16_t v : y_m) s += std::isfinite(bf16_value(v)) ? 0 : 1;
             check(s == 0, "[layer] finite outputs");
         } else {
-            check(std::memcmp(x_m.data(), x_full.data(), x_m.size() * 4) == 0 && std::memcmp(y_m.data(), y_full.data(), y_m.size() * 4) == 0,
+            check(std::memcmp(x_m.data(), x_full.data(), x_m.size() * 4) == 0 && std::memcmp(y_m.data(), y_full.data(), y_m.size() * 2) == 0,
                   "[layer] M=" + std::to_string(M) + ": two layers' rows the bits of M=" + std::to_string(kFull));
         }
     }

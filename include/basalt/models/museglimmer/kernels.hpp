@@ -122,6 +122,7 @@ struct Prep {
     const float* k = nullptr;
     const float* v = nullptr;
     int64_t ldq = 0, ldk = 0, ldv = 0;
+    bool bf16 = false;                   ///< q, k and v are BF16 values, the strides in values
     StqInner qgkv;                       ///< in their place, what the product of [q | gate | k | v] left (null u: none)
     const int32_t* pos = nullptr;        ///< each row's position [rows]
     float q_scale = 1.f;                 ///< the queries' factor after their norm (the model's and the softmax's scale)
@@ -238,6 +239,7 @@ struct AttnPrompt {
     int64_t pos0 = 0;
     const float* gate = nullptr;         ///< row r's [n_head * hd] at gate + r * ld_gate
     int64_t ld_gate = 0;
+    bool bf16 = false;                   ///< q and gate are BF16 values, the strides in values
     LayerShape sh;
     KvType kv_type = KvType::F16;
     SegKv kv;
