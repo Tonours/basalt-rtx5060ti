@@ -266,6 +266,8 @@ private:
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0);
+    // a solo window may verify the drafter's tree: every layer on this card, no more of them than tree_compact moves
+    bool trees() const { return !m_.cut().split() && g_.n_layers <= kTreeLayers; }
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);

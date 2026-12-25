@@ -92,13 +92,13 @@ bool Session::commit_behind(int n, int64_t pos, std::string& err) {
 // window of the kept drafts leaves them, and the output is the plain decode's. The drafter's commit takes every row of the
 // window: those past the path lie at positions the next block writes before it attends. The host walks the same path from
 // the picks, and later requests find the head's rows through it (kept_). Rows after the tree's (a lookup's tokens the
-// engine appended) are left out: the kept path is shorter, never wrong. A split's windows run on several cards, which hold
-// no tree: they verify the path.
+// engine appended) are left out: the kept path is shorter, never wrong. Without trees() the block drafts a path and the
+// window verifies it.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+    if (view_ || !trees() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
         return false;
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
