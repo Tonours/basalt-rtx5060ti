@@ -1,14 +1,16 @@
-// src/models/mistral5/decode_copies.hpp - whole layers borrowed from RAM for sustained decode.
+// src/models/mistral5/decode_copies.hpp - whole layers borrowed from RAM (or file) for sustained decode.
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "models/mistral5/residency.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +19,8 @@ namespace basalt::models::mistral5 {
 
 // The tier keeps its original homes. Freeze promotions in the selected layers while the
 // transfers use their RAM addresses. Publish a whole layer only after its last copy lands.
+// When experts spill to the file (`tier.reads_open()`), copy batches synchronously between
+// windows in `advance()` using live addresses so `visit()` cannot evict a RAM slot in flight.
 class DecodeCopies {
     static constexpr uint64_t kGuard = 512ull << 20;   // graph capture and eager KV growth above the tier floor
     static constexpr uint64_t kPad = core::ExpertCache::kReadPast;
@@ -24,9 +28,12 @@ class DecodeCopies {
     std::vector<const uint8_t*> table_;
     cudaStream_t copy_ = nullptr;
     uint8_t* data_ = nullptr;
+    uint8_t* bounce_ = nullptr;
     uint64_t bytes_ = 0;
     size_t sent_ = 0;
     bool pending_ = false;
+    bool file_backed_ = false;
+    bool mtp_logged_ = false;
 
     bool start(core::ExpertTier& tier, std::string& err) {
         tier.settle();
@@ -38,10 +45,13 @@ class DecodeCopies {
         }
         if (free <= tier.free_floor() + kGuard) return true;
         const uint64_t room = free - tier.free_floor() - kGuard;
+        const bool file_backed = tier.reads_open();
         DecodePlan next;
         next.build(bytes_, kPad, room, [&](int layer, int expert) {
             const auto s = tier.locate(layer, expert);
-            return DecodePlan::Source{s.dev != nullptr, s.dev ? nullptr : tier.pinned_blob(layer, expert)};
+            const uint8_t* src =
+                s.dev ? nullptr : (file_backed ? tier.host_blob(layer, expert) : tier.pinned_blob(layer, expert));
+            return DecodePlan::Source{s.dev != nullptr, src};
         });
         if (!next.size) return true;
         if (!copy_ && cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
@@ -59,8 +69,71 @@ class DecodeCopies {
         }
         table_.assign(DecodePlan::kExperts * (DecodePlan::kDraft + 1), nullptr);
         plan_ = std::move(next);
-        basalt::log::info("basalt mistral5", "decode copies: %zu experts, %.1f MiB, layer mask 0x%x",
-                          plan_.copies.size(), plan_.size / 1048576.0, plan_.reserved);
+        file_backed_ = file_backed;
+        mtp_logged_ = false;
+        basalt::log::info("basalt mistral5", "decode copies: %zu experts, %.1f MiB, layer mask 0x%x%s",
+                          plan_.copies.size(), plan_.size / 1048576.0, plan_.reserved,
+                          file_backed_ ? " (file-safe)" : "");
+        return true;
+    }
+
+    bool copy_file_safe_batch(core::ExpertTier& tier, std::string& err) {
+        constexpr int kBatch = 48;
+        const bool sparse = tier.sparse_down();
+        for (int i = 0; i < kBatch && sent_ < plan_.copies.size(); ++i) {
+            const auto& c = plan_.copies[sent_++];
+            uint8_t* dst = data_ + c.offset;
+            const auto s = tier.locate(c.layer, c.expert);
+            cudaError_t ce = cudaSuccess;
+            if (s.dev) {
+                ce = cudaMemcpyAsync(dst, s.dev, bytes_, cudaMemcpyDeviceToDevice, copy_);
+            } else if (const uint8_t* pin = tier.pinned_blob(c.layer, c.expert)) {
+                ce = cudaMemcpyAsync(dst, pin, bytes_, cudaMemcpyHostToDevice, copy_);
+            } else if (s.pinned) {
+                ce = cudaMemcpyAsync(dst, s.pinned, bytes_, cudaMemcpyHostToDevice, copy_);
+            } else if (const uint8_t* file_src = tier.host_blob(c.layer, c.expert)) {
+                if (!bounce_ && cudaHostAlloc((void**) &bounce_, bytes_, cudaHostAllocDefault) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "cannot allocate decode copy bounce buffer";
+                    return false;
+                }
+                if (cudaStreamSynchronize(copy_) != cudaSuccess) {
+                    err = "decode copy stream failed";
+                    return false;
+                }
+                std::memcpy(bounce_, file_src, bytes_);
+                if (sparse) {
+                    const auto& f = tier.fmt(c.layer);
+                    kernels::cpu::mxfp4_permute_down_colmajor(bounce_ + f.down_off, f.n_embd, f.n_ff);
+                }
+                ce = cudaMemcpyAsync(dst, bounce_, bytes_, cudaMemcpyHostToDevice, copy_);
+                if (ce == cudaSuccess) ce = cudaStreamSynchronize(copy_);
+            } else {
+                err = "decode copy expert has no backing source";
+                return false;
+            }
+            if (ce != cudaSuccess) {
+                err = "cannot stage a decode expert";
+                return false;
+            }
+            table_[c.layer * DecodePlan::kExperts + c.expert] = dst;
+            if (plan_.end_layer(sent_)) {
+                if (cudaMemsetAsync(dst + bytes_, 0, kPad, copy_) != cudaSuccess) {
+                    err = "cannot pad decode copies";
+                    return false;
+                }
+                break;
+            }
+        }
+        if (cudaStreamSynchronize(copy_) != cudaSuccess) {
+            err = "decode copy stream failed";
+            return false;
+        }
+        plan_.publish(sent_);
+        if (!mtp_logged_ && DecodePlan::has(plan_.ready, DecodePlan::kDraft)) {
+            mtp_logged_ = true;
+            basalt::log::info("basalt mistral5", "decode copies: MTP layer published (512/512 experts in VRAM)");
+        }
         return true;
     }
 
@@ -71,6 +144,7 @@ public:
     ~DecodeCopies() {
         if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
         if (data_) cudaFree(data_);
+        if (bounce_) cudaFreeHost(bounce_);
     }
 
     void enable(uint64_t bytes) { bytes_ = bytes; }
@@ -87,11 +161,16 @@ public:
         if (!bytes_ || pending_) return true;
         if (!active() && plan_.due() && !start(tier, err)) return false;
         if (plan_.reserved == plan_.ready) return true;
+        if (file_backed_) return copy_file_safe_batch(tier, err);
         if (sent_) {
             const auto rc = cudaStreamQuery(copy_);
             if (rc == cudaErrorNotReady) return true;
             if (rc != cudaSuccess) { err = "decode copy stream failed"; return false; }
             plan_.publish(sent_);
+            if (!mtp_logged_ && DecodePlan::has(plan_.ready, DecodePlan::kDraft)) {
+                mtp_logged_ = true;
+                basalt::log::info("basalt mistral5", "decode copies: MTP layer published (512/512 experts in VRAM)");
+            }
         }
         pending_ = sent_ < plan_.copies.size();
         return true;
@@ -99,7 +178,7 @@ public:
 
     // Submit behind the target launch. Stop at each layer so another draft can consume it.
     bool submit(std::string& err) {
-        if (!pending_) return true;
+        if (!pending_ || file_backed_) return true;
         pending_ = false;
         constexpr int kBatch = 48;
         for (int i = 0; i < kBatch; ++i) {
@@ -130,9 +209,15 @@ public:
             }
             data_ = nullptr;
         }
+        if (bounce_) {
+            cudaFreeHost(bounce_);
+            bounce_ = nullptr;
+        }
         plan_ = {};
         sent_ = 0;
         pending_ = false;
+        file_backed_ = false;
+        mtp_logged_ = false;
         return true;
     }
 };

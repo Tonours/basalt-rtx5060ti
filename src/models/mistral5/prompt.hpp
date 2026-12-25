@@ -231,6 +231,7 @@ private:
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
+        bool from_file = false;   // `host` points into the unpermuted pack file (needs sparse_down permute on GPU)
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
@@ -273,6 +274,9 @@ private:
     bool ping_direct_peers(std::string& err);
     void* gdp_tc_scr_ = nullptr;
     size_t gdp_tc_bytes_ = 0;
+    uint8_t* sparse_perm_scr_ = nullptr;
+    size_t sparse_perm_bytes_ = 0;
+    std::vector<uint8_t*> unperm_downs_;
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
 };
 

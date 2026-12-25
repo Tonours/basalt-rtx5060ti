@@ -380,7 +380,8 @@ bool ExpertTier::attach(std::string& err) {
 bool ExpertTier::init_sparse_down(std::string& err) {
     namespace kc = kernels::cpu;
     if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
-    if (homes_.file > 0 || !peers_.empty() || any_per_expert() || homes_.main + cover_ != n_expert_) return true;
+    if (!peers_.empty() || any_per_expert() || homes_.main + cover_ + homes_.file != n_expert_) return true;
+    if (homes_.file > 0 && cover_ <= 0) return true;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
     for (int l = 0; l < n_layers_; ++l) {
@@ -455,7 +456,11 @@ bool ExpertTier::init_sparse_down(std::string& err) {
     sparse_down_ = true;
     for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (homes_.main > 0)
+    if (homes_.file > 0)
+        basalt::log::info(s_.area.c_str(),
+                          "sparse column-major W_down: %d layers x (%d VRAM + %d RAM, %d file on-demand) experts permuted in %.2f s",
+                          n_layers_, homes_.main, cover_, homes_.file, dt);
+    else if (homes_.main > 0)
         basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
                           n_layers_, homes_.main, cover_, dt);
     else

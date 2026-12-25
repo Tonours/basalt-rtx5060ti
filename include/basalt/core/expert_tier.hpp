@@ -796,6 +796,7 @@ private:
     FileReads::ReadState read_states_[kMaxK] = {};
     int read_index_[kMaxK] = {};                 ///< its entry -> blob in the current batch (duplicate picks share a blob)
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
+    bool read_permuted_[kMaxK] = {};             ///< blob -> down matrix already permuted for sparse_down_
     int read_layer_ = 0;
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     bool visit_reads_ = false;              ///< visit, not lookup, reads the file experts

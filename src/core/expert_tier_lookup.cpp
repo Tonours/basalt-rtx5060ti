@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "expert_tier_internal.hpp"
 
@@ -507,6 +508,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
         read_experts_[read] = e;
+        read_permuted_[read] = false;
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
                           ram_[(size_t) layer] + (size_t) slot * el.blob_bytes, &read_states_[read]});
         reading[i] = true;
@@ -529,11 +531,33 @@ bool ExpertTier::visit(int layer, const int32_t* ids, int k, bool* reading, std:
 
 int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err) {
     const int n = reads_.next_landed(read_states_, read_index_, reading, landed, k);
+    if (n > 0 && sparse_down_ && !direct_vram_ssd_) {
+        const size_t down_off = fmt_[(size_t) read_layer_].down_off;
+        for (int i = 0; i < k; ++i) {
+            if (!landed[i]) continue;
+            const int b = read_index_[i];
+            if (b >= 0 && (size_t) b < blobs_.size() && !read_permuted_[b]) {
+                kernels::cpu::mxfp4_permute_down_colmajor(blobs_[(size_t) b].dst + down_off, s_.n_embd, s_.n_ff);
+                read_permuted_[b] = true;
+            }
+        }
+    }
     return (n > 0 || finish_reads(err)) ? n : -1;
 }
 
 bool ExpertTier::finish_reads(std::string& err) {
-    if (reads_.wait(err)) return true;
+    if (reads_.wait(err)) {
+        if (sparse_down_ && !direct_vram_ssd_) {
+            const size_t down_off = fmt_[(size_t) read_layer_].down_off;
+            for (size_t i = 0; i < blobs_.size(); ++i) {
+                if (!read_permuted_[i]) {
+                    kernels::cpu::mxfp4_permute_down_colmajor(blobs_[i].dst + down_off, s_.n_embd, s_.n_ff);
+                    read_permuted_[i] = true;
+                }
+            }
+        }
+        return true;
+    }
     if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
     // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
     if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);

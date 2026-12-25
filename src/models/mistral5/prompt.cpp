@@ -5,6 +5,7 @@
 
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/region_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
@@ -268,6 +269,14 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
+    sparse_perm_scr_ = nullptr;
+    sparse_perm_bytes_ = 0;
+    if (ok && stage_n_ > 0 && m_.tier() && m_.tier()->sparse_down() && m_.tier()->spill().experts > 0) {
+        const size_t down_b = (size_t) g.n_latent * (size_t) (g.n_ff_exp / 32) * 17u;
+        const size_t want_b = 4 * down_b;
+        sparse_perm_scr_ = (uint8_t*) a(want_b);
+        sparse_perm_bytes_ = sparse_perm_scr_ ? want_b : 0;
+    }
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -303,6 +312,8 @@ void PromptPath::free_all() {
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
     gdp_tc_scr_ = nullptr;
     gdp_tc_bytes_ = 0;
+    sparse_perm_scr_ = nullptr;
+    sparse_perm_bytes_ = 0;
     hold_ = false;
     inp_alias_ = false;
     own_scan_bufs_ = false;
@@ -561,6 +572,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 Staged x{0, e, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
+                x.from_file = x.host && src.pinned == nullptr;
                 if (!x.host) {   // a second card's home
                     if (!src.peer || nb >= bounce_.n) {
                         free_all();
@@ -703,6 +715,9 @@ bool PromptPath::issue(int l, int rows, std::string& err, const uint8_t* used) {
         batch_src_.push_back(x.host);
         batch_len_.push_back(x.bytes);
     };
+    const bool perm_file = m_.tier()->sparse_down() && sparse_perm_scr_ != nullptr;
+    const size_t down_off = perm_file ? m_.tier()->fmt(l).down_off : 0;
+    unperm_downs_.clear();
     for (Staged& x : ram_[(size_t) l]) {
         if (!x.host) continue;
         const bool want = !used || used[(size_t) x.expert] != 0;
@@ -715,6 +730,15 @@ bool PromptPath::issue(int l, int rows, std::string& err, const uint8_t* used) {
         } else {
             uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
             cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+            if (perm_file && x.from_file) unperm_downs_.push_back(to + down_off);
+        }
+    }
+    if (!unperm_downs_.empty()) {
+        const Geometry& g = m_.geo();
+        if (core::permute_mxfp4_down_colmajor_batch(unperm_downs_.data(), (int) unperm_downs_.size(), g.n_latent,
+                                                    g.n_ff_exp, sparse_perm_scr_, sparse_perm_bytes_, copy_) != cudaSuccess) {
+            err = "cannot permute file-backed expert W_down during prompt staging";
+            return false;
         }
     }
     // Both halves are free at the start of a pass. On wide chunks the dense blocks can
