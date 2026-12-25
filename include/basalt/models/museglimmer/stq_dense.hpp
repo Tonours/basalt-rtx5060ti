@@ -93,7 +93,7 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
 int stq_dense_parts(const StqDenseMat& m, int T);
 
 /// Same as stq_dense_gemm, skipping input Hadamard+scale when sc.act_hi/sc.act_inv were populated by a fused producer.
-/// A null `y` leaves the inner product to a fused consumer (add_norm_stq, ffn_end, draft_glue.hpp's).
+/// A null `y` leaves the inner product to a fused consumer (add_norm_stq, ffn_end, attn_prep, attn_decode, draft_glue.hpp's).
 void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDecodeScratch& sc,
                             void* stream);
 

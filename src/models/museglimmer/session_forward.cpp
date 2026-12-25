@@ -110,7 +110,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.pos = a.pos + r0;
         g.gate = a.gate + (size_t) r0 * a.ld_gate;
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
-        if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
+        g.stq_r0 = a.stq_r0 + r0;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
@@ -309,9 +309,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act (or x.stq when qgkv_prepped)
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
+        const bool fuse_qgkv = !adapted_ && w.stq_qgkv.blob;   // the attention takes the projections as their product leaves them
         if (w.stq_qgkv.blob) {
-            if (qgkv_prepped) stq_dense_gemm_prepped(dense_of(w.stq_qgkv), x.qg, QG, rows, x.stq, st);
-            else stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+            float* y = fuse_qgkv ? nullptr : x.qg;
+            if (qgkv_prepped) stq_dense_gemm_prepped(dense_of(w.stq_qgkv), y, QG, rows, x.stq, st);
+            else stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, y, QG, rows, x.stq, st);
         } else {
             product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         }
@@ -319,6 +321,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+        if (fuse_qgkv) p.qgkv = stq_inner(dense_of(w.stq_qgkv), rows, x.stq);
         p.pos = pos;
         p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
         p.sh = s;
@@ -351,7 +354,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             }
         }
         Attn a;
-        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
+        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.qgkv = p.qgkv, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
         // chunk_bound already reaches its 64-block limit at 1024 keys. The grid can cover the whole context
         // on every replay. Each row still selects its own chunks from its staged position on the device.

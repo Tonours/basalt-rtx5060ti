@@ -7,7 +7,7 @@
 //   - SwiGLU epilogue (BF16 + FP32) and full fused MLP (gate+up+SwiGLU+down) parity and T-invariance
 //   - mixed-rate fused MLP (the -v2 packs' gate/up/down rates): dual vs fallback gate+up launches, FP64 parity, T-invariance
 //   - CUDA graph capture and replay bitwise identity
-//   - what is fused around the products against the kernels it stands for: the norms
+//   - what is fused around the products against the kernels it stands for: the attention's preparation, merge and gate, the norms
 //   - optional --bench microbenchmark comparing STQ decode GB/s and us/call against NVFP4 wgemm
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -581,6 +581,97 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
     cudaFree(d_pos);
 }
 
+// The projections as their product leaves them (a null y), read by attn_prep and by attn_decode's merge, against the same calls
+// over its finished rows: the queries, the caches and the next product's input to the bit, over a window's ring and over global
+// caches, at widths whose product leaves one sum or its quarters', the attention's rows in groups (stq_r0).
+void test_projections_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+    constexpr int H = 32, KV = 2, HD = mg::kHeadDim, QD = H * HD, KD = KV * HD, QG = 2 * (QD + KD), E = 6656, T_MAX = 33;
+    constexpr int CAP = 4096, POS = 3000;
+    HostStqMat m;
+    m.fill_random(QG, E, 56, 7301);
+    m.upload();
+    std::vector<float> rounded;
+    const std::vector<uint16_t> x = to_bf16(make_inputs(T_MAX, E, 7302), rounded);
+    std::vector<int32_t> pos((size_t) T_MAX);
+    for (int t = 0; t < T_MAX; ++t) pos[(size_t) t] = POS + t;
+    std::vector<float> lo(mg::rope_lo_floats(HD)), hi(mg::rope_hi_floats(HD, CAP));
+    mg::rope_tables(HD, HD / 2, 1e4, CAP, lo.data(), hi.data());
+    const auto up = [](const auto& v) {
+        void* d = nullptr;
+        need_cuda(cudaMalloc(&d, v.size() * sizeof(v[0])), "projections: malloc");
+        need_cuda(cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice), "projections: copy");
+        return d;
+    };
+    void *d_x = up(x), *d_pos = up(pos), *d_lo = up(lo), *d_hi = up(hi);
+    float *d_qg = nullptr, *d_q = nullptr, *d_scr = nullptr;
+    need_cuda(cudaMalloc(&d_qg, (size_t) T_MAX * QG * 4), "projections: rows");
+    need_cuda(cudaMalloc(&d_q, (size_t) T_MAX * QD * 4), "projections: queries");
+    need_cuda(cudaMalloc(&d_scr, mg::attn_scratch_floats(mg::kRows, H, HD) * 4), "projections: scratch");
+
+    std::mt19937 rng(7303);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    struct Cache {
+        const char* name;
+        mg::KvType type;
+        int window;
+    };
+    for (const Cache& c : {Cache{"a window's fp16 ring", mg::KvType::F16, 2048}, Cache{"a global NVFP4 cache", mg::KvType::N4, 0},
+                           Cache{"a global fp16 cache", mg::KvType::F16, 0}}) {
+        const int64_t cell = mg::kv_cell_bytes(c.type, KV, HD);
+        std::vector<uint8_t> cells((size_t) (CAP * cell));
+        for (int64_t i = 0; i < CAP; ++i) {
+            uint8_t* at = cells.data() + i * cell;
+            if (c.type == mg::KvType::F16)
+                for (int j = 0; j < KD; ++j) reinterpret_cast<__half*>(at)[j] = __float2half(nd(rng));
+            else
+                for (int j = 0; j < (int) cell; ++j) at[j] = (uint8_t) (j < KD / 2 ? rng() : 0x30 + rng() % 16);   // codes, then scales
+        }
+        void *d_k0 = up(cells), *d_k = up(cells), *d_v = up(cells);
+        // the window of T rows: everything its layer leaves
+        const auto run = [&](int T, bool fused) {
+            for (void* d : {d_k, d_v}) need_cuda(cudaMemcpyAsync(d, d_k0, cells.size(), cudaMemcpyDeviceToDevice, st), "projections: cache");
+            const basalt::kernels::PdlScope overlap(true, true);
+            for (int again = 0; again < 3; ++again) {
+                mg::stq_dense_gemm(m.dev(), d_x, true, fused ? nullptr : d_qg, QG, T, sc, st);
+                mg::Prep p;
+                if (fused) p.qgkv = mg::stq_inner(m.dev(), T, sc);
+                else p.q = d_qg, p.k = d_qg + 2 * QD, p.v = d_qg + 2 * QD + KD, p.ldq = p.ldk = p.ldv = QG;
+                p.pos = static_cast<int32_t*>(d_pos), p.q_scale = 0.25f;
+                p.rope = {static_cast<float*>(d_lo), static_cast<float*>(d_hi)};
+                p.sh = {H, KV, HD, c.window ? HD / 2 : 0, c.window}, p.kv_type = c.type;
+                p.q_out = d_q, p.decode = true, p.warm_keys = 2048;
+                p.kv.c[0] = {d_k, d_v, CAP, 0, 0};
+                mg::attn_prep(p, T, st);
+                for (int r0 = 0; r0 < T; r0 += mg::kRows) {
+                    mg::Attn a;
+                    a.q = d_q + (size_t) r0 * QD, a.pos = p.pos + r0, a.sh = p.sh, a.kv_type = c.type, a.kv = p.kv;
+                    if (fused) a.qgkv = p.qgkv;
+                    else a.gate = d_qg + (size_t) r0 * QG + QD, a.ld_gate = QG;
+                    a.max_keys = c.window ? c.window : CAP, a.scratch = d_scr;
+                    a.stq_suh = m.d_suh, a.stq_hi = sc.act_hi, a.stq_inv = sc.act_inv, a.stq_r0 = r0, a.stq_T = T;
+                    mg::attn_decode(a, std::min(mg::kRows, T - r0), st);
+                }
+            }
+            need_cuda(cudaStreamSynchronize(st), "projections: sync");
+            std::vector<uint8_t> left;
+            const auto take = [&](const void* d, size_t bytes) {
+                left.resize(left.size() + bytes);
+                need_cuda(cudaMemcpy(left.data() + left.size() - bytes, d, bytes, cudaMemcpyDeviceToHost), "projections: read");
+            };
+            take(d_q, (size_t) T * QD * 4), take(d_k, cells.size()), take(d_v, cells.size());
+            take(sc.act_hi, (size_t) T * QD * 2), take(sc.act_inv, (size_t) T * (QD / 128) * 4);
+            return left;
+        };
+        std::string bad;
+        for (int T : {1, 8, 16, 33})
+            if (run(T, true) != run(T, false)) bad += " " + std::to_string(T);
+        check(bad.empty(), std::string("the projections as their product leaves them, over ") + c.name +
+                               ": bit-identical to its rows at T=1, 8, 16, 33" + (bad.empty() ? "" : ", not at" + bad));
+        for (void* d : {d_k0, d_k, d_v}) cudaFree(d);
+    }
+    for (void* d : {d_x, d_pos, d_lo, d_hi, (void*) d_qg, (void*) d_q, (void*) d_scr}) cudaFree(d);
+}
+
 // A sublayer's output as its product leaves it (a null y), read by add_norm_stq and by ffn_end, against the same calls over its
 // finished rows: the residual and the next products' input to the bit, at widths whose product leaves one sum or its quarters'.
 void test_sublayer_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st) {
@@ -879,6 +970,7 @@ int main(int argc, char** argv) {
     test_swiglu_mlp_and_graph(sc, st);
     test_mixed_rate_mlp(sc, st);
     test_attn_merge_stq_fusion(sc, st);
+    test_projections_fusion(sc, st);
     test_sublayer_fusion(sc, st);
     test_glue_stq_fusion(sc, st);
     if (bench) run_bench(sc, st);

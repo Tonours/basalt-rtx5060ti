@@ -10,6 +10,7 @@
 
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/models/museglimmer/stq_dense.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -121,6 +122,7 @@ struct Prep {
     const float* k = nullptr;
     const float* v = nullptr;
     int64_t ldq = 0, ldk = 0, ldv = 0;
+    StqInner qgkv;                       ///< in their place, what the product of [q | gate | k | v] left (null u: none)
     const int32_t* pos = nullptr;        ///< each row's position [rows]
     float q_scale = 1.f;                 ///< the queries' factor after their norm (the model's and the softmax's scale)
     RopeTab rope;
@@ -149,6 +151,7 @@ struct Attn {
     const int32_t* pos = nullptr;
     const float* gate = nullptr;         ///< the gate projection: row r's [n_head * hd] at gate + r * ld_gate
     int64_t ld_gate = 0;
+    StqInner qgkv;                       ///< in its place, what the product of [q | gate | k | v] left, whose row stq_r0 is row 0
     LayerShape sh;
     KvType kv_type = KvType::F16;
     KvSegs kv;
@@ -159,7 +162,7 @@ struct Attn {
     const uint16_t* stq_suh = nullptr;   ///< optional fused STQ attn_o input Hadamard+scale (head_dim == 128)
     uint16_t* stq_hi = nullptr;          ///< StqDecodeScratch::act_hi (tile-major, stride stq_T rows)
     float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
-    int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
+    int stq_r0 = 0;                      ///< the enclosing decode window's row that is row 0 here (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
 };
 /// The rows a tree window keeps: from its root (row 0) down through the child whose token is its parent's pick. Writes them

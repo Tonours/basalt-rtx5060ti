@@ -42,22 +42,30 @@ __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
 }
 
 // The rotation of a head row held across the warp: lanes 0..15 hold the first half's dims, 16..31 their partners. Dim i
-// (i < rot) becomes x_i cos - x_{i+h} sin, its partner x_{i+h} cos + x_i sin, the angle's cos and sin from the tables.
-__device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos, const RopeTab& t) {
+// (i < rot) becomes x_i cos - x_{i+h} sin, its partner x_{i+h} cos + x_i sin, the angle's cos and sin from the tables: `turn`,
+// the lane's four of them, loaded ahead of the values.
+__device__ __forceinline__ void angles(float2 (&turn)[D], int lane, int rot, int pos, const RopeTab& t) {
     constexpr int H = kHeadDim / 2;
-    float other[D];
-#pragma unroll
-    for (int i = 0; i < D; ++i) other[i] = __shfl_xor_sync(0xffffffffu, x[i], 16);
-    const bool hi = lane >= 16;
     const float2* lo_row = reinterpret_cast<const float2*>(t.lo) + (size_t) (pos & 255) * H;
     const float2* hi_row = reinterpret_cast<const float2*>(t.hi) + (size_t) (pos >> 8) * H;
 #pragma unroll
     for (int i = 0; i < D; ++i) {
         const int d = (lane & 15) * D + i;   // the pair's first dim
+        turn[i] = make_float2(1.f, 0.f);
         if (d >= rot) continue;
         const float2 a = hi_row[d], b = lo_row[d];
-        const float c = a.x * b.x - a.y * b.y, s = a.y * b.x + a.x * b.y;
-        x[i] = hi ? x[i] * c + other[i] * s : x[i] * c - other[i] * s;
+        turn[i] = make_float2(a.x * b.x - a.y * b.y, a.y * b.x + a.x * b.y);
+    }
+}
+__device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, const float2 (&turn)[D]) {
+    float other[D];
+#pragma unroll
+    for (int i = 0; i < D; ++i) other[i] = __shfl_xor_sync(0xffffffffu, x[i], 16);
+    const bool hi = lane >= 16;
+#pragma unroll
+    for (int i = 0; i < D; ++i) {
+        const float c = turn[i].x, s = turn[i].y;
+        if ((lane & 15) * D + i < rot) x[i] = hi ? x[i] * c + other[i] * s : x[i] * c - other[i] * s;
     }
 }
 
@@ -149,28 +157,37 @@ __device__ __forceinline__ void write_terms(float (&x)[D], int lane, int g, int 
     }
 }
 
+// kParts: the partial sums p.qgkv's product left, or 0: p.q, p.k and p.v. What is older than the window is loaded before the wait.
+template <int kParts>
 __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     if (p.warm_keys > 0) warm_keys(p, rows);
-    bk::pdl_launch_dependents();   // the attention after it reads nothing before its own wait
-    bk::pdl_wait();
     const int lane = threadIdx.x & 31;
     const int item = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
     const LayerShape& sh = p.sh;
-    if (item >= sh.n_head + 2 * sh.n_kv || r >= rows) return;
-    const int pos = p.pos[r];
-    float x[D];
-    const float* src;
-    int kind;   // 0 q, 1 k, 2 v
-    int head;
-    if (item < sh.n_head) {
-        kind = 0, head = item, src = p.q + (size_t) r * p.ldq + (size_t) head * kHeadDim;
-    } else if (item < sh.n_head + sh.n_kv) {
-        kind = 1, head = item - sh.n_head, src = p.k + (size_t) r * p.ldk + (size_t) head * kHeadDim;
-    } else {
-        kind = 2, head = item - sh.n_head - sh.n_kv, src = p.v + (size_t) r * p.ldv + (size_t) head * kHeadDim;
+    const bool on = item < sh.n_head + 2 * sh.n_kv && r < rows;
+    const int kind = item < sh.n_head ? 0 : item < sh.n_head + sh.n_kv ? 1 : 2;   // 0 q, 1 k, 2 v
+    const int head = kind == 0 ? item : kind == 1 ? item - sh.n_head : item - sh.n_head - sh.n_kv;
+    const int out = ((kind == 0 ? 0 : sh.n_head) + item) * kHeadDim + lane * D;   // in [q | gate | k | v]
+    int pos = 0;
+    uint2 svh = {};
+    float2 turn[D];
+    if (on) {
+        pos = p.pos[r];
+        if constexpr (kParts > 0) svh = stq_detail::load_half4(p.qgkv.svh + out);
+        if (kind < 2) angles(turn, lane, sh.rot, pos, p.rope);
     }
-    const float4 v4 = *reinterpret_cast<const float4*>(src + lane * D);
-    x[0] = v4.x, x[1] = v4.y, x[2] = v4.z, x[3] = v4.w;
+    bk::pdl_launch_dependents();   // the attention after it reads nothing before its own wait
+    bk::pdl_wait();
+    if (!on) return;
+    float4 v4;
+    if constexpr (kParts > 0) {
+        const StqInner& y = p.qgkv;
+        v4 = stq_detail::turn128warp(stq_detail::inner4<kParts>(y.u + (size_t) r * y.rows + out, (size_t) y.T * y.rows), svh, lane);
+    } else {
+        const float* src = kind == 0 ? p.q + (size_t) r * p.ldq : kind == 1 ? p.k + (size_t) r * p.ldk : p.v + (size_t) r * p.ldv;
+        v4 = *reinterpret_cast<const float4*>(src + head * kHeadDim + lane * D);
+    }
+    float x[D] = {v4.x, v4.y, v4.z, v4.w};
     if (kind < 2) {   // the weightless norm (eps inside the root, as the reference's pow(mean + eps, -0.5))
         float ss = 0.f;
 #pragma unroll
@@ -179,7 +196,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         const float f = kind == 0 ? inv * p.q_scale : inv;
 #pragma unroll
         for (int i = 0; i < D; ++i) x[i] *= f;
-        rotate(x, lane, sh.rot, pos, p.rope);
+        rotate(x, lane, sh.rot, turn);
     }
     if (kind == 0 && p.decode && p.kv_type == KvType::N4) {
         const int i = head % kMaxGroup;
@@ -250,57 +267,77 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
 
 // ---- decode attention: the chunks on the tensor cores (attn_mma.cu, attn_fp4.cu, attn_win.cu), then their merge
 
-// grid (row * n_head), a thread per dim: the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed
-// once; the output times sigmoid(gate), as the next product's bf16 rows.  Every value is read in one pass after the wait;
-// the max is exact in any order, the sums run in chunk order as a loop over the chunks would.
-__global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) {
+// A warp a (row, head): the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed once; the output times
+// sigmoid(gate), as the next product's input. The gate, ready since before the attention, is worked out before the wait (kParts
+// as prep_kernel's); the chunks are read after it, kAtOnce in a pass. The max is exact in any order, the sums run in chunk order
+// as a loop over the chunks would.
+constexpr int kMergeWarps = 4;
+template <int kParts, int kAtOnce>
+__global__ void __launch_bounds__(32 * kMergeWarps) attn_merge_kernel(Attn a, int rows) {
+    using namespace stq_detail;
     bk::pdl_launch_dependents();   // the product after it stages its weights while the attention ends
-    bk::pdl_wait();
-    __shared__ float wt[kMaxChunks], ls[kMaxChunks], wmax[kHeadDim / 32];
-    __shared__ float fwht_sm[kHeadDim];
-    __shared__ float inv_l;
+    __shared__ float wt[kMergeWarps][kMaxChunks], ls[kMergeWarps][kMaxChunks];
     const LayerShape& sh = a.sh;
     constexpr int hd = kHeadDim;
-    const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head, d = threadIdx.x, lane = d & 31;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, item = blockIdx.x * kMergeWarps + warp;
+    const int r = item / sh.n_head, head = item % sh.n_head, off = head * hd + 4 * lane;
     if (r >= rows) return;
     const Split sp = split_of(a.pos[r], sh.window, cut_of(a.kv_type, sh.window));
-    const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
-    const float* part = a.scratch + at * hd;
-    const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
-    float m = -INFINITY;
-    if (d < kMaxChunks && d < sp.chunks) {
-        const float2 v = *reinterpret_cast<const float2*>(ml + 2 * d);
-        m = v.x;
-        ls[d] = v.y;
+    float4 g;
+    if constexpr (kParts > 0) {
+        const StqInner& y = a.qgkv;
+        const int out = sh.n_head * hd + off;   // in [q | gate | k | v]
+        g = turn128warp(inner4<kParts>(y.u + (size_t) (a.stq_r0 + r) * y.rows + out, (size_t) y.T * y.rows), load_half4(y.svh + out), lane);
+    } else {
+        g = *reinterpret_cast<const float4*>(a.gate + (size_t) r * a.ld_gate + off);
     }
-    float M = m;
+    const auto sigmoid = [](float v) { return 1.0f / (1.0f + expf(-v)); };
+    g = make_float4(sigmoid(g.x), sigmoid(g.y), sigmoid(g.z), sigmoid(g.w));
+    uint2 suh = {};
+    if (a.stq_suh) suh = load_half4(a.stq_suh + off);
+    bk::pdl_wait();
+    const size_t at = (size_t) item * kMaxChunks;
+    const float4* part = reinterpret_cast<const float4*>(a.scratch + at * hd + 4 * lane);
+    const float2* ml = reinterpret_cast<const float2*>(a.scratch + part_ml(rows, sh.n_head) + 2 * at);
+    constexpr int kHeld = (kMaxChunks + 31) / 32;   // (max, sum) pairs a lane holds
+    float2 v[kHeld];
+    float4 p[kAtOnce];
+#pragma unroll
+    for (int k = 0; k < kHeld; ++k) v[k] = lane + 32 * k < sp.chunks ? ml[lane + 32 * k] : make_float2(-INFINITY, 0.f);
+#pragma unroll
+    for (int c = 0; c < kAtOnce; ++c) p[c] = part[(size_t) (c < sp.chunks ? c : 0) * (hd / 4)];
+    float M = v[0].x;
+#pragma unroll
+    for (int k = 1; k < kHeld; ++k) M = fmaxf(M, v[k].x);
 #pragma unroll
     for (int o = 16; o; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
-    if (lane == 0) wmax[d >> 5] = M;
-    __syncthreads();
-    M = wmax[0];
 #pragma unroll
-    for (int w = 1; w < kHeadDim / 32; ++w) M = fmaxf(M, wmax[w]);
-    if (d < kMaxChunks && d < sp.chunks) wt[d] = expf(m - M);
-    __syncthreads();
-    if (d == 0) {
-        float L = 0.f;
-        for (int c = 0; c < sp.chunks; ++c) L += ls[c] * wt[c];
-        inv_l = 1.0f / L;
+    for (int k = 0; k < kHeld; ++k)
+        if (lane + 32 * k < sp.chunks) wt[warp][lane + 32 * k] = expf(v[k].x - M), ls[warp][lane + 32 * k] = v[k].y;
+    __syncwarp();
+    float L = 0.f;
+    float4 A = {};
+#pragma unroll 1
+    for (int c0 = 0; c0 < sp.chunks; c0 += kAtOnce) {
+        if (c0) {
+#pragma unroll
+            for (int c = 0; c < kAtOnce; ++c) p[c] = part[(size_t) (c0 + c < sp.chunks ? c0 + c : 0) * (hd / 4)];
+        }
+#pragma unroll
+        for (int c = 0; c < kAtOnce; ++c)
+            if (c0 + c < sp.chunks) {
+                const float w = wt[warp][c0 + c];
+                L += ls[warp][c0 + c] * w;
+                A = make_float4(fmaf(p[c].x, w, A.x), fmaf(p[c].y, w, A.y), fmaf(p[c].z, w, A.z), fmaf(p[c].w, w, A.w));
+            }
     }
-    __syncthreads();
-    float A = 0.f;
-    for (int c = 0; c < sp.chunks; ++c) A = fmaf(part[(size_t) c * hd + d], wt[c], A);
-    const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
-    const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
-    if (a.stq_suh) {
-        const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * hd + d]));
-        const float v = stq_detail::fwht128(o * sv, fwht_sm, d);
-        stq_detail::split128_hi(v, wmax, reinterpret_cast<__half*>(a.stq_hi), a.stq_inv, 0, a.stq_r0 + r, a.stq_T,
-                                sh.n_head * hd, head, (unsigned) d);
-    } else {
-        static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
-    }
+    const float inv_l = 1.0f / L;
+    const float4 o = make_float4(A.x * inv_l * g.x, A.y * inv_l * g.y, A.z * inv_l * g.z, A.w * inv_l * g.w);
+    if (a.stq_suh)
+        pack128held(o, suh, reinterpret_cast<__half*>(a.stq_hi), a.stq_inv, 0, a.stq_r0 + r, a.stq_T, sh.n_head * hd, head, lane);
+    else
+        *reinterpret_cast<ushort4*>(static_cast<uint16_t*>(a.act) + (size_t) item * hd + 4 * lane) =
+            make_ushort4(bk::bf16_from_f32(o.x), bk::bf16_from_f32(o.y), bk::bf16_from_f32(o.z), bk::bf16_from_f32(o.w));
 }
 
 // Words i0 .. i0 + n - 1 of the path's rows into place, in order: row r of `base` is `stride` bytes long, in cell (w0 + r) % cap.
@@ -401,6 +438,20 @@ void check_shape(const LayerShape& sh) {
         sh.rot < 0 || sh.rot > sh.hd / 2)
         throw std::invalid_argument("museglimmer attention: unsupported shape");
 }
+// The projections as their product left them, for `rows` rows.
+void check_inner(const StqInner& y, const LayerShape& sh, int rows) {
+    if (y.u && (y.rows != 2 * (int64_t) (sh.n_head + sh.n_kv) * sh.hd || y.T < rows))
+        throw std::invalid_argument("museglimmer attention: not the projections' product");
+}
+
+template <int kAtOnce>
+void launch_merge(const Attn& a, int rows, cudaStream_t st) {
+    const auto kernel = !a.qgkv.u            ? attn_merge_kernel<0, kAtOnce>
+                        : a.qgkv.parts == 1 ? attn_merge_kernel<1, kAtOnce>
+                                            : attn_merge_kernel<stq_detail::kRowsParts, kAtOnce>;
+    const unsigned blocks = (unsigned) (rows * a.sh.n_head + kMergeWarps - 1) / kMergeWarps;
+    bk::launch_pdl(kernel, dim3(blocks), dim3(32 * kMergeWarps), 0, st, a, rows);
+}
 
 }  // namespace
 
@@ -409,8 +460,10 @@ void attn_prep(const Prep& p, int rows, void* stream) {
     check_shape(p.sh);
     if (p.decode && p.kv_type == KvType::N4 && p.sh.n_head != p.sh.n_kv * kMaxGroup)
         throw std::invalid_argument("museglimmer attn_prep: unsupported shape");
+    check_inner(p.qgkv, p.sh, rows);
     const int items = p.sh.n_head + 2 * p.sh.n_kv;
-    bk::launch_pdl(prep_kernel, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
+    const auto kernel = !p.qgkv.u ? prep_kernel<0> : p.qgkv.parts == 1 ? prep_kernel<1> : prep_kernel<stq_detail::kRowsParts>;
+    bk::launch_pdl(kernel, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
     check("attn_prep");
 }
 
@@ -454,11 +507,13 @@ size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows 
 void attn_decode(const Attn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(a.sh);
+    check_inner(a.qgkv, a.sh, a.stq_r0 + rows);
     cudaStream_t st = (cudaStream_t) stream;
     if (a.kv_type == KvType::N4) attn_chunks_fp4(a, rows, st);
     else if (a.kv_type == KvType::F16 && a.sh.window > 0) attn_chunks_win(a, rows, st);
     else attn_chunks(a, rows, st);
-    bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(kHeadDim), 0, st, a, rows);
+    if (cut_of(a.kv_type, a.sh.window).chunks <= 9) launch_merge<9>(a, rows, st);
+    else launch_merge<18>(a, rows, st);
     check("attn_merge");
 }
 
