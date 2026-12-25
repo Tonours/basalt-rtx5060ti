@@ -7,7 +7,7 @@
 // row a window or a prompt chunk reads is committed: a rejected draft's row sits at a position the next block writes
 // before it attends.
 // The matrices of its products come as the release stores them (NVFP4, the convolutions' BF16) or as STQ_PAIR1, each by its
-// type; a drafter that is STQ throughout (DraftGeometry::stq) runs the fused steps of draft_stq.cpp.
+// type; a drafter that is STQ throughout, in shapes the fused steps of draft_stq.cpp take, runs those (DraftGeometry::stq).
 // A draft: one block of `block` rows at positions pos .. pos + block - 1, the anchor (the token at pos) then the mask
 // token, each the model's NVFP4 embedding row without the model's embedding norm (the drafter was trained on the plain
 // rows); the five layers (spec/dflash2_block.hpp: the shared passes, the products here on the window gemm, NVFP4 as
@@ -58,8 +58,6 @@ struct DraftWeights {
     uint64_t bytes = 0;
 };
 
-/// Keep a full target window past the visible context so rejected lookup rows cannot overwrite live keys.
-inline int64_t draft_ring_cells(const DraftGeometry& d) { return (int64_t) d.window + kBatchRows; }
 /// One session's rings, in bytes (fp16 keys and values of every drafter layer).
 inline uint64_t draft_ring_bytes(const DraftGeometry& d) {
     return (uint64_t) d.layers * 2 * draft_ring_cells(d) * d.n_kv * d.hd * 2;

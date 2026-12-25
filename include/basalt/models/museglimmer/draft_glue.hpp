@@ -18,6 +18,10 @@
 
 namespace basalt::models::museglimmer {
 
+/// Whether these kernels hold a drafter: rows of E values, convolutions of `conv_group` channels a group, heads of `head_dim`,
+/// `layers` products of one norm's rows (a context's) and a window attention's scratch of `cells`.
+bool draft_glue_fits(int64_t E, int conv_group, int head_dim, int layers, int64_t cells);
+
 /// What a product of T rows left: [parts][T][rows] partial sums, and the scale of its outputs.
 struct StqInner {
     const float* u = nullptr;

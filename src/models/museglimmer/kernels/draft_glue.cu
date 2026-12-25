@@ -321,6 +321,13 @@ void need_next(const StqNext& n, int rows, const char* what) {
 
 }  // namespace
 
+bool draft_glue_fits(int64_t E, int conv_group, int head_dim, int layers, int64_t cells) {
+    const int64_t proj = conv_group > 0 ? 4 * E / conv_group : 0;   // a kernel projection's outputs
+    return E > 0 && E % kHad == 0 && E <= (int64_t) kRowWarps * kHeldBlocks * kHad && E <= (int64_t) kSumThreads * kHad && proj > 0 &&
+           conv_group % 4 == 0 && proj % kHad == 0 && proj <= kRowWarps * kHad && head_dim == kHad && layers <= kStqNextMax &&
+           bk::gqa_window_splits(cells, true) <= kSplitsHeld;
+}
+
 StqInner stq_inner(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
     return {sc.inner_u, m.svh, m.rows, T, stq_dense_parts(m, T)};
 }
