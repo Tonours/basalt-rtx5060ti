@@ -180,24 +180,30 @@ inline int64_t repeated_document_boundary(const std::vector<int32_t>& previous, 
     return same >= root + 256 && same < limit && turn - same <= 128 ? same : -1;
 }
 
-/// What a reply is likely to begin with: the tokens behind the last two places the prompt's last `key` tokens stood at
-/// before, as far as the two agree, at most `most`. A chat template opens every reply behind the same tokens.
+/// What a reply is likely to begin with, at most `most` tokens. A chat template opens every reply behind the same tokens,
+/// the prompt's last `key`, so the replies so far stand behind their earlier places. Each next token is the one that more
+/// than half of those that began with the tokens before it went on with, and at least two of them.
 template <class Token>
 std::vector<int32_t> reply_opening(const std::vector<Token>& ids, size_t key, size_t most) {
     std::vector<int32_t> out;
     if (ids.size() <= key) return out;
     const size_t end = ids.size() - key;
-    size_t later = 0;   // where the reply behind the last place began
-    for (size_t i = end; i-- > 0;) {
-        if (!std::equal(ids.begin() + (std::ptrdiff_t) end, ids.end(), ids.begin() + (std::ptrdiff_t) i)) continue;
-        const size_t at = i + key;
-        if (later == 0) {
-            later = at;
-            continue;
+    std::vector<size_t> at;   // the next token of each reply that began with `out`
+    for (size_t i = 0; i < end; ++i)
+        if (std::equal(ids.begin() + (std::ptrdiff_t) end, ids.end(), ids.begin() + (std::ptrdiff_t) i)) at.push_back(i + key);
+    while (out.size() < most) {
+        std::erase_if(at, [&](size_t p) { return p >= end; });
+        const size_t replies = at.size();
+        Token next{};   // the only one that more than half of them can share
+        size_t votes = 0;
+        for (const size_t p : at) {
+            if (votes == 0) next = ids[p];
+            votes = ids[p] == next ? votes + 1 : votes - 1;
         }
-        while (out.size() < most && later + out.size() < end && ids[at + out.size()] == ids[later + out.size()])
-            out.push_back((int32_t) ids[at + out.size()]);
-        break;
+        std::erase_if(at, [&](size_t p) { return ids[p] != next; });
+        if (at.size() < 2 || 2 * at.size() <= replies) break;
+        out.push_back((int32_t) next);
+        for (size_t& p : at) ++p;
     }
     return out;
 }
