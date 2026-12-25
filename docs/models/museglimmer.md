@@ -151,12 +151,15 @@ positions need copying. The sliding-window state is still saved in full. If the 
 fit, the server can drop them and save the full conversation as usual. `--kv-resident auto` always saves
 the full global KV, even when all global layers end up in host memory.
 
-The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
-log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
-its share of the window's rows, and the slots' drafter blocks run together in passes of up to 64 rows. A round's blocks
-have the rows its longest ask needs, an even number up to 16. From 16 slots a round takes one row a slot without drafts,
-which is faster there, and those rounds skip the drafter's view of the rows: once fewer slots run, a slot's drafter reads
-its context from its first drafted round on.
+The running slots decode together in batch windows of up to 64 rows, which read the weights once. A greedy request's
+tokens and log probabilities are the same alone and batched, drafted or not, unless the server ends its thinking inside a
+window: at a budget lowered because the context shortened the cap (any request without `max_tokens`), on a request to
+answer now, or by the loop guard. A draw with a seed can differ beside other requests: a request alone draws from the
+[screened head](../precision/museglimmer.md#summary)'s candidates, a batch from the whole head. Below 16 running slots each
+slot drafts into its share of the window's rows, and the slots' drafter blocks run together in passes of up to 64 rows. A
+round's blocks have the rows its longest ask needs, an even number up to 16. From 16 slots a round takes one row a slot
+without drafts, which is faster there, and those rounds skip the drafter's view of the rows: once fewer slots run, a slot's
+drafter reads its context from its first drafted round on.
 
 ## Drafter
 
