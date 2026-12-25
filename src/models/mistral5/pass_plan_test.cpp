@@ -8,8 +8,14 @@
 
 namespace {
 using basalt::models::mistral5::grid_lead;
+using basalt::models::mistral5::kPromptChunkFromOffCard;
+using basalt::models::mistral5::kPromptChunkFromPeer;
+using basalt::models::mistral5::kPromptPeerMinGpuPercent;
+using basalt::models::mistral5::kPromptPeerMinHomesPercent;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
+using basalt::models::mistral5::prompt_chunk_from;
+using basalt::models::mistral5::prompt_peer_resident;
 using basalt::models::mistral5::room_after;
 using basalt::models::mistral5::room_chunks;
 using basalt::models::mistral5::staging_need;
@@ -19,6 +25,13 @@ int failures = 0;
 void expect(int got, int want, const char* what) {
     if (got != want) {
         std::printf("FAIL: %s: %d chunks, expected %d\n", what, got, want);
+        ++failures;
+    }
+}
+
+void expect_true(bool got, const char* what) {
+    if (!got) {
+        std::printf("FAIL: %s\n", what);
         ++failures;
     }
 }
