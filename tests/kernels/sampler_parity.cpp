@@ -13,19 +13,25 @@
 using namespace sampler_parity_test;
 
 int main(int argc, char** argv) {
-    bool selftest = false, bench = false, split = false, drawn = false, dist = false;
+    bool selftest = false, bench = false, split = false, drawn = false, lists = false, dist = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--dist") dist = true;
         else if (std::string(argv[i]) == "--selftest") selftest = true;
         else if (std::string(argv[i]) == "--bench") bench = true;
         else if (std::string(argv[i]) == "--split") split = true;
         else if (std::string(argv[i]) == "--drawn") drawn = true;
-        else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench] [--split [--bench]] [--drawn] [--dist]\n"); return 2; }
+        else if (std::string(argv[i]) == "--lists") lists = true;
+        else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench] [--split [--bench]] [--drawn] [--lists [--bench]] [--dist]\n"); return 2; }
     }
     if (dist) return dist_loop();
     if (drawn) {
         const int bad = drawn_parity();
         std::printf(bad ? "DRAWN PARITY FAIL (%d)\n" : "DRAWN PARITY OK\n", bad);
+        return bad ? 1 : 0;
+    }
+    if (lists) {
+        const int bad = lists_parity(bench);
+        std::printf(bad ? "LISTS PARITY FAIL (%d)\n" : "LISTS PARITY OK\n", bad);
         return bad ? 1 : 0;
     }
     if (split) {

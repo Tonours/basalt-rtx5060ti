@@ -100,14 +100,16 @@ constexpr int kSplitBlockSpan = kSplitWarps * kSplitWarpSpan;   // 4,096 logits 
 constexpr int kSplitMaxBlocks = 64;                             // lists the merge holds: n_vocab <= 262,144
 constexpr int kSplitMaxRows = 256;                             // rows per split launch (the scratch's bound: a batch verify window)
 
-/// Merge `nl` (<= 64) lists of `k` candidates - list L at `lists[L * stride]`, each in the selection order and
-/// padded with sentinels - into their first `k`: `sink(i, value, id)` runs in every lane for i = 0..k-1 with the
-/// same pair.  Lane owns lists `lane` and `lane + 32`; a round takes the first of all heads and advances the list
-/// it came from.  An id is in one list at most (the lists cover disjoint logits), so exactly one head matches.
+/// Merge `nl` (<= 64) lists of `k` candidates, or `stride` where that is less - list L at `lists[L * stride]`, each in
+/// the selection order and padded with sentinels - into their first `k`: `sink(i, value, id)` runs in every lane for
+/// i = 0..k-1 with the same pair.  Lane owns lists `lane` and `lane + 32`; a round takes the first of all heads and
+/// advances the list it came from.  An id is in one list at most (the lists cover disjoint logits), so exactly one head
+/// matches.
 template <typename Sink>
 __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int stride, int k, int n_vocab,
                                                  Sink&& sink) {
     const int lane = (int) (threadIdx.x & 31);
+    const int len = k < stride ? k : stride;
     float hv[2];
     int hi[2], pos[2];
 #pragma unroll
@@ -132,7 +134,7 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
 #pragma unroll
             for (int m = 0; m < 2; ++m) {
                 if (hi[m] != bi) continue;
-                if (++pos[m] < k) {
+                if (++pos[m] < len) {
                     const int2 c = lists[(size_t) (lane + 32 * m) * stride + pos[m]];
                     hi[m] = c.x;
                     hv[m] = __int_as_float(c.y);
