@@ -97,6 +97,16 @@ int stq_dense_parts(const StqDenseMat& m, int T);
 void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDecodeScratch& sc,
                             void* stream);
 
+/// What a product of T rows left: [parts][T][rows] partial sums, and the scale of its outputs.
+struct StqInner {
+    const float* u = nullptr;
+    const uint16_t* svh = nullptr;
+    int64_t rows = 0;
+    int T = 0, parts = 1;
+};
+/// The sums stq_dense_gemm(m, .., nullptr, .., T, sc) and stq_dense_gemm_prepped leave.
+StqInner stq_inner(const StqDenseMat& m, int T, const StqDecodeScratch& sc);
+
 /// Same as stq_dense_swiglu, skipping dual input Hadamard+scale when sc.act_hi/sc.act_inv were populated by add_norm_stq.
 void stq_dense_swiglu_prepped(const StqDenseMat& gate, const StqDenseMat& up, uint16_t* act_h, float* y_f32, int T,
                               const StqDecodeScratch& sc, void* stream);

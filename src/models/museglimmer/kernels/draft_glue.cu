@@ -328,10 +328,6 @@ bool draft_glue_fits(int64_t E, int conv_group, int head_dim, int layers, int64_
            bk::gqa_window_splits(cells, true) <= kSplitsHeld;
 }
 
-StqInner stq_inner(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
-    return {sc.inner_u, m.svh, m.rows, T, stq_dense_parts(m, T)};
-}
-
 StqDecodeScratch stq_input_slot(const StqDecodeScratch& sc, int i, int T, int64_t K) {
     StqDecodeScratch s = sc;
     s.act_hi += (int64_t) i * T * K;

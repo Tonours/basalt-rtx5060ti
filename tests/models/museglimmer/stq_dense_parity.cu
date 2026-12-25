@@ -7,6 +7,7 @@
 //   - SwiGLU epilogue (BF16 + FP32) and full fused MLP (gate+up+SwiGLU+down) parity and T-invariance
 //   - mixed-rate fused MLP (the -v2 packs' gate/up/down rates): dual vs fallback gate+up launches, FP64 parity, T-invariance
 //   - CUDA graph capture and replay bitwise identity
+//   - what is fused around the products against the kernels it stands for: the norms
 //   - optional --bench microbenchmark comparing STQ decode GB/s and us/call against NVFP4 wgemm
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -580,6 +581,61 @@ void test_attn_merge_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st)
     cudaFree(d_pos);
 }
 
+// A sublayer's output as its product leaves it (a null y), read by add_norm_stq and by ffn_end, against the same calls over its
+// finished rows: the residual and the next products' input to the bit, at widths whose product leaves one sum or its quarters'.
+void test_sublayer_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+    constexpr int E = 6656, F = 19968, QD = 4096, T_MAX = 33;
+    HostStqMat o, down;
+    o.fill_random(E, QD, 56, 7401);
+    down.fill_random(E, F, 48, 7402);
+    o.upload(), down.upload();
+    std::vector<float> rounded;
+    const std::vector<uint16_t> in = to_bf16(make_inputs(T_MAX, F, 7403), rounded);
+    const std::vector<float> x0 = make_inputs(T_MAX, E, 7404), w = make_inputs(1, E, 7405), next = make_inputs(1, E, 7406);
+    uint16_t* d_in = nullptr;
+    float *d_x = nullptr, *d_y = nullptr, *d_w = nullptr, *d_next = nullptr;
+    need_cuda(cudaMalloc(&d_in, in.size() * 2), "sublayer: input");
+    need_cuda(cudaMalloc(&d_x, x0.size() * 4), "sublayer: residual");
+    need_cuda(cudaMalloc(&d_y, x0.size() * 4), "sublayer: rows");
+    need_cuda(cudaMalloc(&d_w, w.size() * 4), "sublayer: norm");
+    need_cuda(cudaMalloc(&d_next, next.size() * 4), "sublayer: next norm");
+    need_cuda(cudaMemcpy(d_in, in.data(), in.size() * 2, cudaMemcpyHostToDevice), "sublayer: copy input");
+    need_cuda(cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "sublayer: copy norm");
+    need_cuda(cudaMemcpy(d_next, next.data(), next.size() * 4, cudaMemcpyHostToDevice), "sublayer: copy next norm");
+    const auto run = [&](const HostStqMat& m, bool ffn, int T, bool fused) {
+        need_cuda(cudaMemcpy(d_x, x0.data(), (size_t) T * E * 4, cudaMemcpyHostToDevice), "sublayer: copy residual");
+        const basalt::kernels::PdlScope overlap(true, true);
+        for (int again = 0; again < 3; ++again) {
+            mg::stq_dense_gemm(m.dev(), d_in, true, fused ? nullptr : d_y, E, T, sc, st);
+            const mg::StqInner y = fused ? mg::stq_inner(m.dev(), T, sc) : mg::StqInner{d_y, nullptr, E, T, 1};
+            if (ffn) {
+                mg::FfnEnd fe;
+                fe.x = d_x, fe.mlp = y.u, fe.mlp_svh = y.svh, fe.mlp_parts = y.parts;
+                fe.n_post = d_w, fe.eps_post = 1e-8f, fe.next_w = d_next, fe.eps = 1e-5f;
+                fe.stq_suh = down.d_suh, fe.stq_hi = sc.act_hi, fe.stq_inv = sc.act_inv;
+                mg::ffn_end(fe, T, E, st);
+            } else {
+                mg::add_norm_stq(d_x, y.u, d_w, 1e-8f, d_next, 1e-5f, down.d_suh, down.d_suh + E, sc.act_hi, sc.act_inv, T, E, st, y.svh, y.parts);
+            }
+        }
+        need_cuda(cudaStreamSynchronize(st), "sublayer: sync");
+        const size_t inputs = ffn ? 1 : 2, nx = (size_t) T * E * 4, nh = inputs * (size_t) T * E * 2, ni = inputs * (size_t) T * (E / 128) * 4;
+        std::vector<uint8_t> left(nx + nh + ni);
+        need_cuda(cudaMemcpy(left.data(), d_x, nx, cudaMemcpyDeviceToHost), "sublayer: read residual");
+        need_cuda(cudaMemcpy(left.data() + nx, sc.act_hi, nh, cudaMemcpyDeviceToHost), "sublayer: read input");
+        need_cuda(cudaMemcpy(left.data() + nx + nh, sc.act_inv, ni, cudaMemcpyDeviceToHost), "sublayer: read scales");
+        return left;
+    };
+    for (const bool ffn : {false, true}) {
+        std::string bad;
+        for (int T : {1, 8, 16, 33})
+            if (run(ffn ? down : o, ffn, T, true) != run(ffn ? down : o, ffn, T, false)) bad += " " + std::to_string(T);
+        check(bad.empty(), std::string(ffn ? "ffn_end" : "add_norm_stq") + " over a product as it leaves it: bit-identical to its rows at T=1, 8, 16, 33" +
+                               (bad.empty() ? "" : ", not at" + bad));
+    }
+    for (void* d : {(void*) d_in, (void*) d_x, (void*) d_y, (void*) d_w, (void*) d_next}) cudaFree(d);
+}
+
 // Regression test for fused add_norm_stq + stq_dense_mlp_prepped and ffn_end(stq_suh) + stq_dense_gemm_prepped:
 // parity vs unfused BF16 path, residual bitwise identity, and row-invariance across T=1, 16, 33.
 void test_glue_stq_fusion(const mg::StqDecodeScratch& sc, cudaStream_t st) {
@@ -823,6 +879,7 @@ int main(int argc, char** argv) {
     test_swiglu_mlp_and_graph(sc, st);
     test_mixed_rate_mlp(sc, st);
     test_attn_merge_stq_fusion(sc, st);
+    test_sublayer_fusion(sc, st);
     test_glue_stq_fusion(sc, st);
     if (bench) run_bench(sc, st);
 

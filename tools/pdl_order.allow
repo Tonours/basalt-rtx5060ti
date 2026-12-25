@@ -73,4 +73,7 @@ basalt::models::mistral5::gdp_gate_norm_kernel p+24                             
 # never written in the chain; the residual x and the attention output y are read after the wait
 basalt::models::museglimmer::add_norm_kernel p+16
 basalt::models::museglimmer::add_norm_pack_kernel p+16,p+32
-basalt::models::museglimmer::add_norm_stq_warp_kernel p+16
+# its form between two STQ products adds their scales: suh0, suh1 of the product after it, y_svh of the one before it
+basalt::models::museglimmer::add_norm_stq_warp_kernel p+16,p+32,p+48,p+56,p+88
+# the scales of the gate and up products (svh_g, svh_u) and of the down product (down_suh)
+basalt::models::museglimmer::stq_dense_swiglu_kernel p+8,p+16,p+40

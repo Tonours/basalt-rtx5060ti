@@ -333,6 +333,9 @@ __device__ __forceinline__ float4 fwht128warp(float4 v, int lane) {
                        f[2] * 0.08838834764831845f, f[3] * 0.08838834764831845f);
 }
 
+// A lane's four fp16 scales (suh, svh) as they are stored.
+__device__ __forceinline__ uint2 load_half4(const uint16_t* p) { return *reinterpret_cast<const uint2*>(p); }
+
 // v times four fp16 scales read as `raw`; explicit __fmul_rn keeps the products out of a contraction with what follows.
 __device__ __forceinline__ float4 scaled4(float4 v, uint2 raw) {
     const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
@@ -344,9 +347,9 @@ __device__ __forceinline__ float4 scaled4(float4 v, uint2 raw) {
 __device__ __forceinline__ float4 turn128warp(float4 u, uint2 raw, int lane) { return scaled4(fwht128warp(u, lane), raw); }
 
 // Warp-level suh multiply (`raw_s`, the lane's four) + 128-point Hadamard + power-of-two FP16 block scaling (bit-identical to
-// fwht128 + split128_hi).
+// fwht128 + split128_hi). A warp that is not `on` stores nothing.
 __device__ __forceinline__ void pack128held(float4 v, uint2 raw_s, __half* __restrict__ hi, float* __restrict__ inv,
-                                            int m, int row, int T, int width, int b, int lane) {
+                                            int m, int row, int T, int width, int b, int lane, bool on = true) {
     const float4 hv = fwht128warp(scaled4(v, raw_s), lane);
     const float mx = fmaxf(fmaxf(fabsf(hv.x), fabsf(hv.y)), fmaxf(fabsf(hv.z), fabsf(hv.w)));
     const float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(mx)));
@@ -360,6 +363,7 @@ __device__ __forceinline__ void pack128held(float4 v, uint2 raw_s, __half* __res
     const unsigned z0 = __shfl_xor_sync(0xffffffffu, (lane & 2) ? p0 : q0, 2);
     const int slot = ((lane & 1) << 1) | ((lane >> 1) & 1);
     const size_t kt = (size_t) m * (size_t) (width >> 4) + (size_t) b * 8u + (size_t) (lane >> 2);
+    if (!on) return;
     reinterpret_cast<uint2*>(hi)[(kt * (size_t) T + (size_t) row) * 4u + (size_t) slot] =
         (lane & 2) ? make_uint2(z0, q0) : make_uint2(p0, z0);
     if (lane == 0) {
@@ -368,24 +372,35 @@ __device__ __forceinline__ void pack128held(float4 v, uint2 raw_s, __half* __res
     }
 }
 
-__device__ __forceinline__ void pack128warp(float4 v, const uint16_t* __restrict__ suh,
-                                            __half* __restrict__ hi, float* __restrict__ inv,
-                                            int m, int row, int T, int width, int b, int lane) {
-    pack128held(v, *reinterpret_cast<const uint2*>(suh + b * kHad + 4 * lane), hi, inv, m, row, T, width, b, lane);
-}
-
 // A decode product sums K in quarters and adds them in pairs, in whichever kernel they meet.
 constexpr int kRowsParts = 4;
 __device__ __forceinline__ float add_quarters(float q0, float q1, float q2, float q3) { return (q0 + q1) + (q2 + q3); }
 
-// Four outputs at `u` of a product that left its sum (parts == 1) or its quarters' (kRowsParts), `part` floats apart.
+// Four outputs of a product that left its sum (one part) or its quarters' (kRowsParts), `part` floats apart: the loads first, so
+// that several are in flight together, then the sum.
+template<int kParts>
+struct Inner4 {
+    static_assert(kParts == 1 || kParts == kRowsParts);
+    float4 q[kParts];
+    __device__ __forceinline__ void load(const float* u, size_t part) {
+#pragma unroll
+        for (int p = 0; p < kParts; ++p) q[p] = *reinterpret_cast<const float4*>(u + (size_t) p * part);
+    }
+    __device__ __forceinline__ float4 sum() const {
+        if constexpr (kParts == 1) return q[0];
+        else
+            return make_float4(add_quarters(q[0].x, q[1].x, q[2].x, q[3].x), add_quarters(q[0].y, q[1].y, q[2].y, q[3].y),
+                               add_quarters(q[0].z, q[1].z, q[2].z, q[3].z), add_quarters(q[0].w, q[1].w, q[2].w, q[3].w));
+    }
+};
+template<int kParts>
+__device__ __forceinline__ float4 inner4(const float* u, size_t part) {
+    Inner4<kParts> q;
+    q.load(u, part);
+    return q.sum();
+}
 __device__ __forceinline__ float4 inner4(const float* u, size_t part, int parts) {
-    const auto at = [&](int p) { return *reinterpret_cast<const float4*>(u + (size_t) p * part); };
-    const float4 a = at(0);
-    if (parts == 1) return a;
-    const float4 b = at(1), c = at(2), d = at(3);
-    return make_float4(add_quarters(a.x, b.x, c.x, d.x), add_quarters(a.y, b.y, c.y, d.y), add_quarters(a.z, b.z, c.z, d.z),
-                       add_quarters(a.w, b.w, c.w, d.w));
+    return parts == 1 ? inner4<1>(u, part) : inner4<kRowsParts>(u, part);
 }
 
 __device__ __forceinline__ float load_act(const void* x, bool x_bf16, size_t idx) {

@@ -22,16 +22,6 @@ namespace basalt::models::museglimmer {
 /// `layers` products of one norm's rows (a context's) and a window attention's scratch of `cells`.
 bool draft_glue_fits(int64_t E, int conv_group, int head_dim, int layers, int64_t cells);
 
-/// What a product of T rows left: [parts][T][rows] partial sums, and the scale of its outputs.
-struct StqInner {
-    const float* u = nullptr;
-    const uint16_t* svh = nullptr;
-    int64_t rows = 0;
-    int T = 0, parts = 1;
-};
-/// The sums stq_dense_gemm_prepped(m, nullptr, .., T, sc) leaves.
-StqInner stq_inner(const StqDenseMat& m, int T, const StqDecodeScratch& sc);
-
 /// The inputs the next products read: input i for a matrix of scale suh[i], in slot i of `hi` and `inv` laid for T rows
 /// (stq_input_slot).
 constexpr int kStqNextMax = 8;
