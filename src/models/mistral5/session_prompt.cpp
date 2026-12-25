@@ -150,6 +150,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     }
     win_pos_ = pos0 + rows;
     win_rows_ = 0;
+    win_committed_ = 0;
     return check(err);
 }
 

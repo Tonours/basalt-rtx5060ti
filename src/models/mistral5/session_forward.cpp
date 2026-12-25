@@ -112,6 +112,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     head_exact_ = head == 0 || !vhead;
     win_pos_ = pos0;
     win_rows_ = rows;
+    win_committed_ = 0;
     win_inplace_ = rows == 1;
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);

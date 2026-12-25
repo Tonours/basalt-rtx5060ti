@@ -252,10 +252,15 @@ Flow SessionRequest::read_to(int64_t to) {
     // with the rows before the last forced (decode_loop.hpp), a turn checkpoint among them saved behind it. Beside running
     // slots a model whose batch windows take such rows (prompt_fold_rows) leaves them to the request's slot. A read that
     // gave way goes on as it began.
+    const int64_t tail_lag = resumed_partial ? 0 : rt_.session().checkpoint_lag_rows();
+    if (fw <= 1 && to == turn_at && to < n - 1 && n - at <= rt_.session().first_window_rows() &&
+        lag_turn_checkpoint(to, turn_at, n - 1, tail_lag)) {
+        ck_to = turn_at;
+        to = n - 1;
+    }
     const bool in_windows = rt_.session().prompt_fold_rows() > 0 && (batch_first || (batch && rt_.batch_running()));
     if (fw <= 1 && !req_decode_only && next_block_ >= blocks_.size() && ppl == nullptr && (in_windows || !batch_first) &&
-        tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows(),
-                             resumed_partial ? 0 : rt_.session().checkpoint_lag_rows())) {
+        tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows(), tail_lag)) {
         fold_p0 = at;
         if (in_windows) batch_first = true, defer_read = at;
         else fold_turn = at < turn_at;

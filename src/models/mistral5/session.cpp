@@ -529,11 +529,14 @@ int64_t Session::keys_of(int64_t last) const {
 }
 
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
-// block's caches of the positions whose next token is now known.
-bool Session::settle(int64_t pos, std::string& err) {
+// block's caches of the positions whose next token is now known. When `keep_window` is true (a mid-window checkpoint
+// save behind the first decode window), commits [win_committed_..kept) while leaving the rest of the window intact for
+// the subsequent settle().
+bool Session::settle(int64_t pos, std::string& err, bool keep_window) {
     if (m_.tp2()) return settle_tp2(pos, err);
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
+        win_committed_ = 0;
         mtp_next_ = 0;
         ds_.drawn_active = false;
         ds_.drawn_n = 0;
@@ -550,50 +553,60 @@ bool Session::settle(int64_t pos, std::string& err) {
         return true;
     }
     const int64_t kept = pos - win_pos_;
-    if (kept < 1 || kept > win_rows_) {
+    if (kept < win_committed_ || kept > win_rows_ || (kept == 0 && win_committed_ == 0)) {
         err = "position " + std::to_string((long long) pos) + " is not reachable from the last window";
         return false;
     }
     const int n = (int) kept;
-    m_.experts()->settle_rows(win_row0_, n);
-    const GdpShape& gs = g_.gdp;
-    const int64_t cc = gs.conv_cols();
-    const int stride = win_rows_ > kRows ? kSoloRows : kRows;
-    if (n < win_rows_ && stride > kRows) {
-        // The multi-layer replay uses the batch stride. Replay a wider partial record one layer at a time.
-        const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-        for (int l = 0; l < g_.gdp_layers(); ++l) {
-            const size_t first = (size_t) l * stride;
-            gdp_commit(rec_conv_ + first * cc, rec_ab_ + first * gs.heads * (1 + gs.n), gs_ + l * sf, 1, n, gs, stream_);
+    const int prev = win_committed_;
+    const int delta = n - prev;
+    if (delta > 0) {
+        m_.experts()->settle_rows(win_row0_ + prev, delta);
+        const GdpShape& gs = g_.gdp;
+        const int64_t cc = gs.conv_cols();
+        const int64_t abw = (int64_t) gs.heads * (1 + gs.n);
+        const int stride = win_rows_ > kRows ? kSoloRows : kRows;
+        if (n < win_rows_ && stride > kRows) {
+            // The multi-layer replay uses the batch stride. Replay a wider partial record one layer at a time.
+            const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
+            for (int l = 0; l < g_.gdp_layers(); ++l) {
+                const size_t first = (size_t) l * stride + (size_t) prev;
+                gdp_commit(rec_conv_ + first * cc, rec_ab_ + first * abw, gs_ + l * sf, 1, delta, gs, stream_);
+            }
+        } else if (n < win_rows_) {
+            gdp_commit(rec_conv_ + (size_t) prev * cc, rec_ab_ + (size_t) prev * abw, gs_, g_.gdp_layers(), delta, gs, stream_);
+        } else if (win_inplace_) {
+            // The one-row window updated gs_ in place; gs_win_ was not written.
+        } else if (graphs_.empty()) {
+            // Batch windows read both addresses from the segment table staged each time.
+            // Once a solo graph captures them the two buffers must stay in their roles.
+            std::swap(gs_, gs_win_);
+        } else {
+            cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
         }
-    } else if (n < win_rows_) {
-        gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
-    } else if (win_inplace_) {
-        // The one-row window updated gs_ in place; gs_win_ was not written.
-    } else if (graphs_.empty()) {
-        // Batch windows read both addresses from the segment table staged each time.
-        // Once a solo graph captures them the two buffers must stay in their roles.
-        std::swap(gs_, gs_win_);
-    } else {
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+        gdp_conv_commit(rec_in_ + (size_t) prev * cc, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), delta, gs, stream_);
+        if (m_.mtp()) {
+            // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
+            const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
+            if (from < to) {
+                // State i predicts token i+1. The previous state sits immediately before the window's taps.
+                const size_t first = (size_t) (from + 1 - win_pos_);
+                const float* h = h_last_ + first * g_.n_embd;
+                if (!history_queue(from, (int) (to - from), win_tok_.data() + first, h) &&
+                    !mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err))
+                    return false;
+            }
+            cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+            mtp_next_ = to;
+        }
     }
-    gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
-    if (m_.mtp()) {
-        // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
-        const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
-        if (from < to) {
-            // State i predicts token i+1. The previous state sits immediately before the window's taps.
-            const size_t first = (size_t) (from + 1 - win_pos_);
-            const float* h = h_last_ + first * g_.n_embd;
-            if (!history_queue(from, (int) (to - from), win_tok_.data() + first, h) &&
-                !mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err))
-                return false;
-        }
-        cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-        mtp_next_ = to;
+    if (keep_window && n < win_rows_) {
+        win_committed_ = n;
+        return true;
     }
     win_pos_ = pos;
     win_rows_ = 0;
+    win_committed_ = 0;
     win_inplace_ = false;
     return true;
 }

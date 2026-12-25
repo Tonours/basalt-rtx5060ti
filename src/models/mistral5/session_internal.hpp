@@ -232,6 +232,8 @@ public:
     bool prompt_fold_with_company() const override { return true; }
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
+    int first_window_rows() const override { return m_.tp2() || m_.flags().reproducible ? 1 : kRows; }
+    int checkpoint_lag_rows() const override { return m_.tp2() || m_.flags().reproducible ? 0 : kRows; }
     void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
     bool copy_drafts() const override { return true; }
@@ -340,7 +342,7 @@ private:
     bool evict_graphs(int64_t keep_keys = -1);
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
-    bool settle(int64_t pos, std::string& err);
+    bool settle(int64_t pos, std::string& err, bool keep_window = false);
     void running_view(core::RunningState& st) const;
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
@@ -525,6 +527,7 @@ private:
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
+    int win_committed_ = 0;                  // rows already committed from the current window by a mid-window checkpoint
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
@@ -543,6 +546,7 @@ private:
     kernels::SamplerParams sampling_;
     bool has_sampling_ = false;
     int head_rows_ = 0;
+    int head_first_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;

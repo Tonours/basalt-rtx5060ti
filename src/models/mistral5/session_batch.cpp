@@ -131,11 +131,13 @@ void Session::batch_take(const model::BatchView& v, int i) {
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     win_pos_ = r.pos;
     win_rows_ = sg.rows;
+    win_committed_ = 0;
     win_inplace_ = sg.rows == 1;
     win_row0_ = sg.row0;
     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
     const int h = v.head[i];
     head_rows_ = h;
+    head_first_ = 0;
     head_exact_ = true;
     if (h == 0) return;
     const size_t V = (size_t) g_.n_vocab;

@@ -37,13 +37,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     bool tp2_synced = false;
     bool solo_synced = false;
+    const int head0 = r.row_tokens ? std::clamp(r.forced, 0, r.n_tokens - 1) : r.n_tokens - (r.next_token || r.logits ? 1 : 0);
     for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
         solo_synced = false;
         const int n = std::min(w_.R, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-        const bool want = r.row_tokens || (last && (r.next_token || r.logits));
-        const int head = !want ? 0 : r.row_tokens ? n : 1;
+        const int head = std::clamp(t0 + n - head0, 0, n);
+        const int first = t0 + n - head;
+        const bool want = head > 0;
         const bool no_modifiers =
             draws_.bias() == nullptr &&
             (r.sampling == nullptr ||
@@ -78,6 +80,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 return {model::Status::Error, "mistral5: " + err};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = head;
+            head_first_ = first;
             if (!want) continue;
             const int32_t* p = nullptr;
             bool compact = false;
@@ -86,7 +89,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 bk::SamplerParams sp;
                 if (r.sampling) sp = *r.sampling;
                 else { sp.greedy = true; sp.temperature = 0.f; }
-                sp.counter += (uint64_t) t0;
+                sp.counter += (uint64_t) first;
                 sp.logit_bias = draws_.bias();
                 sampling_ = sp;
                 history_len_ = 0;
@@ -94,7 +97,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                     return {model::Status::Error, "mistral5: the pick failed"};
                 p = pick_h_;
             } else {
-                p = draw(r, t0, head, stream_, err, &compact);
+                p = draw(r, first, head, stream_, err, &compact);
             }
             if (p && div && cudaMemcpyAsync(div_h_, div_d_[0], 3 * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the draft-in-verify read-back failed"};
@@ -111,7 +114,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 }
             }
             if (sync_ok && compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
-                p = draw(r, t0, head, stream_, err, nullptr);
+                p = draw(r, first, head, stream_, err, nullptr);
                 sync_ok = p && core::window_sync::host_sync(stream_) == cudaSuccess;
             }
             if (!sync_ok) {
@@ -124,7 +127,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 div_a_ = div_h_[0], div_tok_ = div_h_[1];
                 std::memcpy(&div_prob_, div_h_ + 2, sizeof(float));
             }
-            if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
+            if (r.row_tokens) std::copy(p, p + head, r.row_tokens + first);
             if (last && r.next_token) *r.next_token = p[head - 1];
             if (last && r.logits) {
                 if (!ensure_full_logits_tp2(err)) return {model::Status::Error, "mistral5: " + err};
@@ -141,6 +144,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
+        head_first_ = first;
         if (!want) continue;
         bool compact = false;
         const int32_t* p = nullptr;
@@ -148,7 +152,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             bk::SamplerParams sp;
             if (r.sampling) sp = *r.sampling;
             else { sp.greedy = true; sp.temperature = 0.f; }
-            sp.counter += (uint64_t) t0;
+            sp.counter += (uint64_t) first;
             sp.logit_bias = draws_.bias();
             sampling_ = sp;
             has_sampling_ = true;
@@ -161,16 +165,16 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 return {model::Status::Error, "mistral5: the pick failed"};
             p = pick_h_;
         } else {
-            p = draw(r, t0, head, stream_, err, &compact);
+            p = draw(r, first, head, stream_, err, &compact);
         }
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
         if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
-            p = draw(r, t0, head, stream_, err, nullptr);
+            p = draw(r, first, head, stream_, err, nullptr);
             if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the pick failed"};
         }
         solo_synced = true;
-        if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
+        if (r.row_tokens) std::copy(p, p + head, r.row_tokens + first);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
             core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
@@ -205,30 +209,33 @@ model::Result Session::set_logit_bias(const float* bias) {
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
-    if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
+    const int idx = row - head_first_;
+    if (idx < 0 || idx >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
     if (!ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
     int32_t t = 0;
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
+    if (!draws_.redraw(h, idx, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
     token = t;
     return {};
 }
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
-    if (row0 < 0 || n < 1 || row0 + n > head_rows_)
+    const int idx0 = row0 - head_first_;
+    if (idx0 < 0 || n < 1 || idx0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
     if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
+    if (draws_.logprobs(h, idx0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "mistral5: the log probabilities failed"};
     return {};
 }
 
 model::Result Session::copy_logits(int row, float* out) {
-    if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
+    const int idx = row - head_first_;
+    if (idx < 0 || idx >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
     if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
-    if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (core::device_copy(out, logits_ + (size_t) idx * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};
 }

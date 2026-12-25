@@ -387,7 +387,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     std::string err;
     if (save) {
         if (stale_ || backed_ == 0) return {model::Status::Error, "mistral5: the conversation has no state to save"};
-        if (!prompt_end(err) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+        const bool mid_window = !m_.tp2() && win_rows_ > 0 && pos > win_pos_ + win_committed_ && pos < win_pos_ + win_rows_;
+        if (!prompt_end(err) || !settle(pos, err, mid_window)) return {model::Status::Error, "mistral5: " + err};
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }
@@ -421,8 +422,10 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
+    win_committed_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
     head_rows_ = 0;
+    head_first_ = 0;
     head_full_ = true;
     stale_ = false;
     ds_.drawn_active = false;
