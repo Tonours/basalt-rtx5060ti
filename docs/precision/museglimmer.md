@@ -16,6 +16,12 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
   half again as fast ([guide](../models/museglimmer.md#arithmetic)).
 - **Against the BF16 model** over quality suite v2 (`--kv int8`, decode): mean KLD 0.0493, top-1 93.09%
   ([below](#quality-suite)); an 8-bit pack of the BF16 model scores 0.0084 and 97.19% ([8-bit packs](#8-bit-packs)).
+- **A request alone screens the vocabulary on one bit a weight.** Greedy, or with a `top_k` of 1 to 64 and no bias, mask or
+  penalties, its decode scores every token on a one-bit copy of the head made at load (640 bytes a token); the tokens near
+  a row's best, at most 1,024, get the exact NVFP4 product and the others count as out of reach. Over 72,864 rows the
+  others held 0.0005% of the probability the request draws from at temperature 0.6, `top_k` 64 and `top_p` 0.95 (0.011% at
+  temperature 1 with the `top_k` alone), and never the likeliest token. Batches, splits, other requests and returned
+  logits take the exact head.
 - **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
   request gives the same tokens; a split over several cards gives one card's.
 

@@ -74,6 +74,3 @@ basalt::models::mistral5::gdp_gate_norm_kernel p+24                             
 basalt::models::museglimmer::add_norm_kernel p+16
 basalt::models::museglimmer::add_norm_pack_kernel p+16,p+32
 basalt::models::museglimmer::add_norm_stq_warp_kernel p+16
-# Muse Glimmer 2-bit head screener: constant packed head weights/scales (p+0, p+8, p+48) loaded before waiting on the
-# preceding norm/hidden write.
-basalt::models::museglimmer::screen_score_mma_kernel p+0,p+8,p+48

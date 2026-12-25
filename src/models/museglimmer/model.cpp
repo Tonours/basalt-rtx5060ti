@@ -802,7 +802,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         if (model::Result r = s->prepare(); !r.ok()) return r;
     if (!pack_.mx8 && !cut_.split() && head_.w && head_.scale &&
         nvfp4_head_screen_supported(head_.K, head_.rows) && !std::getenv("BASALT_NO_HEAD_SCREEN")) {
-        const size_t sb = nvfp4_head_screen_bytes(head_.rows, head_.K);
+        const size_t sb = nvfp4_head_screen_bytes(head_.rows);
         const core::OnDevice on(device_);
         const uint64_t floor_graphs =
             kv_floor_ != 0 && sessions.size() > 1 ? (uint64_t) (sessions.size() - 1) * kSessionGraphs : 0;
@@ -813,11 +813,11 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             load_dev_ = device_;
             if (void* buf = device_buf(sb)) {
                 const auto t0 = std::chrono::steady_clock::now();
-                nvfp4_head_screen_pack(head_.w, head_.scale, head_.rows, head_.K, buf, head_screen_, clear_streams_[0]);
+                nvfp4_head_screen_pack(head_.w, head_.rows, buf, head_screen_, clear_streams_[0]);
                 if (cudaStreamSynchronize(clear_streams_[0]) == cudaSuccess) {
                     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                     basalt::log::info("basalt museglimmer",
-                                      "head screen: 2-bit per-128 INT8-MMA draft+verify (%.1f MiB, packed in %.0f ms)",
+                                      "head screen: one bit a weight, draft and verify (%.1f MiB, packed in %.0f ms)",
                                       (double) sb / (double) kMiB, ms);
                 } else {
                     cudaGetLastError();

@@ -43,7 +43,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bo
     const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
     s.hraw = head && !reuse ? f(R * g.vocab_rows()) : nullptr;
     s.head_scr = head && !mx8 && nvfp4_head_screen_supported(g.n_embd, g.vocab_rows())
-                     ? a(nvfp4_head_screen_scratch_bytes((int) R, g.vocab_rows(), g.n_embd))
+                     ? a(nvfp4_head_screen_scratch_bytes())
                      : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);
@@ -80,13 +80,15 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bo
     }
 }
 
-// A session's own buffers beside the pool: the picks, logprobs' rows and packed BF16 head states; with a drafter, its
-// drafts (its rings are in the session's fixed region of the pool).
+// A session's own buffers beside the pool: the picks, logprobs' rows, a screened head's candidates and its packed BF16
+// states; with a drafter, its drafts (its rings are in the session's fixed region of the pool).
 template <class A>
-void lay_own(int32_t*& pick, float*& lp, uint16_t*& vhead_x, DraftState* ds, const Geometry& g, int rows, A&& a) {
+void lay_own(int32_t*& pick, float*& lp, HeadCandidates& cand, uint16_t*& vhead_x, DraftState* ds, const Geometry& g, int rows, A&& a) {
     pick = (int32_t*) a(4 * kBatchRows);   // the leader can draw the whole batch
     lp = (float*) a((bk::row_logprobs_scratch_floats(rows, g.n_vocab) + (size_t) rows * bk::kLogprobStride) * 4);
-    vhead_x = (uint16_t*) a((size_t) std::max(rows, kTreeNodes) * (size_t) g.n_embd * 2);
+    const int head = std::max(rows, kTreeNodes);
+    cand = nvfp4_head_candidates(a(nvfp4_head_candidates_bytes(head)), head);
+    vhead_x = (uint16_t*) a((size_t) head * (size_t) g.n_embd * 2);
     const DraftGeometry& d = g.draft;
     if (!ds || d.layers == 0) return;
     ds->cells = draft_ring_cells(d);
@@ -124,9 +126,10 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes));
     int32_t* pick = nullptr;
     float* lp = nullptr;
+    HeadCandidates cand;
     uint16_t* vhead_x = nullptr;
     DraftState ds;
-    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, vhead_x, use_draft ? &ds : nullptr, g, rows, count);
+    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, cand, vhead_x, use_draft ? &ds : nullptr, g, rows, count);
     return sum;
 }
 
@@ -306,7 +309,7 @@ bool Session::init(std::string& err) {
     logits_ = (float*) fixed;
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
-    lay_own(pick_, lp_, vhead_x_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
+    lay_own(pick_, lp_, cand_, vhead_x_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
     if (ds_ && ok) {
         float sc[2 * kTreeNodes];
         std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);

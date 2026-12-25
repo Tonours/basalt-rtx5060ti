@@ -83,8 +83,8 @@ struct Shared {
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;
-    float* hraw = nullptr;                                               // raw head rows, reused by the drafter
-    void* head_scr = nullptr;                                            // 2-bit NVFP4 head screen scratch (verify)
+    float* hraw = nullptr;                                               // raw head rows, reused by the drafter and lent to a screened head
+    void* head_scr = nullptr;                                            // the screened verify head's scratch
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
@@ -252,8 +252,8 @@ private:
     void adapt(const Shared& x, int l, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const void* act, int rows, cudaStream_t st);
     bool touched(int l, At at) const { return adapted_ && m_.adapters()->touches(place_of(l, at)); }
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
-    /// `vhead`: use two-stage 2-bit screened verify head (exact top-128 softcapped logits, safe for greedy & top_k <= 64)
-    /// `vhead_greedy`: compute greedy argmax directly into `pick_` inside the screened head, skipping the full logits buffer
+    /// `vhead`: the screened head (each row's candidates with their exact logits into `cand_`; safe for greedy & top_k <= 64)
+    /// `vhead_greedy`: with the greedy picks in `pick_`
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
                  bool tree = false, bool vhead = false, bool vhead_greedy = false);
     bool check(std::string& err);
@@ -318,7 +318,8 @@ private:
     float* logits_ = nullptr;
     float* lp_ = nullptr;
     uint16_t* vhead_x_ = nullptr;   // packed BF16 final states of the last screened verify window (for exact fallback)
-    bool head_exact_ = true;        // false when logits_ came from two-stage screened verify head
+    HeadCandidates cand_;           // that window's candidates and their logits
+    bool head_exact_ = true;        // false after a screened window: logits_ holds no row of it until ensure_exact_logits
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     int32_t kept_[kTreeNodes] = {};   // a tree window's kept path: row k of the request is row kept_[k] of the window's head

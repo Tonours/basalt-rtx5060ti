@@ -136,8 +136,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, packed, Rh, sh.ws, s);
             if (use_screen) {
-                nvfp4_head_screen_logprobs(m_.head_screen(), hm.w, hm.scale, packed, Rh, (int) V, nullptr, dg.top_k, d.lp,
-                                           d.head_scr, s);
+                nvfp4_head_screen_logprobs(m_.head_screen(), hm.w, hm.scale, packed, Rh, (int) V, dg.top_k, d.lp, d.head_scr,
+                                           sh.hraw, s);
             } else {
                 product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
                 if (with_logprobs) {

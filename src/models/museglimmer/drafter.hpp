@@ -77,7 +77,7 @@ struct DraftScratch {
     float* mask = nullptr;       ///< [E] the mask token's embedding row, what a block's rows after its anchor start from
     void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
-    void* head_scr = nullptr;                ///< 2-bit per-128 draft head screener scratch
+    void* head_scr = nullptr;                ///< the screened head's scratch
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
     int64_t att_cells = 0;
@@ -316,7 +316,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.lp_rows = (int) lp_rows;
     s.lp = f(lp_rows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
-    s.head_scr = a(nvfp4_head_screen_scratch_bytes((int) lp_rows, g.vocab_rows(), g.n_embd));
+    s.head_scr = a(nvfp4_head_screen_scratch_bytes());
     s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
     s.tok = i(B), s.bpos = i(B * 3);
 }

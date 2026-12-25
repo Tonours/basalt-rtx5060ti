@@ -174,7 +174,7 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     if (vhead && !m_.pack().mx8 && m_.has_head_screen() && x.head_scr && vhead_x_) {
         cudaMemcpyAsync(vhead_x_, x.act, (size_t) head * (size_t) E * 2, cudaMemcpyDeviceToDevice, stream_);
         nvfp4_head_screen_verify(m_.head_screen(), hm.w, hm.scale, x.act, head, (int) g_.n_vocab, g_.out_mult,
-                                 g_.softcap, logits, x.head_scr, stream_, vhead_greedy ? pick_ : nullptr);
+                                 g_.softcap, cand_, x.head_scr, x.hraw, stream_, vhead_greedy ? pick_ : nullptr);
         return;
     }
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
@@ -467,7 +467,10 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sampling_ = sp;
     if (!pre_picked) {
         sp.row_offsets = offsets;
-        bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+        if (head_exact_)
+            bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+        else
+            bk::sample_lists(cand_.ids, cand_.logits, cand_.n, kHeadCandidates, rows, g_.n_vocab, sp, pick_, st);
     }
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
