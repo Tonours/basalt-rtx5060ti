@@ -73,7 +73,9 @@ such rows a query, and rounds the values and the softmax's weights to E4M3. In r
 output is then 1.27% rms from the exact product over the same cache (0.97% from the values, 0.62% from the queries, 0.53% from
 the weights; 5.5% for the worst head of a row), where the cache's own rounding moves it 6 to 12% from an fp16 cache's. Against
 fp16 products the loss of the next tokens of four public texts behind 32K and 64K tokens moves by -0.003 +- 0.006 (4,096
-rows).
+rows). Over the [quality suite](#quality-suite) with `--kv nvfp4`, the `3.00bpw-Attn3.50` [STQ pack](#stq-packs) scores a mean
+KLD of 0.0765 +- 0.0017, a top-1 of 91.64 +- 0.18% and a PPL ratio of 1.082 +- 0.002; paired with fp16 products over the same
+cache that is +0.0003 +- 0.0002, +0.002 +- 0.029 pp and -0.0003 +- 0.0003 of the next token's loss (one standard error each).
 
 Eight prompts as above, against A16:
 
