@@ -103,6 +103,8 @@ struct ExpertTierSpec {
     // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.
     std::shared_ptr<kernels::cpu::ExpertPool> shared_pool;
     std::string expert_profile;   ///< the routing order of the experts (empty: the file's own)
+    std::string expert_profile_save;
+    double expert_profile_save_every = 10.0;
     bool learn_profile = false;    ///< count lookups independently of the map and victim policy
     /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card): the model's total MoE
     /// layer count and this tier's first layer in it. Used both to slice a full-model expert profile in `load_rank`
@@ -508,6 +510,10 @@ public:
     int64_t peer_lookups() const { return peer_hits_; }
     /// Of the CPU's, those read from the file.
     int64_t file_lookups() const { return file_hits_; }
+    /// Saves the currently resident GPU experts and most-recently-used experts to `s_.expert_profile_save`.
+    bool save_profile(const char* why) const;
+    /// Saves the profile periodically when `s_.expert_profile_save_every > 0` minutes have elapsed.
+    bool maybe_save_profile() const;
     /// True when every expert of every layer in this tier currently resides on the main card.
     bool all_on_main() const;
     /// The experts only the file holds.
@@ -763,6 +769,7 @@ private:
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
+    mutable int64_t last_profile_save_ms_ = 0;
     uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
     uint64_t start_floor_ = 0, free_floor_ = 0;
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
