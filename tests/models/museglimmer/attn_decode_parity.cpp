@@ -491,10 +491,10 @@ int main(int argc, char** argv) {
             c.name = nm.c_str(), c.reversed = true;
             run_case(c, seed++);
         }
-        if (window_layers) {   // a last chunk of one key: rows whose keys all start in the ring's next turn, their tree in this one
+        if (window_layers) {   // a last chunk of one key: a block's keys all in the ring's next turn, a cell of its tree in this one
             CaseSpec c{"", kt, 1025, 1056, 0, {}, {}, true, 0, {}, true};
-            std::string nm = std::string("tree SWA 1025 ring-wrap w0=2111 16r ") + kn;
-            c.name = nm.c_str();
+            std::string nm = std::string("tree SWA 1025 ring-wrap w0=2111 16r reversed cells ") + kn;
+            c.name = nm.c_str(), c.reversed = true;
             fill_tree(c, 16, 2111);
             run_case(c, seed++);
         }
