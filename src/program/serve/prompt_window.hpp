@@ -98,10 +98,12 @@ bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots)
 /// draws index `drawn`.
 inline uint64_t window_counter(uint64_t drawn, int forced) { return drawn - (uint64_t) forced; }
 
-/// A prompt's tail past its turn checkpoint, `at` == `turn_at`, read whole by the first decode window: it ends the
-/// prompt (`to` == `n` - 1, past `at`) and fits in `rows`.
-inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_t n, int64_t rows) {
-    return turn_at > 0 && at == turn_at && to == n - 1 && to > at && n - at <= rows;
+/// A prompt's tail read whole by the first decode window: it ends the prompt (`to` == `n` - 1, past `at`) and fits in
+/// `rows`. It starts at the turn checkpoint `turn_at`; with a model that saves a checkpoint up to `lag` rows behind the
+/// read's end, anywhere, a turn checkpoint ahead of `at` lying within them.
+inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_t n, int64_t rows, int64_t lag = 0) {
+    const bool starts = (turn_at > 0 && at == turn_at) || (lag > 0 && n - std::max(at, turn_at) <= lag);
+    return starts && to == n - 1 && to > at && n - at <= rows;
 }
 
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.

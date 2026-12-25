@@ -248,11 +248,17 @@ Flow SessionRequest::read_to(int64_t to) {
         for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
         if (!company || !batch) fw = 1;   // only a request that reads in a batch slot folds
     }
-    // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
-    // positions at..n-1 as one window with the rows before the last forced (decode_loop.hpp)
-    if (fw <= 1 && !req_decode_only && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
-        next_block_ >= blocks_.size() && ppl == nullptr && !batch_first) {
+    // a short tail is read by the first decode window itself, not as a part of its own: positions at..n-1 as one window
+    // with the rows before the last forced (decode_loop.hpp), a turn checkpoint among them saved behind it. Beside running
+    // slots a model whose batch windows take such rows (prompt_fold_rows) leaves them to the request's slot. A read that
+    // gave way goes on as it began.
+    const bool in_windows = rt_.session().prompt_fold_rows() > 0 && (batch_first || (batch && rt_.batch_running()));
+    if (fw <= 1 && !req_decode_only && next_block_ >= blocks_.size() && ppl == nullptr && (in_windows || !batch_first) &&
+        tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows(),
+                             resumed_partial ? 0 : rt_.session().checkpoint_lag_rows())) {
         fold_p0 = at;
+        if (in_windows) batch_first = true, defer_read = at;
+        else fold_turn = at < turn_at;
         at = to;
         return Flow::proceed;
     }

@@ -364,6 +364,7 @@ public:
     bool window_cold() const { return rt_.session().window_cold(); }
     void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0);
     void mark_after_window() {}
+    bool first_window_end() override;
     void mark_loop_end() {
         if (ppl == nullptr && !batch_first) rt_.prefault_during_decode((int64_t) consumed.size(), rt_.active_slot());
     }

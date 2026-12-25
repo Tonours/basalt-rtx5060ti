@@ -344,7 +344,7 @@ Flow Request::decode_loop(B& b) {
             std::printf("ERR an adaptive refill failed\n");
             return Flow::error;
         }
-        if (!drafted) {
+        if (!drafted || (first_win && !b.first_window_end())) {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
         }

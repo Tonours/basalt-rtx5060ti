@@ -174,6 +174,12 @@ void tail_window() {
     check(!tail_in_first_window(-1, -1, 9, 10, 10), "tail: turn_at -1 rejected");
     check(!tail_in_first_window(4, 5, 9, 10, 8), "tail: at != turn_at rejected");
     check(!tail_in_first_window(8, 8, 9, 10, 1), "tail: rows 1 rejected");
+    check(tail_in_first_window(4, 5, 9, 10, 8, 5), "tail: a turn checkpoint within the lag is read past");
+    check(!tail_in_first_window(4, 5, 9, 10, 8, 4), "tail: a turn checkpoint past the lag rejected");
+    check(!tail_in_first_window(4, 5, 9, 10, 5, 5), "tail: the rows before the turn checkpoint count");
+    check(!tail_in_first_window(4, 5, 5, 10, 8, 5), "tail: a part that ends at the turn checkpoint rejected");
+    check(tail_in_first_window(6, 5, 9, 10, 8, 5) && tail_in_first_window(6, -1, 9, 10, 8, 5), "tail: no turn checkpoint ahead, with a lag");
+    check(!tail_in_first_window(6, 5, 9, 10, 8), "tail: at past turn_at without a lag rejected");
 
     using basalt::program::serve::window_counter;
     bool counters = true;
