@@ -136,9 +136,9 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     const DraftGeometry& d = g.draft;
     if (d.layers == 0) return;
     // the drafter's products (drafter.cpp): a tap's block of fc, q k v, o, gate and up, down, k v of the context, the
-    // convolutions' kernel projections and the selector's (BF16)
+    // convolutions' kernel projections and the selector's (BF16), the head's basis
     const int64_t dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
-    wg::Call dc[7];
+    wg::Call dc[8];
     for (wg::Call& x : dc) x.fmt = wg::Format::Nvfp4;
     dc[0].K = E, dc[0].m[0].rows = E;
     dc[1].K = E, dc[1].m[0].rows = dq, dc[1].m[1].rows = dc[1].m[2].rows = dk, dc[1].n = 3;
@@ -147,6 +147,7 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     dc[4].K = d.n_ff, dc[4].m[0].rows = E;
     dc[5].fmt = wg::Format::Bf16, dc[5].K = E, dc[5].m[0].rows = 4 * E / d.conv_group;
     dc[6].fmt = wg::Format::Bf16, dc[6].K = E, dc[6].m[0].rows = d.rank;
+    dc[7].K = E, dc[7].m[0].rows = kDraftHeadBasisRows;
     for (const wg::Call& x : dc) {
         wg::workspace_need(x, p, t);
         partial = std::max(partial, p);

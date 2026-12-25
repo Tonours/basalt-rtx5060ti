@@ -102,6 +102,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             seg[0].pos_dev = solo_ds->pos_dev;
             seg[0].min_pos_dev = solo_ds->pos_dev + 1;
         }
+        const bool factored = w.head.factor != nullptr && Rh <= d.lp_rows;
+        const bool screened = !factored && m_.has_head_screen() && d.head_scr != nullptr && Rh <= d.lp_rows;
         bool did_logprobs = false;
         bool did_tree = false;
         auto run_body = [&](bool with_logprobs) {
@@ -129,13 +131,19 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             if (combine && end < act.size()) return;
             const Mat& hm = m_.head();
-            const bool use_screen = m_.has_head_screen() && d.head_scr != nullptr && Rh <= d.lp_rows;
             wg::Call cs;
             cs.fmt = wg::Format::Bf16;
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, packed, Rh, sh.ws, s);
-            if (use_screen) {
+            if (factored) {
+                wg::Call cb;
+                cb.fmt = wg::Format::Nvfp4;
+                cb.K = E;
+                cb.m[0] = {w.head.basis, kDraftHeadBasisRows, w.head.basis_scale, d.z, kDraftHeadBasisRows};
+                wg::gemm(cb, packed, Rh, sh.ws, s);
+                draft_head_logprobs(w.head, d.z, kDraftHeadBasisRows, hm.w, hm.scale, packed, E, Rh, (int) V, dg.top_k, d.lp, d.head_scr, s);
+            } else if (screened) {
                 nvfp4_head_screen_logprobs(m_.head_screen(), hm.w, hm.scale, packed, Rh, (int) V, dg.top_k, d.lp, d.head_scr,
                                            sh.hraw, s);
             } else {
@@ -172,7 +180,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         } else {
             run_body(false);
             if (combine && end < act.size()) continue;
-            if (m_.has_head_screen() && d.head_scr != nullptr && Rh <= d.lp_rows) did_logprobs = true;
+            did_logprobs = factored || screened;
         }
         for (size_t a = combine ? 0 : a0; a < end; ++a) {
             const Block& b = act[a];

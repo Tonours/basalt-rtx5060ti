@@ -71,6 +71,9 @@ download or any re-quantizing.
   pack's `mtp/*` sections and a `gguf_kv.general.name` naming a model a published draft exists for (Qwen4-35B-A3B); the
   engine ignores sections it does not name, so an engine from before it runs such a pack
   plain, and a pack without it runs plain on any engine.
+- **Added `draft_head`, optional, no version change:** a factor of a Muse Glimmer pack's output head over its drafter's states
+  ([model file](model-file/museglimmer.md#what-the-file-holds)), which picks the drafts' candidates. The engine ignores tensors it
+  does not name, so an engine from before it runs such a pack as one without it.
 - **Added `meta.dflash2.mean_layers`, optional, no version change:** in place of `target_layers` when a qwen4exp pack's DFlash 2
   drafter reads the mean of those layers' hyper-connection streams. An engine from before it refuses the drafter;
   `--drafter mtp` runs there.

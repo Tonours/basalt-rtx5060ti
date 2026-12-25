@@ -65,10 +65,20 @@ with or without it.
 | Feature projection (`dflash.fc.0` .. `dflash.fc.4`: the release's matrix over the five layers' outputs side by side, cut into its five column blocks, one per layer, codes and scales unchanged), attention (`attn_q`, `attn_k`, `attn_v`, `attn_output`) and MLP (`ffn_gate`, `ffn_up`, `ffn_down`) projections | NVFP4 (type 45, `NVFP4_PLANES`) as the model's, each with its FP32 `weight_scale_2` as `<name>.scale` |
 | Convolutions (`attn_conv` / `ffn_conv`: `.weight` the kernel projection, `.base` the base kernel), norms, selector (`selector.hidden.weight`, `selector.pred`, `selector.succ`) | BF16, as stored |
 
+A pack may add the factor of the output head that finds a draft row's candidates, `dflash.head.*`: small matrices fitted to the
+drafter's states, not the release's bytes. With it the engine reads 136 bytes a token to pick a row's candidates, then takes
+their products from the head itself; without it, a 2-bit copy of the whole head picks them. The verify step does not use it.
+
+| Tensor | Format |
+| --- | --- |
+| `dflash.head.basis` (`.weight`, `.scale`) | NVFP4 (type 45), 512 rows of 6,656: a state's 449 coordinates, then zero rows |
+| `dflash.head.factor` | I8 (type 24), 136 bytes for each of the 202,112 rows: 64 coordinates in 4 bits, 384 in 2 bits, and four FP16 numbers (the first coordinate's weight, a bias, the two bands' scales), in the tiles of [draft_head.hpp](../../include/basalt/models/museglimmer/draft_head.hpp) |
+
 ## Sections
 
 - `gguf`: every text tensor under Basalt's `museglimmer` names; `meta.tensors` gives each one's type, shape, size and move
   (`nvfp4_as_stored`, `weight_scale_2`, `as_stored`).
+- `draft_head`, in a pack that has the drafter's factor of the head: the `dflash.head.*` tensors (`fitted`).
 - `tokenizer/*`: the vocabulary, merges, token types and a tokenizer file, from `tokenizer.json` (byte-level BPE, 200,000
   tokens and 2,048 specials) and the chat template.
 - `meta`: the model's settings from `config.json` (`gguf_kv`), the tensor table, the sources (file names, sizes and a

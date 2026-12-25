@@ -22,6 +22,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/models/museglimmer/draft_glue.hpp"
+#include "basalt/models/museglimmer/draft_head.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
 
@@ -52,6 +53,7 @@ struct DraftWeights {
     const float *hidden_norm = nullptr, *norm = nullptr;
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
+    DraftHead head;                                       ///< the factor of the model's head over a block's rows, if the pack holds it
     std::vector<DraftLayer> layers;
     uint64_t bytes = 0;
 };
@@ -77,7 +79,8 @@ struct DraftScratch {
     float* mask = nullptr;       ///< [E] the mask token's embedding row, what a block's rows after its anchor start from
     void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
-    void* head_scr = nullptr;                ///< the screened head's scratch
+    float* z = nullptr;                      ///< [lp_rows][kDraftHeadBasisRows] the rows' coordinates in the head's factor
+    void* head_scr = nullptr;                ///< scratch of the head's screen or factor
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
     int64_t att_cells = 0;
@@ -316,7 +319,8 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.lp_rows = (int) lp_rows;
     s.lp = f(lp_rows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
-    s.head_scr = a(nvfp4_head_screen_scratch_bytes());
+    s.z = f(lp_rows * kDraftHeadBasisRows);
+    s.head_scr = a(std::max(nvfp4_head_screen_scratch_bytes(), draft_head_scratch_bytes(g.vocab_rows())));
     s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
     s.tok = i(B), s.bpos = i(B * 3);
 }
