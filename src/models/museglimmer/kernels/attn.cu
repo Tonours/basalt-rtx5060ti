@@ -131,6 +131,25 @@ __device__ __forceinline__ void write_terms(float (&x)[D], int lane, int g, int 
     }
 }
 
+// Query head g + 8 e of its key/value head's group, a row across the warp, as the two fp16 terms the decode attention
+// multiplies a window layer's ring by (attn_split.cuh), into the group's fragments at `w`.
+__device__ __forceinline__ void write_halves(const float (&x)[D], int lane, int g, int e, uint32_t* w) {
+#pragma unroll
+    for (int p = 0; p < D / 2; ++p) {
+        const float a = x[2 * p], b = x[2 * p + 1];
+        const __half2 h = __floats2half2_rn(a, b);
+        const float2 f = __half22float2(h);
+        const int step = lane >> 2, at = 4 * g + 2 * (lane & 1) + p, i = e + (lane & 2);
+        *reinterpret_cast<__half2*>(w + query_words(step, at) + i) = h;
+        *reinterpret_cast<__half2*>(w + query_words(kQuerySteps + step, at) + i) = __floats2half2_rn(a - f.x, b - f.y);
+    }
+}
+
+// Whether q_out takes the products' fragments: attn_decode's over an NVFP4 cache and over a window layer's fp16 ring.
+__host__ __device__ __forceinline__ bool in_fragments(const Prep& p) {
+    return p.decode && (p.kv_type == KvType::N4 || (p.kv_type == KvType::F16 && p.sh.window > 0));
+}
+
 // kParts: the partial sums p.qgkv's product left, or 0: p.q, p.k and p.v. What is older than the window is loaded before the wait.
 template <int kParts>
 __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
@@ -172,9 +191,11 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         for (int i = 0; i < D; ++i) x[i] *= f;
         rotate(x, lane, sh.rot, turn);
     }
-    if (kind == 0 && p.decode && p.kv_type == KvType::N4) {
+    if (kind == 0 && in_fragments(p)) {
         const int i = head % kMaxGroup;
-        write_terms(x, lane, i & 7, i >> 3, reinterpret_cast<uint32_t*>(p.q_out + term_offset(r, head / kMaxGroup, sh.n_head)));
+        auto* w = reinterpret_cast<uint32_t*>(p.q_out + term_offset(r, head / kMaxGroup, sh.n_head));
+        if (p.kv_type == KvType::N4) write_terms(x, lane, i & 7, i >> 3, w);
+        else write_halves(x, lane, i & 7, i >> 3, w);
         return;
     }
     if (kind == 0) {
@@ -432,7 +453,7 @@ void launch_merge(const Attn& a, int rows, cudaStream_t st) {
 void attn_prep(const Prep& p, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(p.sh);
-    if (p.decode && p.kv_type == KvType::N4 && p.sh.n_head != p.sh.n_kv * kMaxGroup)
+    if (in_fragments(p) && p.sh.n_head != p.sh.n_kv * kMaxGroup)
         throw std::invalid_argument("museglimmer attn_prep: unsupported shape");
     check_inner(p.qgkv, p.sh, rows);
     const int items = (p.q_out ? p.sh.n_head : 0) + 2 * p.sh.n_kv;

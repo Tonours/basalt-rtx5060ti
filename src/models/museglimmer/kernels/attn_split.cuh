@@ -19,6 +19,13 @@ constexpr int kMaxChunks = 36;     // chunks a row's keys split into at most, an
 // Where a call of `rows` rows keeps its chunks' (max, sum) pairs in the scratch, in floats.
 __host__ __device__ __forceinline__ size_t part_ml(int rows, int n_head) { return (size_t) rows * n_head * kMaxChunks * kHeadDim; }
 
+// A decode query over a window layer's fp16 ring: its fp16 rounding, then what the rounding leaves, as the A fragments of the
+// products (m16n8k16: 16 channels a step) whose rows are a key/value head's 16 query heads. In the place of those heads' fp32
+// rows, lane 4 g + t of (row, key/value head) has the four words of step s at query_words(s, lane), a warp's side by side:
+//   [x]  channels 16 s + 8 (x >> 1) + 2 t + 0..1 of query head g + 8 (x & 1); the rest of step s at step kQuerySteps + s
+constexpr int kQuerySteps = kHeadDim / 16;
+__host__ __device__ __forceinline__ constexpr int query_words(int step, int lane) { return 128 * step + 4 * lane; }
+
 // How a layer's keys are cut: into at most `chunks` chunks whose length is a multiple of `unit` keys, or `least` keys. A grid
 // of these chunks over a window's groups of rows and key/value heads fills whole waves of blocks.
 struct Cut {

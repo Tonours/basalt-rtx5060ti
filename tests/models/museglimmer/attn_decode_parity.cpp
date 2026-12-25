@@ -187,8 +187,9 @@ void cpu_ref_row(const CacheHost& ch, int window, const float* q_row, const floa
     }
 }
 
-// The rows' queries as attn_prep leaves them: fp32 in `ref`, and on the device in the form attn_decode reads over `type`.
-float* prepared_queries(const std::vector<float>& raw, mg::KvType type, int rows, std::vector<float>& ref) {
+// The rows' queries as attn_prep leaves them: fp32 in `ref`, and on the device in the form attn_decode reads over a cache of
+// `type` and `window`.
+float* prepared_queries(const std::vector<float>& raw, mg::KvType type, int window, int rows, std::vector<float>& ref) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim;
     std::vector<float> lo(mg::rope_lo_floats(HD)), hi(mg::rope_hi_floats(HD, 256)), kv((size_t) rows * KV * HD, 1.f);
     std::vector<int32_t> pos((size_t) rows);
@@ -210,7 +211,7 @@ float* prepared_queries(const std::vector<float>& raw, mg::KvType type, int rows
     p.q = static_cast<float*>(dr), p.k = p.v = static_cast<float*>(dkv);
     p.ldq = H * HD, p.ldk = p.ldv = KV * HD, p.pos = static_cast<int32_t*>(dp);
     p.q_scale = 0.25f, p.rope = {static_cast<float*>(dlo), static_cast<float*>(dhi)};
-    p.sh.n_head = H, p.sh.n_kv = KV, p.kv_type = type;
+    p.sh.n_head = H, p.sh.n_kv = KV, p.sh.window = window, p.kv_type = type;
     p.kv.c[0] = {cells, cells, rows, cb, cb};
     p.q_out = f32;
     mg::attn_prep(p, rows, nullptr);
@@ -273,7 +274,7 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     }
 
     std::vector<float> raw = q;
-    float *dq = prepared_queries(raw, cs.kv_type, rows, q), *dg = nullptr, *dscr = nullptr;
+    float *dq = prepared_queries(raw, cs.kv_type, cs.window, rows, q), *dg = nullptr, *dscr = nullptr;
     int32_t* dpos = nullptr;
     uint16_t* dact = nullptr;
     ck(cudaMalloc(&dg, gate.size() * 4));

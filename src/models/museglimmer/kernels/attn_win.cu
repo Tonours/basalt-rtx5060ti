@@ -22,7 +22,7 @@ namespace bk = basalt::kernels;
 constexpr int HD = kHeadDim;
 constexpr int kRowsBlock = 8;                           // rows a block takes, a warp each
 constexpr int kTile = 16, kGroups = kTile / 8;          // keys a tile, and a product's 8 columns in it
-constexpr int kSteps = HD / 16;                         // a score's products
+constexpr int kSteps = kQuerySteps;                     // a score's products
 constexpr int kStages = 3;
 constexpr int kRow = 2 * (HD + 8);                      // bytes of a staged row, padded: ldmatrix without bank conflicts
 constexpr int kSide = kTile * kRow, kStage = 2 * kSide; // a tile's keys (or values), then both
@@ -47,20 +47,17 @@ void check(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
-// A lane's part of its row's queries as A fragments: fp16, and the fp16 rest.
+// A lane's part of its row's queries (attn_split.cuh): fp16, and the fp16 rest.
 struct Query {
     unsigned hi[kSteps][4], lo[kSteps][4];
 };
-__device__ __forceinline__ void load_query(Query& q, const float* row, int g, int t) {
+__device__ __forceinline__ void load_query(Query& q, const float* group, int lane) {
+    const auto load = [&](unsigned (&w)[4], int step) {
+        const uint4 v = *reinterpret_cast<const uint4*>(group + query_words(step, lane));
+        w[0] = v.x, w[1] = v.y, w[2] = v.z, w[3] = v.w;
+    };
 #pragma unroll
-    for (int s = 0; s < kSteps; ++s)
-#pragma unroll
-        for (int x = 0; x < 4; ++x) {
-            const float2 v = *reinterpret_cast<const float2*>(row + (g + 8 * (x & 1)) * HD + 16 * s + 8 * (x >> 1) + 2 * t);
-            q.hi[s][x] = pack_h2(v.x, v.y);
-            const float2 h = unpack_h2(q.hi[s][x]);
-            q.lo[s][x] = pack_h2(v.x - h.x, v.y - h.y);
-        }
+    for (int s = 0; s < kSteps; ++s) load(q.hi[s], s), load(q.lo[s], kQuerySteps + s);
 }
 
 // The tile's scores.
@@ -137,7 +134,7 @@ __global__ void __launch_bounds__(32 * kRowsBlock, 1) attn_win_kernel(WinArgs a)
         cp_commit();
     }
     Query q;
-    load_query(q, a.q + ((size_t) r * a.n_head + h * kMaxGroup) * HD, g, t);
+    load_query(q, a.q + ((size_t) r * a.n_head + h * kMaxGroup) * HD, lane);
     Running run;
     clear(run);
     const float unit[2] = {kLog2e, kLog2e};

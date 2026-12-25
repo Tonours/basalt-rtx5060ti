@@ -131,7 +131,8 @@ struct Prep {
     KvType kv_type = KvType::F16;
     float* q_out = nullptr;              ///< out: [rows][n_head][hd]; null: the keys and values alone
     /// q_out is attn_decode's: over an N4 cache each row holds its queries as the NVFP4 terms the scores multiply the stored
-    /// codes by, in place of the fp32 values (which attn_decode reads over the other formats)
+    /// codes by, and over a window layer's fp16 ring as two fp16 terms, both as the products' fragments, in place of the fp32
+    /// values (which attn_decode reads over the other formats)
     bool decode = false;
     KvSegs kv;
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null

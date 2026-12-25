@@ -6,6 +6,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "ring_queries.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -294,7 +295,8 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     }
     std::vector<int32_t> pos(rows);
     for (int r = 0; r < rows; ++r) pos[r] = pos0 + r;
-    float *dq = up(q), *dg = up(gate);
+    const bool ring = window > 0 && kt == mg::KvType::F16;
+    float *dq = up(ring ? ring_queries(q) : q), *dg = up(gate);
     uint8_t *dk = up(kv), *dv = up(kv);
     int32_t* dp = up(pos);
     float* scr = zeros<float>(mg::attn_scratch_floats(rows, H, hd));
@@ -306,7 +308,6 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     a.max_keys = window > 0 ? window : cap;
     a.scratch = scr, a.act = ab;
     mg::attn_decode(a, rows, nullptr);
-    const bool ring = window > 0 && kt == mg::KvType::F16;
     ref_merge<<<rows * H, 128>>>(scr, dp, dg, H * hd, H, window, ring ? 9 : 36, ring ? 16 : 32, aa);
     char what[64];
     std::snprintf(what, sizeof what, "merge kv %d window %d pos %d", (int) kt, window, pos0);

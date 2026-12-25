@@ -4,6 +4,7 @@
 // without a GPU. Cases follow PierpaoloPernici's community port.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "ring_queries.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -98,7 +99,8 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     ck(cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dk, kc.data(), kc.size(), cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dv, vc.data(), vc.size(), cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(dq, (decode ? q : qp).data(), q.size() * 4, cudaMemcpyHostToDevice));
+    const bool ring = decode && window > 0 && type == mg::KvType::F16;
+    ck(cudaMemcpy(dq, (!decode ? qp : ring ? ring_queries(q) : q).data(), q.size() * 4, cudaMemcpyHostToDevice));
     a.q = dq, a.ld_q = (int64_t) H * HD, a.q_scale = (float) q_std;
     a.pos0 = pos0, a.gate = dg, a.ld_gate = (int64_t) H * HD, a.out = dout;
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = 0, a.sh.window = window;
