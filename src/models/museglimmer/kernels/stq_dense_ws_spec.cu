@@ -31,7 +31,7 @@ union Ws4Smem2bp {
 template<int G_MAX, int T_MAX, int N, int M, int kRows, int kK, bool FT, bool kUnrollHalf = true>
 __device__ __forceinline__ void ws4_stage_const(const DenseRowsArgs& a, unsigned bx, int warp, int lane,
                                                 Ws4SmemSpec<T_MAX>* sm) {
-    using LW = StaticPairWin<N>;
+    using LW = StaticPairWin<N, (G_MAX <= 4)>;   // a wider window's sums fill the registers: the dot products would spill some
     constexpr int pbands = kRows / 32;
     constexpr int W = N >> 1;
     constexpr int kt_n = kK / 16;

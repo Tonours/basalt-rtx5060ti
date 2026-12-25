@@ -119,8 +119,8 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 }
 
-// Compile-time PAIR1 bit-window extractor for hot rates (n = 40, 48, 56, 64).
-template<int N>
+// Compile-time PAIR1 bit-window extractor for hot rates (n = 40, 48, 56, 64). kDot: the unit that takes the fields (ext16).
+template<int N, bool kDot = true>
 struct StaticPairWin {
     static constexpr int W = N >> 1;
     static constexpr int kind = (pair_step_end(N, 7) - pair_step_end(N, 1) + 16 <= 32) ? 1 : 2;
@@ -138,11 +138,12 @@ struct StaticPairWin {
             idx[2 * g + 1] = m1;
         }
     }
-    // Bits o .. o + 15 of v (o a constant).  A half is taken by a dot product with 1: the table lookups fill the unit of the
-    // logic instructions, and leave the multiplier's idle.
+    // Bits o .. o + 15 of v (o a constant).  With kDot a half is taken by a dot product with 1: the table lookups fill the unit
+    // of the logic instructions, and leave the multiplier's idle.
     static __device__ __forceinline__ uint32_t ext16(uint32_t v, int o) {
-        if (o == 0) return __dp2a_lo(v, 1u, 0u);
         if (o == 8) return __byte_perm(v, 0u, 0x4421);
+        if constexpr (!kDot) return (v >> o) & 0xffffu;
+        if (o == 0) return __dp2a_lo(v, 1u, 0u);
         if (o == 16) return __dp2a_lo(v, 0x100u, 0u);
         if (o < 16) return __dp2a_lo(v * (1u << (16 - o)), 0x100u, 0u);
         return __dp2a_lo(v >> o, 1u, 0u);
