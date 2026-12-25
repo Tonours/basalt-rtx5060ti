@@ -112,6 +112,19 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(len(detail["input"]), CHARS)
         self.assertIsNone(mon.snapshot("deadbeef0000"))
 
+    def test_the_input_is_the_start_of_the_requests_json(self):
+        mon = _monitor()
+        bare = len(json.dumps({"stream": True, "messages": [{"content": ""}]}, ensure_ascii=False, indent=2))
+        for size in (0, CHARS - bare - 1, CHARS - bare, CHARS - bare + 1, CHARS, 3 * CHARS):
+            req = {"stream": True, "messages": [{"content": "é" * size}]}
+            dump = json.dumps(req, ensure_ascii=False, indent=2)
+            rec = mon.begin("/v1/chat/completions", req)
+            self.assertEqual((rec["input"], rec["input_truncated"]), (dump[:CHARS], len(dump) > CHARS))
+            mon.finish()
+        many = {"messages": [{"role": "user", "content": "x" * 900}] * 400, "stream": False}
+        rec = mon.begin("/v1/chat/completions", many)
+        self.assertEqual((rec["input"], rec["input_truncated"]), (json.dumps(many, indent=2)[:CHARS], True))
+
     def test_openai_stream_assembles_tool_calls_by_index(self):
         mon = _monitor()
         rec = mon.begin("/v1/chat/completions", {"model": "test-model", "stream": True, "messages": []})
