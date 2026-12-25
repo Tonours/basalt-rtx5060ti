@@ -64,10 +64,11 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
 }
 
 // The head's factor over the drafter's states (draft_head.hpp), where the pack holds one: its basis, then the tokens' bytes.
+// An 8-bit pack's head takes no part in it: the candidates' products are NVFP4's.
 bool MuseGlimmerModel::load_draft_head(DraftWeights& w, core::LoadPlan& reads, int file, std::string& err) {
     const std::string name = "dflash.head.factor";
     const TensorRef* t = pack_.find(name);
-    if (!t) return true;
+    if (!t || pack_.mx8) return true;
     const int64_t rows = pack_.geo.vocab_rows();
     if (t->type != kTypeI8 || t->bytes != (uint64_t) rows * kDraftHeadTokenBytes || t->shape.size() != 2 ||
         (int64_t) t->shape[0] != kDraftHeadTokenBytes || (int64_t) t->shape[1] != rows) {
