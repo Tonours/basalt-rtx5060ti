@@ -519,8 +519,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                             if prompt_ms0 is not None:
                                 with self.status_lock:
                                     st["prompt_ms"] = prompt_ms0
-                        if drained and capped and not wrap and n - n_pass0 >= pass_cap and room_left >= 1 and not cancel.is_set():
-                            if parser.state == "reasoning" and thought >= budget and not parser.buf and not detok.pending():
+                        # the pass was asked for less than the reply may take (a budget since lowered by the count, too)
+                        if (drained and cap < max_new - n_pass0 and not wrap and n - n_pass0 >= pass_cap and room_left >= 1
+                                and not cancel.is_set()):
+                            if (budget and parser.state == "reasoning" and thought >= budget and not parser.buf
+                                    and not detok.pending()):
                                 wrap = True             # the budget's last token: close the thinking
                             else:                       # a split tag or character, or the thinking ended on it
                                 resumed = True

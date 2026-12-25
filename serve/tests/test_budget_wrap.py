@@ -171,6 +171,20 @@ class BudgetWrap(unittest.TestCase):
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
         self.assert_extends()
 
+    def test_an_answer_past_the_cap_of_a_lowered_budget_goes_on(self):
+        # the count lowers the budget under the cap the pass was asked for, and the thinking closes before either
+        self.start(WindowEngine)
+        cap = self.svc.answer_budget({}, CTX - CTX_SLACK, None)
+        self.engine.THOUGHT, self.engine.ANSWER = "Two and two. ", "The answer is 4, as counted. " * (cap // 29 + 1)
+        code, b = self.chat()
+        self.assertEqual(code, 200, b)
+        self.assertLess(cap, CTX - CTX_SLACK - self.engine.counted)     # the engine left the pass's cap as it was
+        self.assertLess(self.clipped_budget(), cap)
+        msg = b["choices"][0]["message"]
+        self.assertEqual((msg["reasoning_content"], msg["content"]), (self.engine.THOUGHT, self.engine.ANSWER))
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        self.assert_extends()
+
     def test_a_cap_the_context_cuts_has_the_lower_budget(self):
         self.start(WindowEngine)
         self.svc.fit_max_tokens = True
