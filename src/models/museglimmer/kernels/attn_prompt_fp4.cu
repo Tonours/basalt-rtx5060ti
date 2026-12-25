@@ -42,8 +42,8 @@ struct Fp4PromptArgs {
     const float* gate;
     int64_t ld_gate;
     bool bf16;              // the gates
-    float* out;
-    int rows, n_head, n_kv;
+    Outputs out;
+    int rows, n_kv;
     Blocks blocks;          // of kWarps positions
     MapArg codes, scales;   // the keys' cells: [cells][n_kv][kCodeRow] bytes of codes, [cells][kScaleRow] of scales
     MapArg values[2];       // a key/value head's plane: [8 rows a tile][1024 bytes]
@@ -287,17 +287,16 @@ __global__ void __launch_bounds__(kWarps * 32, 1) attn_prompt_fp4_kernel(const _
         }
         ring.done(i, lane);
     }
-    const size_t head = run.h * kMaxGroup + g;
+    const int head = run.h * kMaxGroup + g;
     float2 y[HD / 4];   // the gates
     load_pairs(y, a.gate, a.bf16, [&](int i) { return (size_t) row * a.ld_gate + (head + 8 * (i / (HD / 8))) * HD + 2 * t + 8 * (i % (HD / 8)); });
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
         const float inv = 1.f / quad_sum(sum[e]);
-        float* out = a.out + ((size_t) row * a.n_head + head + 8 * e) * HD + 2 * t;
-#pragma unroll
-        for (int d = 0; d < HD / 8; ++d)
-            *reinterpret_cast<float2*>(out + 8 * d) =
-                make_float2(o[d][2 * e] * inv * (1.f / (1.f + expf(-y[HD / 8 * e + d].x))), o[d][2 * e + 1] * inv * (1.f / (1.f + expf(-y[HD / 8 * e + d].y))));
+        put(a.out, row, head + 8 * e, t, true, [&](int d) {
+            const float2 v = y[HD / 8 * e + d];
+            return make_float2(o[d][2 * e] * inv * (1.f / (1.f + expf(-v.x))), o[d][2 * e + 1] * inv * (1.f / (1.f + expf(-v.y))));
+        });
     }
 }
 
@@ -314,8 +313,8 @@ void attn_prompt_fp4(const AttnPrompt& p, int rows, cudaStream_t st) {
     const int64_t cell = kv_cell_bytes(KvType::N4, sh.n_kv, HD), ks = p.kv.cs ? p.kv.cs : cell, vs = p.kv.vcs ? p.kv.vcs : cell;
     const auto* k = static_cast<const uint8_t*>(p.kv.k);
     Fp4PromptArgs a{};
-    a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.bf16 = p.bf16, a.out = p.out;
-    a.rows = rows, a.n_head = sh.n_head, a.n_kv = sh.n_kv;
+    a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.bf16 = p.bf16, a.out = {p.out, p.next, sh.n_head};
+    a.rows = rows, a.n_kv = sh.n_kv;
     const cuuint64_t cells = (cuuint64_t) keys, step = (cuuint64_t) ks, tiles = (cells + kTile - 1) / kTile;
     const auto u8 = CU_TENSOR_MAP_DATA_TYPE_UINT8;
     const cuuint64_t cdim[3] = {kCodeRow, (cuuint64_t) sh.n_kv, cells}, cstep[2] = {kCodeRow, step};

@@ -432,7 +432,8 @@ void test_prompt_fused_layer(mg::StqPromptScratch& sc, cudaStream_t st) {
         res_o.next_w = d_fn; res_o.next_eps = eps;
         const mg::StqDenseMat gate_d = gate.dev(), up_d = up.dev(), down_d = down.dev();
         res_o.next_gate = &gate_d; res_o.next_up = &up_d; res_o.next_down = &down_d;
-        mg::stq_prompt_gemm_residual(o.dev(), d_att, res_o, M, sc, st);
+        mg::stq_prompt_prep_in(o.dev(), d_att, nullptr, 0.0f, M, sc, st);
+        mg::stq_prompt_gemm_residual(o.dev(), res_o, M, sc, st);
         mg::StqPromptResidual res_mlp{};
         res_mlp.x = d_x_fus; res_mlp.post_w = d_pf; res_mlp.post_eps = eps;
         res_mlp.held_w = d_pa; res_mlp.held_eps = eps;
@@ -599,7 +600,8 @@ void test_prompt_layer_rows(mg::StqPromptScratch& sc, cudaStream_t st) {
             mg::StqPromptResidual r;
             r.x = x.p, r.post_w = r.held_w = r.next_w = norm.p, r.post_eps = r.held_eps = r.next_eps = 1e-6f;
             r.next_gate = &gate, r.next_up = &up, r.next_down = &down;
-            mg::stq_prompt_gemm_residual(o, att.p, r, M, sc, st);
+            mg::stq_prompt_prep_in(o, att.p, nullptr, 0.0f, M, sc, st);
+            mg::stq_prompt_gemm_residual(o, r, M, sc, st);
             r.next_qgkv = &qgkv;
             mg::stq_prompt_mlp_residual(gate, up, down, r, M, sc, st);
         }

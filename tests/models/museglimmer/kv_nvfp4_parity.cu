@@ -9,6 +9,7 @@
 // Exits 77 without a GPU.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "next_input.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -446,6 +447,8 @@ void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
         check(attend(qb.data(), gb.data(), true) == attend(q.data(), gate.data(), false),
               coded ? "prompt NVFP4 on its codes, BF16 queries and gates: the bits of their fp32 values"
                     : "prompt NVFP4 through fp16, BF16 queries and gates: the bits of their fp32 values");
+        check(next_input_holds(a, rows, down(out, q.size())),
+              coded ? "prompt NVFP4 on its codes: the rows as the next product's input" : "prompt NVFP4 through fp16: the rows as the next product's input");
     }
     for (void* t : {(void*) dq, (void*) dk, (void*) dv, (void*) dg, (void*) q32, (void*) out, (void*) dp, (void*) ck4, (void*) cv4,
                     (void*) dlo, (void*) dhi, a.stage_k, a.stage_v, (void*) pk, (void*) pv})
@@ -580,6 +583,8 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
         std::snprintf(what, sizeof what, "multi-stage %s against the double reference", label);
         prompt_reference(pos0, (int) rows, prepared(q, a.q_scale, a.eps), gate, decoded(kc), decoded(vc), os, what);
     }
+    std::snprintf(what, sizeof what, "the rows as the next product's input (%s, %s)", label, kind);
+    check(next_input_holds(a, (int) rows, oi), what);
     if (window == 0) {   // the chunk in two parts
         const int64_t cut = rows * 3 / 8, row_f = H * HD;
         a.stage_bytes = stage_bytes;

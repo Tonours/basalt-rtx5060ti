@@ -1,9 +1,10 @@
 // src/models/museglimmer/kernels/attn_prompt.cuh - what the prompt attentions (attn_prompt.cu, attn_prompt_fp4.cu) share: the
-// blocks a chunk's positions are cut into, the queries a block prepares, and the tiles of keys and values as tensor copies
-// (cp.async.bulk.tensor) counted on mbarriers, their tensor maps kernel arguments. Inlines, no kernel.
+// blocks a chunk's positions are cut into, the queries a block prepares, the outputs it leaves, and the tiles of keys and values as
+// tensor copies (cp.async.bulk.tensor) counted on mbarriers, their tensor maps kernel arguments. Inlines, no kernel.
 #pragma once
 
 #include "attn_frag.cuh"
+#include "stq_prompt_turn.cuh"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -159,6 +160,50 @@ __device__ __forceinline__ void prepare_query(float (&x)[32], const Queries& a, 
         const float2 u = hi[d], v = lo[d];
         const float c = u.x * v.x - u.y * v.y, s = u.y * v.x + u.x * v.y, y = x[i], z = x[i + 16];
         x[i] = y * c - z * s, x[i + 16] = z * c + y * s;
+    }
+}
+// Where a chunk's outputs go: AttnPrompt's `out`, or its `next`.
+struct Outputs {
+    float* rows;
+    StqPromptInput next;
+    int n_head;
+};
+// Head `head` of row `row` on its way out, pair(d) its channels 8 d + 2 t + 0..1 in lane t of a quad. A warp's lanes call it together;
+// one that is not `on` stores nothing. For the next product the lanes exchange halves as they turn the head, bits 1 and 2 of
+// the channel for bits 4 and 5: lane t then holds the turned channels 16 (t + 4 j) + i at w[16 j + i], with the signs had_lanes leaves.
+template <class Pair>
+__device__ __forceinline__ void put(const Outputs& a, int row, int head, int t, bool on, const Pair& pair) {
+    using namespace stq_detail;
+    const size_t at = (size_t) row * a.n_head + head;
+    if (!a.next.codes) {
+        if (!on) return;
+#pragma unroll
+        for (int d = 0; d < kHeadDim / 8; ++d) *reinterpret_cast<float2*>(a.rows + at * kHeadDim + 8 * d + 2 * t) = pair(d);
+        return;
+    }
+    float w[32];
+#pragma unroll
+    for (int d = 0; d < 16; ++d) {
+        constexpr float kUnit = 0.08838834764831845f;   // 128^-1/2
+        const float2 v = pair(d), s = __half22float2(*reinterpret_cast<const __half2*>(a.next.suh + head * kHeadDim + 8 * d + 2 * t));
+        const int i = (d >> 1 & 3) << 1 | (d & 1) << 3 | (d >> 3) << 4;
+        w[i] = v.x * (s.x * kUnit), w[i + 1] = v.y * (s.y * kUnit);
+    }
+    had32(w);
+    had_lanes(w, t, 1, 2);
+    had_lanes(w, t, 2, 4);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        float m = 0.f, inv;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) m = fmaxf(m, fabsf(w[16 * j + i]));
+        const uint32_t step = code_step(m, inv);
+        const float by[4] = {inv, t & 1 ? -inv : inv, t & 2 ? -inv : inv, t == 1 || t == 2 ? -inv : inv};
+#pragma unroll
+        for (int i = 0; i < 16; ++i) w[16 * j + i] *= by[i >> 1 & 3];
+        if (!on) continue;
+        reinterpret_cast<uint2*>(a.next.codes + at * (kHeadDim / 2))[t + 4 * j] = make_uint2(e2m1x8(w + 16 * j), e2m1x8(w + 16 * j + 8));
+        a.next.steps[at * (kHeadDim / 16) + t + 4 * j] = (uint16_t) step;
     }
 }
 // Thread i of n: the gates of a block's rows into L2. The block reads them last, and the blocks of a wave end together.

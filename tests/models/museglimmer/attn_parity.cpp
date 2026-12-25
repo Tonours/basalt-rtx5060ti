@@ -4,6 +4,7 @@
 // without a GPU. Cases follow PierpaoloPernici's community port.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "next_input.hpp"
 #include "ring_queries.hpp"
 
 #include <cuda_fp16.h>
@@ -235,6 +236,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
         attend(rows, wide.data());
         check(std::memcmp(half.data(), wide.data(), q.size() * 4) == 0, "BF16 queries and gates: the bits of their fp32 values");
         out = wide;
+        check(next_input_holds(a, rows, out), "the rows as the next product's input");
     }
     // Recompute the last position alone with the same prefix and ring contents.
     const size_t at = (size_t) (rows - 1) * H * HD;

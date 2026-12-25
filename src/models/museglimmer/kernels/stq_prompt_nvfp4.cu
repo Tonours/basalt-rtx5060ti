@@ -378,12 +378,18 @@ bool stq_prompt_nvfp4_fuses(const StqDenseMat& qgkv, const StqDenseMat& o, const
            strip_rows_of(o, M, o_places(p, M).bytes) >= kHad;
 }
 
+// The codes where the product reads them, their steps behind its activation planes.
+StqPromptInput stq_prompt_nvfp4_input(const StqDenseMat& m, int M, const StqPromptScratch& sc) {
+    return {m.suh, pool_of(sc), reinterpret_cast<uint16_t*>(pool_of(sc) + planes_bytes(M, m.K))};
+}
+
 void stq_prompt_nvfp4_prep_in(const StqDenseMat& m, const float* x, const float* norm_w, float eps, int M,
                               StqPromptScratch& sc, cudaStream_t st) {
     sc.ahead = nullptr;
     RowsStep r;
     r.w = norm_w, r.eps = eps;
-    r.suh[0] = m.suh, r.act[0] = pool_of(sc), r.steps = reinterpret_cast<uint16_t*>(attn_places(m, M, sc).at);
+    const StqPromptInput to = stq_prompt_nvfp4_input(m, M, sc);
+    r.suh[0] = to.suh, r.act[0] = to.codes, r.steps = to.steps;
     run_rows(const_cast<float*>(x), false, r, m.K, M, sc, st);
 }
 
@@ -392,18 +398,19 @@ void stq_prompt_nvfp4_gemm_prepped(const StqDenseMat& m, uint16_t* y, int64_t ld
     run_tiles(matrix_tiles(m, sc.hi_in, input_scales(sc, M, 0), {nullptr, ld_y, y}, attn_places(m, M, sc), 0, M), ready, nullptr, M, st);
 }
 
-void stq_prompt_nvfp4_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
+void stq_prompt_nvfp4_gemm_residual(const StqDenseMat& m, const StqPromptResidual& res, int M,
                                     StqPromptScratch& sc, cudaStream_t st) {
     const StqDenseMat &gate = *res.next_gate, &up = *res.next_up;
     const MlpPlan p = mlp_plan(gate, *res.next_down, M, sc);
-    const Places at = o_places(p, M);
-    RowsStep in, r;
-    in.suh[0] = m.suh, in.act[0] = pool_of(sc), in.steps = reinterpret_cast<uint16_t*>(at.at);
-    run_rows(const_cast<float*>(x), false, in, m.K, M, sc, st);
+    const StqPromptInput in = stq_prompt_nvfp4_input(m, M, sc);
+    StqSteps s;
+    s.steps[0] = in.steps, s.act[0] = in.codes, s.gs[0] = input_scales(sc, M, 0), s.cols = (int) m.K;
+    stq_prompt_steps(s, M, st);
     const Out out = held_rows(sc, M, m.rows);
     const StqStrip first{&gate, 0, std::min(p.rows, (int) gate.rows), p.w.place(p.first)};
-    run_tiles(matrix_tiles(m, pool_of(sc), input_scales(sc, M, 0), out, at, 0, M), false, &first, M, st);
+    run_tiles(matrix_tiles(m, in.codes, s.gs[0], out, o_places(p, M), 0, M), false, &first, M, st);
     sc.ahead = M >= kBesideRows ? gate.trellis : nullptr;
+    RowsStep r;
     r.add = {{out.rows, out.sums, res.post_w, res.post_eps}}, r.w = res.next_w, r.eps = res.next_eps;
     r.suh[0] = gate.suh, r.suh[1] = up.suh, r.act[0] = p.in[0], r.act[1] = p.in[1], r.steps = p.steps;
     run_rows(res.x, false, r, m.rows, M, sc, st);

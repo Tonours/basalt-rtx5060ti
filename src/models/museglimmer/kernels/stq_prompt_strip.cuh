@@ -1,9 +1,10 @@
 // src/models/museglimmer/kernels/stq_prompt_strip.cuh - what the NVFP4 prompt kernels share: a strip of a dense PAIR1 matrix's rows
-// decoded to NVFP4 planes (basalt/kernels/nvfp4_planes.hpp), a warp's 32 rows x 32 columns at a time, and the rounding of
-// activations to E2M1. Device code only, no kernel here.
+// decoded to NVFP4 planes (basalt/kernels/nvfp4_planes.hpp), a warp's 32 rows x 32 columns at a time. Device code only, no kernel
+// here.
 #pragma once
 
 #include "stq_pair_common.cuh"
+#include "stq_prompt_turn.cuh"
 
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "prefill/fp4_dense_tile.cuh"
@@ -27,40 +28,10 @@ struct DequantNv4Args {
     uint32_t mult, mask0, mask1;
 };
 
-// Values rounded to E2M1 (one past 6 as 6), the first in the lowest nibble: eight and four FP32 ones.  Moved out as one vector of bytes,
-// the conversions shift one another's into place.
-__device__ __forceinline__ uint32_t e2m1x8(const float* v) {
-    uint32_t w;
-    asm("{ .reg .b8 a, b, c, d; cvt.rn.satfinite.e2m1x2.f32 a, %2, %1; cvt.rn.satfinite.e2m1x2.f32 b, %4, %3;"
-        " cvt.rn.satfinite.e2m1x2.f32 c, %6, %5; cvt.rn.satfinite.e2m1x2.f32 d, %8, %7; mov.b32 %0, {a, b, c, d}; }"
-        : "=r"(w) : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
-    return w;
-}
-__device__ __forceinline__ uint16_t e2m1x4(float4 v) {
-    unsigned short w;
-    asm("{ .reg .b8 a, b; cvt.rn.satfinite.e2m1x2.f32 a, %2, %1; cvt.rn.satfinite.e2m1x2.f32 b, %4, %3; mov.b16 %0, {a, b}; }"
-        : "=h"(w) : "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
-    return w;
-}
-
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
-}
-
-__device__ __forceinline__ float rcp_ftz(float x) {
-    float y;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-
-// The step sixteen activations are rounded in, of largest magnitude m: a sixth of it with three fraction bits, as that FP32's
-// exponent and those bits.  `inv`: its inverse.
-__device__ __forceinline__ uint32_t code_step(float m, float& inv) {
-    const uint32_t step = (__float_as_uint(m * (1.0f / 6.0f)) + 0x80000u) >> 20;
-    inv = step >= 8u ? rcp_ftz(__uint_as_float(step << 20)) : 0.0f;
-    return step;
 }
 
 __device__ __forceinline__ uint32_t bits_of(__half2 v) { return *reinterpret_cast<const uint32_t*>(&v); }

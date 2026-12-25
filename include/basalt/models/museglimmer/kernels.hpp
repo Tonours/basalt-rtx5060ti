@@ -244,6 +244,7 @@ struct AttnPrompt {
     KvType kv_type = KvType::F16;
     SegKv kv;
     float* out = nullptr;                ///< [rows][n_head][hd]
+    StqPromptInput next;                 ///< in its place, the rows as the input of the product after them (null codes: none)
     bool coded = false;                 ///< the planes below take prompt_value_bytes each
     void* stage_k = nullptr;
     void* stage_v = nullptr;

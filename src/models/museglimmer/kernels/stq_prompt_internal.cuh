@@ -44,7 +44,8 @@ void stq_prompt_nvfp4_prep_in(const StqDenseMat& m, const float* x, const float*
 
 void stq_prompt_nvfp4_gemm_prepped(const StqDenseMat& m, uint16_t* y, int64_t ld_y, int M, StqPromptScratch& sc, cudaStream_t st);
 
-void stq_prompt_nvfp4_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
+StqPromptInput stq_prompt_nvfp4_input(const StqDenseMat& m, int M, const StqPromptScratch& sc);
+void stq_prompt_nvfp4_gemm_residual(const StqDenseMat& m, const StqPromptResidual& res, int M,
                                     StqPromptScratch& sc, cudaStream_t st);
 
 void stq_prompt_nvfp4_mlp_residual(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,

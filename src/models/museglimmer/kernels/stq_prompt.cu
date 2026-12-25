@@ -657,9 +657,11 @@ void stq_prompt_gemm_prepped(const StqDenseMat& m, uint16_t* y, int64_t ld_y, in
     stq_prompt_nvfp4_gemm_prepped(m, y, ld_y, M, sc, static_cast<cudaStream_t>(stream));
 }
 
-void stq_prompt_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
+StqPromptInput stq_prompt_input(const StqDenseMat& m, int M, const StqPromptScratch& sc) { return stq_prompt_nvfp4_input(m, M, sc); }
+
+void stq_prompt_gemm_residual(const StqDenseMat& m, const StqPromptResidual& res, int M,
                               StqPromptScratch& sc, void* stream) {
-    stq_prompt_nvfp4_gemm_residual(m, x, res, M, sc, static_cast<cudaStream_t>(stream));
+    stq_prompt_nvfp4_gemm_residual(m, res, M, sc, static_cast<cudaStream_t>(stream));
 }
 
 void stq_prompt_mlp_residual(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,

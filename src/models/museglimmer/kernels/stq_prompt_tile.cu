@@ -73,34 +73,6 @@ struct alignas(128) TileShared {
 
 // ---- The turns over a token's 128 rows, 32 in each of four lanes -----------------------------------------------------
 
-// Butterflies over the index of v.
-__device__ __forceinline__ void had32(float (&v)[32]) {
-#pragma unroll
-    for (int s = 1; s < 32; s <<= 1)
-#pragma unroll
-        for (int i = 0; i < 32; ++i)
-            if (!(i & s)) {
-                const float a = v[i], b = v[i | s];
-                v[i] = a + b;
-                v[i | s] = a - b;
-            }
-}
-
-// Butterflies between the lanes that differ in `bit`, by halves: a lane keeps the values whose index bit `cut` is its own bit
-// and gets its partner's.  After it that index bit counts the former lane bit, the lane bit the former index bit, and in a
-// lane with the bit set the differences (index bit 1) are of the other sign: the caller's next factor holds it.
-__device__ __forceinline__ void had_lanes(float (&v)[32], int lane, int bit, int cut) {
-    const bool hi = (lane & bit) != 0;
-#pragma unroll
-    for (int i = 0; i < 32; ++i)
-        if (!(i & cut)) {
-            const float x = v[i], y = v[i | cut];
-            const float keep = hi ? y : x, got = __shfl_xor_sync(0xffffffffu, hi ? x : y, bit);
-            v[i] = keep + got;
-            v[i | cut] = keep - got;
-        }
-}
-
 // A token's sums as the accumulators hold them (v[2 f + e]: row 8 f + 2 l + e, l = lane & 3) to the turned rows 32 l + r, held at
 // out_at(r) with the sign out_sign(r).
 __device__ __forceinline__ void turn_out(float (&v)[32], int lane) {

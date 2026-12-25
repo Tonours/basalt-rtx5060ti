@@ -484,6 +484,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = outputs(0), a.ld_q = QG, a.bf16 = bf16, a.q_scale = g.q_scale / std::sqrt((float) g.hd), a.rope = w.rope, a.eps = g.rms_eps;
         a.pos0 = pos0, a.gate = outputs(qd), a.ld_gate = QG, a.sh = s, a.kv_type = p.kv_type, a.kv = caches[(size_t) l], a.out = att_;
+        if (fused) a.next = stq_prompt_input(dense_of(w.stq_o), rows, stq_);
         // a global layer's NVFP4 cache on the card whose values fit the two idle projection outputs: asked for the whole chunk of
         // the grid the rows are in, so every cut of it takes the same path
         const int64_t chunk_end = (pos0 + rows + kChunk - 1) / kChunk * kChunk;
@@ -536,7 +537,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             res_o.next_w = w.ffn_norm;
             res_o.next_eps = g.rms_eps;
             res_o.next_gate = &gate, res_o.next_up = &up, res_o.next_down = &down;
-            stq_prompt_gemm_residual(dense_of(w.stq_o), att_, res_o, rows, stq_, st);
+            stq_prompt_gemm_residual(dense_of(w.stq_o), res_o, rows, stq_, st);
 
             const bool next_fused = l + 1 < l1 && layer_fuses(l + 1);
             StqPromptResidual res_mlp{};

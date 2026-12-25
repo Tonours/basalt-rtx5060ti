@@ -75,7 +75,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style, a block of
   positions norming, scaling and rotating its own queries: on the fp16 tensor cores, but over a global layer's NVFP4 cache on
   one card it multiplies the keys' codes as stored by each query as two NVFP4 terms, and the values, rounded to E4M3 once for
-  the chunk, by E4M3 weights ([what that moves](../precision/museglimmer.md#kv-cache)). The chunk does not run the head.
+  the chunk, by E4M3 weights ([what that moves](../precision/museglimmer.md#kv-cache)). Before an STQ output projection it leaves
+  its rows as that product's NVFP4 input. The chunk does not run the head.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):

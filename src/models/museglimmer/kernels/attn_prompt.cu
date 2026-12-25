@@ -116,7 +116,8 @@ struct PromptArgs {
     bool bf16;   // the gates
     LayerShape sh;
     SegKv kv;
-    float* out;
+    float* out;      // the rows a later slab ends too
+    StqPromptInput next;
     MapArg kmap, vmap;     // [cells][n_kv][HD] of the keys, of the values (fp16: halves, box 64 x 1 x kKeys; else bytes, 128)
     MapArg ksmap, vsmap;   // int8/nvfp4: [cells][16] bytes from the cell's scales on (box 16 x kKeys)
     Blocks blocks;         // of 16 * kCons / G positions
@@ -415,26 +416,22 @@ __global__ void __launch_bounds__(Cfg<KF>::kThreads, 1) attn_prompt_kernel(const
     }
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
-        const float L = quad_sum(l[e]);   // the shuffle is warp-wide, including rows done in a prior slab
-        if (!rok[e] || (kSlabs && rhi[e] < begin)) continue;
-        float* out = a.out + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + 2 * t;
-        if (kSlabs && rhi[e] >= a.key_end) {
+        const float inv = 1.f / quad_sum(l[e]);   // the shuffles are warp-wide, including rows that end elsewhere
+        const bool later = kSlabs && rok[e] && rhi[e] >= a.key_end, ends = rok[e] && !(kSlabs && (rhi[e] < begin || later));
+        if (later) {
             const size_t row = (size_t) rrow[e] * sh.n_head + rhead[e];
             *reinterpret_cast<float2*>(a.state + (row * 4 + t) * 2) = make_float2(m[e], l[e]);
 #pragma unroll
             for (int dt = 0; dt < NT; ++dt)
-                *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
-            continue;
+                *reinterpret_cast<float2*>(a.out + row * HD + dt * 8 + 2 * t) = make_float2(o[dt][2 * e], o[dt][2 * e + 1]);
         }
-        const float inv = 1.f / L;
         const size_t gt = (size_t) rrow[e] * a.ld_gate + (size_t) rhead[e] * HD + 2 * t;
         float2 gv[NT];
         load_pairs(gv, a.gate, a.bf16, [&](int dt) { return gt + dt * 8; });
-#pragma unroll
-        for (int dt = 0; dt < NT; ++dt)
-            *reinterpret_cast<float2*>(out + dt * 8) =
-                make_float2(o[dt][2 * e] * inv * (1.0f / (1.0f + expf(-gv[dt].x))),
-                            o[dt][2 * e + 1] * inv * (1.0f / (1.0f + expf(-gv[dt].y))));
+        put({a.out, a.next, sh.n_head}, rrow[e], rhead[e], t, ends, [&](int dt) {
+            return make_float2(o[dt][2 * e] * inv * (1.0f / (1.0f + expf(-gv[dt].x))),
+                               o[dt][2 * e + 1] * inv * (1.0f / (1.0f + expf(-gv[dt].y))));
+        });
     }
 }
 
@@ -581,7 +578,8 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
     const cudaStream_t st = (cudaStream_t) stream;
     PromptArgs a{};
-    a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.bf16 = p.bf16, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
+    a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.bf16 = p.bf16, a.sh = p.sh, a.kv = p.kv;
+    a.out = p.out, a.next = p.next;
     if (p.coded) attn_prompt_fp4(p, rows, st);
     else if (p.kv_type == KvType::F16) attend<(int) KvType::F16>(p, a, rows, G, st);
     else if (p.kv_type == KvType::I8) attend<(int) KvType::I8>(p, a, rows, G, st);

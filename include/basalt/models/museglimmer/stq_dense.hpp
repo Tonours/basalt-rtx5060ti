@@ -165,7 +165,17 @@ void stq_prompt_prep_in(const StqDenseMat& m, const float* x, const float* norm_
 /// The product of the input a call before prepared: y [M][ld_y] in BF16.
 void stq_prompt_gemm_prepped(const StqDenseMat& m, uint16_t* y, int64_t ld_y, int M, StqPromptScratch& sc, void* stream);
 
-void stq_prompt_gemm_residual(const StqDenseMat& m, const float* x, const StqPromptResidual& res, int M,
+/// The places stq_prompt_prep_in writes a product's input to, for a kernel that has the rows at hand: times `suh`, turned by blocks of
+/// 128, as E2M1 codes [M][K / 2] in steps [M][K / 16], one for sixteen (code_step in stq_prompt_turn.cuh).
+struct StqPromptInput {
+    const uint16_t* suh = nullptr;
+    uint8_t* codes = nullptr;
+    uint16_t* steps = nullptr;
+};
+StqPromptInput stq_prompt_input(const StqDenseMat& m, int M, const StqPromptScratch& sc);
+
+/// The product of the input in stq_prompt_input's places.
+void stq_prompt_gemm_residual(const StqDenseMat& m, const StqPromptResidual& res, int M,
                               StqPromptScratch& sc, void* stream);
 
 void stq_prompt_mlp_residual(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down,
