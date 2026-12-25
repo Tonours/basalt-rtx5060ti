@@ -37,7 +37,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
                            x_->head_scr != nullptr && vhead_x_ != nullptr;
     const bool use_vgreedy = use_vhead && vhead_greedy;
     if (!claim(err)) return false;
-    tree_head_ = false, head_rows_ = 0;   // the last window's head is gone
+    tree_head_ = false, head_rows_ = 0, head_first_ = 0;   // the last window's head is gone
     stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
@@ -50,6 +50,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
                          ((uint64_t) head << 8) | (uint64_t) rows;
     head_exact_ = head == 0 || !use_vhead;
     if (m_.cut().split()) return split_window(rows, head, logits_, key, err, dma_prefix) && check(err);
+    if (rows > 1 && head <= 1) {   // a prompt's rows: as many shapes as lengths, each seldom met again, so no graph
+        body(rows, head, logits_, tree, dma_prefix, use_vhead, use_vgreedy);
+        return check(err);
+    }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct

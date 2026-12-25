@@ -63,6 +63,7 @@ inline int64_t host_dma_prefix(int64_t min_pos) {
 }
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+constexpr int kTailRows = 4 * kRows;   // the longest prompt tail read as decode windows
 
 // The forward scratch every session of the model shares (one call at a time: a call syncs its stream before it returns, or
 // leaves work running that the next call to take the scratch waits for on the card (draft_done); a batch window syncs every
@@ -179,6 +180,12 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     int max_verify_window() const override { return kRows; }
+    // The prompt path decodes every STQ weight for one row as for a chunk of them: decode windows read a short tail sooner.
+    // --reproducible keeps every row of a prompt on the prompt path's arithmetic.
+    int first_window_rows() const override {
+        return m_.pack().has_stq && !m_.cut().split() && !m_.flags().reproducible ? kTailRows : 1;
+    }
+    int prompt_fold_rows() const override { return 2 * kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() >= kRows ? m_.verify_rows() : max_window(); }
@@ -349,7 +356,7 @@ private:
     int adapter_ = adapter::Bank::kBase;     // the conversation's (set_adapter)
     bool adapted_ = false;                   // the rows staged last have adapters
     bk::SamplerParams sampling_;
-    int head_rows_ = 0;
+    int head_rows_ = 0, head_first_ = 0;     // the rows whose logits are kept, and the window's row of the first
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
 };
 

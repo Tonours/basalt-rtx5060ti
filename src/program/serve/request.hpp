@@ -180,6 +180,7 @@ protected:
     bool stride_checkpoint(int64_t to) const { return std::binary_search(stride_at.begin(), stride_at.end(), to); }
     int64_t at{};
     int64_t fold_p0{};
+    bool fold_turn{};   ///< the first window reads past the turn checkpoint, which first_window_end saves
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
     /// or -1 (read here)
     int64_t defer_read{-1};
@@ -231,6 +232,8 @@ protected:
     virtual void prompt_parts_begin() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
+    /// Behind the first window, its token out. False: `runtime_.err` says what failed.
+    virtual bool first_window_end() { return true; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     /// The spacing of the checkpoints inside a long prompt part (ModelSession::prompt_checkpoint_rows); 0: none.

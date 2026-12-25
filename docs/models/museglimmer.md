@@ -96,6 +96,12 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   splits and alias STQ activation scratch onto dead attention buffers. A drafter in STQ runs its products on the decode
   kernels, one kernel between two of them turning what the first left and writing the input of the second; over a prompt's rows
   its products run in block-scaled MXFP8.
+- **A short addition (STQ packs, one card):** a chunk decodes every trellis weight to NVFP4 first, for one row as for 2,304.
+  So a request that adds up to 64 tokens to what the cache holds (behind its last checkpoint, when it reads more than that)
+  reads them as decode rows, in windows of up to 32 rows (64 with four sessions) whose last row draws the first token. That
+  is the request's choice, not a window's: the same rows give the same bits alone or in a slot, however they are cut. A
+  request whose cache was lost reads these rows on the prompt path with all the others, as it does the replies in its
+  history; decode rows are the more precise. `--reproducible` keeps every row of a prompt on the prompt path.
 
 ## Memory
 

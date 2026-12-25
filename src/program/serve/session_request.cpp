@@ -132,6 +132,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
     if (tail_only) d.next_token = &outv[(size_t) e0];
     else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
+    d.forced = e0;
     d.sampling = &req_sp;
     d.history = hist_n > 0 ? history_.data() : nullptr;
     d.history_len = hist_n;
@@ -331,6 +332,16 @@ Flow SessionRequest::prompt_end() {
     rt_.session().end_prompt();
     rt_.session().admissions_follow(false);
     return Flow::proceed;
+}
+
+bool SessionRequest::first_window_end() {
+    if (!fold_turn) return true;
+    if (!rt_.checkpoint_at(turn_at, turn_at == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
+        runtime_.err = "saving a conversation checkpoint failed: " + runtime_.err;
+        return false;
+    }
+    if (turn_anchor && turn_at != root_at) mark_turn_anchor(runtime_.checks, turn_at);
+    return true;
 }
 
 SessionRequest::DoneCounts SessionRequest::done_counts() {

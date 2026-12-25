@@ -4,12 +4,14 @@
 // confidences within 0.018, and the same block for both sessions bit for bit. A block drafted alone (draft_begin) offers
 // the candidates' best-first tree for a solo window instead: 15 nodes marked by the chance 2, the first the path's first
 // draft, and the same tree when drafted again. Conversations decoded over such trees, two sessions taking turns, give the
-// tokens, logits and log probabilities of windows of one row. Needs a Muse Glimmer pack with its drafter (argument or
+// tokens, logits and log probabilities of windows of one row. A prompt's tail read whole by one window gives the bits of
+// its rows a window each, in the caches, the drafter's context and the last row's draw. Needs a Muse Glimmer pack with its drafter (argument or
 // BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. The oracle follows PierpaoloPernici's community port (its
 // reference's first draft after this anchor).
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/pack.hpp"
 
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/program/options.hpp"
@@ -206,6 +208,65 @@ void check_trees(model::ModelSession* const* ss, int vocab, const std::string& n
     }
 }
 
+// The last `rows` rows of a prompt as a request's first window reads them (only the last one draws, by its number in the
+// window), against the same rows a window each: the draw, its logits, the state at a checkpoint among them, which is saved
+// behind the last row, and the block drafted from there.
+void check_tail(model::ModelSession& s, int vocab, const kernels::SamplerParams& sp0) {
+    constexpr int kBefore = 7;
+    struct End {
+        int32_t pick = -1, again = -1, drafts[16] = {};
+        int n = 0;
+        std::vector<float> logits, lps;
+        std::vector<uint8_t> state;
+    };
+    std::vector<int32_t> text((size_t) (kBefore + s.first_window_rows()));
+    for (size_t i = 0; i < text.size(); ++i) text[i] = (int32_t) (1 + (i * 3967) % (size_t) vocab);
+    const auto run = [&](int rows, int width, bool every_pick) {
+        End e;
+        kernels::SamplerParams sp = sp0;
+        std::vector<int32_t> picks((size_t) width);
+        model::DecodeRequest r;
+        r.sampling = &sp;
+        r.next_token = &e.pick;
+        r.tokens = text.data(), r.n_tokens = kBefore, r.pos = 0;
+        need(s.decode_window(r), "read before the tail");
+        for (int t = 0; t < rows; t += width) {
+            r.tokens = text.data() + kBefore + t, r.n_tokens = width, r.pos = kBefore + t;
+            r.forced = width - 1, sp.counter = (uint64_t) t;
+            if (every_pick) r.row_tokens = picks.data(), r.next_token = nullptr;
+            need(s.decode_window(r), "read the tail");
+            if (every_pick) e.pick = picks.back();
+        }
+        e.lps.resize((size_t) kernels::kLogprobStride);
+        need(s.row_logprobs(width - 1, 1, &e.pick, Talk::kTop, e.lps.data()), "row_logprobs");
+        e.lps.resize(2 + 2 * Talk::kTop);
+        need(s.resample_row(width - 1, nullptr, nullptr, e.again), "resample_row");
+        e.logits.resize((size_t) vocab);
+        need(s.copy_logits(width - 1, e.logits.data()), "copy_logits");
+        core::RunningState rs;
+        std::string err;
+        need(s.running_state(kBefore + rows / 2, true, rs), "running_state");
+        e.state.resize(rs.bytes());
+        std::memcpy(e.state.data(), rs.head.data(), rs.head.size());
+        if (!core::running_copy_out(rs, e.state.data(), err)) need({model::Status::Error, err}, "running_copy_out");
+        float conf[16];
+        need(s.draft_begin(e.pick, kBefore + rows, 15), "draft_begin");
+        need(s.draft_end(e.drafts, conf, 15, e.n, {}), "draft_end");
+        return e;
+    };
+    for (const int rows : {2, 16, 17, 40, s.first_window_rows()}) {
+        const End one = run(rows, 1, false);
+        for (const bool every_pick : {false, true}) {
+            const End tail = run(rows, rows, every_pick);
+            const std::string who = "a tail of " + std::to_string(rows) + (every_pick ? " rows, its last one's pick by row" : " rows");
+            check(tail.pick == one.pick && tail.again == one.again, who + ": the draw, and the row drawn again");
+            check(tail.logits == one.logits && tail.lps == one.lps, who + ": the logits and log probabilities");
+            check(tail.state == one.state, who + ": the checkpoint inside it");
+            check(tail.n == one.n && std::equal(tail.drafts, tail.drafts + tail.n, one.drafts), who + ": the drafts after it");
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -305,6 +366,7 @@ int main(int argc, char** argv) {
     check_trees(ss, vocab, "greedy", greedy);
     check_trees(ss, vocab, "top 64 drawn", narrow);
     check_trees(ss, vocab, "every token drawn", wide);
+    if (ss[0]->first_window_rows() > 1) check_tail(*ss[0], vocab, narrow);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

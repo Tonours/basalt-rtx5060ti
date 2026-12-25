@@ -79,7 +79,9 @@ own read cuts into windows too (`prompt_fold_read_limit`; Mistral 5 returns the 
 longer prompt keeps reading as chunks). A model whose forced rows' picks are never used (`prompt_fold_headless`) asks
 for no head on them, so a window made only of such rows skips the head.
 A tail past the turn checkpoint that fits the model's `first_window_rows` (`tail_in_first_window`) is not read apart: the
-first decode window holds it whole, its rows before the last forced and the last one giving the first token.
+first decode window holds it whole, its rows before the last forced and the last one giving the first token. With
+`checkpoint_lag_rows` the tail may start before the turn checkpoint, which is then saved behind that window, once the token
+is out. Beside running slots a model that sets `prompt_fold_rows` leaves the tail to the request's slot, as above.
 
 ## Shared code and what a model provides
 

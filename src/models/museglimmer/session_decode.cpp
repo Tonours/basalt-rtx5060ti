@@ -48,19 +48,21 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    const int cap = m_.verify_rows();
+    // rows from `head0` on draw; a prompt's rows ahead of the one that does go as wide as the scratch holds
+    const int head0 = r.row_tokens ? std::clamp(r.forced, 0, r.n_tokens - 1) : r.n_tokens - (r.next_token || r.logits ? 1 : 0);
+    const int cap = r.n_tokens - head0 > 1 ? m_.verify_rows() : std::max(m_.verify_rows(), sh_->R);
     for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
         const int n = std::min(cap, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
-        const bool want = r.row_tokens || (last && (r.next_token || r.logits));
-        const int head = !want ? 0 : r.row_tokens ? n : 1;
+        const int head = std::clamp(t0 + n - head0, 0, n), first = t0 + n - head;
+        const bool want = head > 0;
         const VerifyHeadMode vh = verify_head_mode(r, want, last && r.logits != nullptr, draws_.bias());
         if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, vh.screen, vh.greedy))
             return {model::Status::Error, "museglimmer: " + err};
         if (ds_) upload_positions(ds_->cpos_h, x_->draft.cpos, n, r.pos + t0, stream_);
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
-        head_rows_ = head;
-        const int32_t* p = want ? draw(r, t0, head, err, stream_, nullptr, !head_exact_ && vh.greedy) : nullptr;
+        head_rows_ = head, head_first_ = first;
+        const int32_t* p = want ? draw(r, first, head, err, stream_, nullptr, !head_exact_ && vh.greedy) : nullptr;
         if (want && (!p || cudaEventRecord(copied_, stream_) != cudaSuccess)) return {model::Status::Error, "museglimmer: the pick failed"};
         if (!commit_behind(n, r.pos + t0, err)) return {model::Status::Error, "museglimmer: " + err};
         if (!want) {   // the next rows' staging waits for these
@@ -68,10 +70,10 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             continue;
         }
         if (core::window_sync::host_sync(copied_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
-        if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
+        if (r.row_tokens) std::copy(p, p + head, r.row_tokens + first);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits)
-            if (model::Result c = copy_logits(head - 1, r.logits); !c.ok()) return c;
+            if (model::Result c = copy_logits(r.n_tokens - 1, r.logits); !c.ok()) return c;
     }
     return {};
 }
@@ -214,7 +216,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     if (ds_ && !no_context(v)) note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
-    head_rows_ = h;
+    head_rows_ = h, head_first_ = 0;
     head_exact_ = true;
     tree_head_ = false;
     if (h == 0) return;
@@ -264,6 +266,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
+    row -= head_first_;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
     if (!ensure_exact_logits(e)) return {model::Status::Error, "museglimmer: " + e};
     int32_t t = 0;
@@ -274,6 +277,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 }
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
+    row0 -= head_first_;
     if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
     if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "museglimmer: " + e};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
@@ -307,6 +311,7 @@ model::Result Session::set_low_memory(bool, int64_t&) {
 }
 
 model::Result Session::copy_logits(int row, float* out) {
+    row -= head_first_;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
     if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "museglimmer: " + e};
     const size_t at = (size_t) (tree_head_ ? kept_[row] : row);

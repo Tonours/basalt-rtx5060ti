@@ -145,6 +145,9 @@ struct DecodeRequest {
     /// The pick after each row (optional, [n_tokens]). The window's rows then stay until a later call starts at an earlier
     /// position, which drops those past it.
     int32_t* row_tokens = nullptr;
+    /// The leading rows whose picks and logits the caller does not read (a prompt's rows ahead of the one that draws): a
+    /// session may leave their entries of row_tokens unwritten. The other rows keep their numbers in the window.
+    int forced = 0;
     float* logits = nullptr;          ///< n_vocab logits after the window's last row (optional)
     const kernels::SamplerParams* sampling = nullptr;   ///< how next_token is drawn (null: greedy)
     const int32_t* history = nullptr; ///< per row, the last `history_len` tokens the pick follows (host), for the penalties
@@ -384,7 +387,8 @@ public:
     virtual bool document_checkpoints() const { return false; }
     /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a
     /// decode window holds). A model that reads its short prompts in windows of a set width returns it, so a folded prompt
-    /// is cut where its solo read is.
+    /// is cut where its solo read is. A model without folding that returns more than 0 has a slot read the tail of a prompt
+    /// (first_window_rows) so.
     virtual int prompt_fold_rows() const { return 0; }
     /// With prompt folding on: true when a prompt folds only beside company: the server says another request waits to be
     /// admitted (BGEN more=1) or another slot still reads its prompt in the windows. A lone request or a one-at-a-time
@@ -396,7 +400,8 @@ public:
     virtual int64_t prompt_fold_read_limit() const { return INT64_MAX; }
     /// With prompt folding on: true when a slot's forced prompt rows ask for no head (their picks are never used).
     virtual bool prompt_fold_headless() const { return false; }
-    /// Rows the first decode window of a request may hold when it reads a prompt's tail (the rows past a turn checkpoint).
+    /// Rows the first decode window of a request may hold when it reads a prompt's tail: the rows past a turn checkpoint,
+    /// and those before one that is saved behind the window (checkpoint_lag_rows).
     /// A session returning more than 1 reads `history` and draws by window row, also when only next_token is asked.
     virtual int first_window_rows() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
