@@ -224,6 +224,7 @@ __global__ void __launch_bounds__(kWarps * 32, 1) attn_prompt_fp4_kernel(const _
     if (tid == 0)
         for (int i = 0; i < min(kStages, tiles); ++i) ring.fetch(a, run.h, i);
     if (warp >= warps) return;
+    warm_gates(a.gate, a.ld_gate, run, kMaxGroup, tid, warps * 32);
     const int row = run.first + warp, pos = (int) a.pos0 + row, own = pos / kTile;   // the tile with the row's own key
     Query<kPromptTerms> q;
     load_query(q, reinterpret_cast<const uint32_t*>(a.q + term_offset(row, run.h, a.n_head)) + lane * kTermWords<kPromptTerms>);
@@ -246,18 +247,22 @@ __global__ void __launch_bounds__(kWarps * 32, 1) attn_prompt_fp4_kernel(const _
         }
         ring.done(i, lane);
     }
+    const size_t head = run.h * kMaxGroup + g;
+    float2 y[2][HD / 8];   // every gate is asked for before the first is used
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const float* gate = a.gate + (size_t) row * a.ld_gate + (head + 8 * e) * HD + 2 * t;
+#pragma unroll
+        for (int d = 0; d < HD / 8; ++d) y[e][d] = *reinterpret_cast<const float2*>(gate + 8 * d);
+    }
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
         const float inv = 1.f / quad_sum(sum[e]);
-        const size_t head = run.h * kMaxGroup + g + 8 * e;
-        const float* gate = a.gate + (size_t) row * a.ld_gate + head * HD + 2 * t;
-        float* out = a.out + ((size_t) row * a.n_head + head) * HD + 2 * t;
+        float* out = a.out + ((size_t) row * a.n_head + head + 8 * e) * HD + 2 * t;
 #pragma unroll
-        for (int d = 0; d < HD / 8; ++d) {
-            const float2 y = *reinterpret_cast<const float2*>(gate + 8 * d);
+        for (int d = 0; d < HD / 8; ++d)
             *reinterpret_cast<float2*>(out + 8 * d) =
-                make_float2(o[d][2 * e] * inv * (1.f / (1.f + expf(-y.x))), o[d][2 * e + 1] * inv * (1.f / (1.f + expf(-y.y))));
-        }
+                make_float2(o[d][2 * e] * inv * (1.f / (1.f + expf(-y[e][d].x))), o[d][2 * e + 1] * inv * (1.f / (1.f + expf(-y[e][d].y))));
     }
 }
 

@@ -260,6 +260,7 @@ __global__ void __launch_bounds__(Cfg<KF>::kThreads, 1) attn_prompt_kernel(const
         return;
     }
     if (wp >= active) return;   // no rows: off the tensor pipe
+    if (!kSlabs || kmax < a.key_end) warm_gates(a.gate, a.ld_gate, run, G, tid, active * 32);
     int rlo[2], rhi[2], rrow[2], rhead[2];
     bool rok[2];
 #pragma unroll

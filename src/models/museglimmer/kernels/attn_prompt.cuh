@@ -109,6 +109,15 @@ __device__ __forceinline__ Run run_of(const Blocks& k, int b, int n_kv, int rows
     const int top = big ? rows : k.split, n = big ? per : k.small;
     return {h, max(0, top - (j + 1) * n), top - 1 - j * n};
 }
+// Thread i of n: the gates of a block's rows into L2. The block reads them last, and the blocks of a wave end together.
+__device__ __forceinline__ void warm_gates(const float* gate, int64_t ld, const Run& run, int heads, int i, int n) {
+    constexpr int kLine = 32;   // floats
+    const int lines = heads * kHeadDim / kLine;
+    for (; i < (run.last - run.first + 1) * lines; i += n) {
+        const float* at = gate + (size_t) (run.first + i / lines) * ld + run.h * heads * kHeadDim + i % lines * kLine;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(at));
+    }
+}
 // Full blocks while they fill whole waves of the card's SMs (one block an SM), then the remaining positions in at most one wave
 // of smaller blocks, so the last wave's positions spread over every SM (a warp alone on its scheduler runs faster than two
 // sharing one). Every row's arithmetic is the same in any block. Returns their count.
