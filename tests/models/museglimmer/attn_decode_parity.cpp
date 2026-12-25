@@ -491,6 +491,13 @@ int main(int argc, char** argv) {
             c.name = nm.c_str(), c.reversed = true;
             run_case(c, seed++);
         }
+        if (window_layers) {   // a last chunk of one key: rows whose keys all start in the ring's next turn, their tree in this one
+            CaseSpec c{"", kt, 1025, 1056, 0, {}, {}, true, 0, {}, true};
+            std::string nm = std::string("tree SWA 1025 ring-wrap w0=2111 16r ") + kn;
+            c.name = nm.c_str();
+            fill_tree(c, 16, 2111);
+            run_case(c, seed++);
+        }
         {
             CaseSpec c{"", kt, 0, 5000, 0, {}, {}, true, 0, {}, true};
             std::string nm = std::string("tree GLB unaligned w0=4900 16r (RG=8) ") + kn;

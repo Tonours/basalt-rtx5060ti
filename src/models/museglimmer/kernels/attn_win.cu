@@ -128,7 +128,7 @@ __global__ void __launch_bounds__(32 * kRowsBlock, 1) attn_win_kernel(WinArgs a)
     Ring ring;
     ring.k = static_cast<const uint8_t*>(c.k) + h * 2 * HD, ring.v = static_cast<const uint8_t*>(c.v) + h * 2 * HD;
     ring.ks = c.cs ? (uint32_t) c.cs : cell, ring.vs = c.vcs ? (uint32_t) c.vcs : cell;
-    ring.cap = (int) c.cap, ring.base = t0 * kTile / ring.cap * ring.cap;
+    ring.cap = (int) c.cap, ring.base = min(t0, own) * kTile / ring.cap * ring.cap;   // under every tile staged
     const unsigned base = smem_base(sm);
     const auto stage = [&](int slot) { return base + slot * kStage; };
 #pragma unroll
