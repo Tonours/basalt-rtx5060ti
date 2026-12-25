@@ -28,7 +28,10 @@ Flow Request::decode_loop(B& b) {
     draft_accepted = 0;
     windows = 0;
     const int64_t row_cap = ppl != nullptr ? b.max_verify_window() : b.max_lookup_window();
-    const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
+    size_t opening = 0;   // drafts of the first window behind the prompt's rows
+    if constexpr (kSpec) opening = b.find_opening();
+    if (opening > 0 && runtime_.admit_slot >= 0) max_new = 1 + (long long) opening;
+    const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0 + (int64_t) opening);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);
     consumed.reserve((size_t) (n + max_new + row_cap));
@@ -49,13 +52,15 @@ Flow Request::decode_loop(B& b) {
     bool armed = false;
     basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
-    while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
+    // (a batch slot's first token comes from the batch window; an admission holds the first window alone)
+    while (!cancelled && produced_n < max_new && !batch_first && (first_window || runtime_.admit_slot < 0)) {
         Host::mark(-1);
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
         if constexpr (kSpec) T = b.draft_window();
         if (first_window) T = (int) (n - fold_p0);
         const int e0 = first_window ? T - 1 : 0;   // rows before it are prompt tokens: forced, not emitted
+        if (first_window) T += (int) opening;
         if (ppl != nullptr) {
             if (p >= ppl->end()) break;
             T = (int) std::min<int64_t>(ppl_forced ? T : req_ppl_t, ppl->end() - p);
@@ -95,7 +100,7 @@ Flow Request::decode_loop(B& b) {
             }
         }
         if (e0 > 0)
-            for (int i = 1; i < T; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
+            for (int i = 1; i <= e0; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
         if (ppl != nullptr && !ppl_forced)
             for (int i = 0; i < T; ++i) window[(size_t) i] = ppl->token(p + i);
         int TB = 0;
@@ -141,8 +146,8 @@ Flow Request::decode_loop(B& b) {
         int a = 0;
         if (e0 > 0) {
             for (int i = 0; i < e0; ++i) outv[(size_t) i] = window[(size_t) i + 1];
-            a = T - 1;
-            if constexpr (kSpec) b.relax_note_forced(a);
+            if constexpr (kSpec) b.relax_note_forced(e0);
+            for (a = e0; a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a];) ++a;
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
         }
@@ -260,7 +265,7 @@ Flow Request::decode_loop(B& b) {
         const ReplyRows rr = reply_rows(outv.data(), e0, emit_a, produced_n, max_new, eos_ids, ppl != nullptr);
         const int keep = grammar_dead ? std::max(e0 + 1, rr.keep) : rr.keep;
         // the draft launches first; the commit, the adaptive round and the output go in its shadow
-        const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;
+        const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new && runtime_.admit_slot < 0;
         if constexpr (kSpec) b.note_draft_probs(from_sfx, n_neural);
         b.stamp_before_commit();
         if (!hold && !b.commit(keep, runtime_.err, 2)) {
@@ -303,7 +308,7 @@ Flow Request::decode_loop(B& b) {
         bool drafted = true;
         if constexpr (kSpec) {
             const bool grammar_window = gguard != nullptr && gguard->on();
-            const bool seed_slot = first_win && !grammar_dead && !grammar_window && a == e0 && runtime_.admit_slot == 0 &&
+            const bool seed_slot = first_win && !grammar_dead && !grammar_window && a >= e0 && runtime_.admit_slot == 0 &&
                                    runtime_.o.batch == 1 && rr.can_seed_slot(runtime_.admit_max_new);
             drafted = b.draft_next(T, a, e0, from_sfx && sfx_match == 0, grammar_window, will_draft, seed_slot, after_launch);
             if (!drafted && b.draft_fatal()) return Flow::error;

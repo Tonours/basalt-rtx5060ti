@@ -11,8 +11,7 @@ void SessionRequest::decode_state_begin() {
     n_draft_ = 0;
     hybrid_drafts_ = false;
     drafter_before_ = drafter_after_ = false;
-    // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
-    drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
+    drafts_.assign((size_t) max_window(), 0);
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
     wide_copy_ = basalt::spec::WideCopy();
@@ -89,9 +88,19 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     }
 }
 
+size_t SessionRequest::find_opening() {
+    opening_.clear();
+    const int64_t limit = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
+    const int64_t most = std::min<int64_t>({rt_.session().first_window_drafts((int) (n - fold_p0)), limit - 1, runtime_.o.max_context - n});
+    // the end of a message and the two tokens that open an assistant's
+    if (most > 0 && ppl == nullptr && !batch_first && !cancelled) opening_ = reply_opening(ids, 3, (size_t) most);
+    return opening_.size();
+}
+
 void SessionRequest::fill_drafts(int T, bool from_sfx) {
-    for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
-    own_drafts_ = !from_sfx;
+    if (first_window) std::copy(opening_.begin(), opening_.end(), window.begin() + (T - (std::ptrdiff_t) opening_.size()));
+    else for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
+    own_drafts_ = !from_sfx && !first_window;
     grammar_mutated_ = false;
 }
 

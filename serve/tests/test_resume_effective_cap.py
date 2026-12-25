@@ -534,6 +534,42 @@ class ResumeProtocolTests(unittest.TestCase):
                 self.assertEqual(live_seen, (482, 156, False))
                 self.assertEqual(live_default, (482, 156, False))
 
+    def test_consumer_that_leaves_an_admission_of_several_tokens(self):
+        # The admission sends four tokens before its BADM, the slot three more. Wherever among them the consumer
+        # leaves, the slot's end counts all seven and the slot is free again.
+        n = 500
+        for taken in range(1, 8):
+            with self.subTest(taken=taken):
+                eng = _bare_process_engine(batch=2)
+                eng.info["continuous"] = 1
+
+                def fake_send(cmd, **_kw):
+                    eng._sent.append(cmd)
+                    if cmd.startswith("PMATCH "):
+                        eng.lines.put("PMATCH 1 0:0 0:0")
+                    elif cmd.startswith("BGEN "):
+                        for line in (f"RESUME {n - 1} {n} 40", "T 65", "T 66", "T 67", "T 68",
+                                     f"DONE 4 {n} 1.0 1.0 length 3 3 {n - 1}", "BADM 0 1"):
+                            eng.lines.put(line)
+                        eng.slot_q[0].put("BT 0 69 70 71")
+                    elif cmd == "BSTOP 0":
+                        eng.slot_q[0].put("BDONE 0 7 cancel 1.0 0 0 1")
+
+                eng._send = fake_send
+                eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, n, eng.gen)
+                gen = eng._generate_batched([65] * n, {"handle": 1, "gen": 1}, n, 40, {CLIP_KEY: True},
+                                            threading.Event(), None, None, None)
+                got = []
+                for t in gen:
+                    if t is not None:
+                        got.append(int(t))
+                    if len(got) == taken:
+                        break
+                gen.close()
+                self.assertEqual(got, list(range(65, 65 + taken)))
+                self.assertEqual(eng._sent.count("BSTOP 0"), 1)
+                self.assertEqual(eng.slot_busy, [False, False])
+
 
 class RespellContinuationAndShutdownTests(unittest.TestCase):
     def setUp(self):

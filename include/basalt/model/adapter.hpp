@@ -414,6 +414,10 @@ public:
     /// and those before one that is saved behind the window (checkpoint_lag_rows).
     /// A session returning more than 1 reads `history` and draws by window row, also when only next_token is asked.
     virtual int first_window_rows() const { return 1; }
+    /// The most drafts a request's first window takes behind its prompt's `rows` rows (0: none): what the conversation's
+    /// replies began with before (reply_opening), so the window that draws the first token goes on through a header they
+    /// share.
+    virtual int first_window_drafts(int rows) const { (void) rows; return 0; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }

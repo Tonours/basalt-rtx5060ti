@@ -601,7 +601,7 @@ class EngineControl:
                     return
                 elif line.startswith("BADM "):
                     f = line.split()
-                    # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's
+                    # BADM <slot> 1: continues, the admission's tokens already sent; 2: continues, no token yet (the slot's
                     # first window makes it); 0: done
                     self._end_read()
                     self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"))
@@ -631,8 +631,9 @@ class EngineControl:
         """
         self.batch_progress = time.monotonic()
 
-    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None):
-        """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""
+    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None, tokens: list | None = None):
+        """Drain through the reply, retiring the child if the control stream goes quiet before its terminator. `tokens`
+        takes the ids that came on the way."""
         proc, lines = self.proc, self.lines
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
@@ -651,6 +652,8 @@ class EngineControl:
             if line is None:
                 return None
             heard = time.monotonic()
+            if tokens is not None and line.startswith("T "):
+                tokens.append(int(line[2:]))
             if line.startswith("DONE"):
                 self._parse_done(line)
             if line.startswith(until) or line.startswith("ERR"):

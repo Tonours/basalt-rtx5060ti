@@ -180,6 +180,28 @@ inline int64_t repeated_document_boundary(const std::vector<int32_t>& previous, 
     return same >= root + 256 && same < limit && turn - same <= 128 ? same : -1;
 }
 
+/// What a reply is likely to begin with: the tokens behind the last two places the prompt's last `key` tokens stood at
+/// before, as far as the two agree, at most `most`. A chat template opens every reply behind the same tokens.
+template <class Token>
+std::vector<int32_t> reply_opening(const std::vector<Token>& ids, size_t key, size_t most) {
+    std::vector<int32_t> out;
+    if (ids.size() <= key) return out;
+    const size_t end = ids.size() - key;
+    size_t later = 0;   // where the reply behind the last place began
+    for (size_t i = end; i-- > 0;) {
+        if (!std::equal(ids.begin() + (std::ptrdiff_t) end, ids.end(), ids.begin() + (std::ptrdiff_t) i)) continue;
+        const size_t at = i + key;
+        if (later == 0) {
+            later = at;
+            continue;
+        }
+        while (out.size() < most && later + out.size() < end && ids[at + out.size()] == ids[later + out.size()])
+            out.push_back((int32_t) ids[at + out.size()]);
+        break;
+    }
+    return out;
+}
+
 /// The exact edge of the final projected media block, using the same pad run as prefill.
 template <class ImageKey, class Token>
 int64_t media_end_boundary(const std::vector<ImageKey>& imgs, const std::vector<Token>& ids,

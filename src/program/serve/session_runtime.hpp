@@ -246,6 +246,7 @@ public:
     int draft_window();
     int64_t most_rows() const;
     void lookup_window(int& T, bool& from_sfx, int& sfx_match);
+    size_t find_opening();
     /// Its copies count as sampled ones in the policy.
     bool sampled_copies() const { return !req_sp.greedy; }
     void fill_drafts(int T, bool from_sfx);
@@ -424,7 +425,7 @@ private:
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
-    std::vector<int32_t> drafts_, sbuf_;
+    std::vector<int32_t> drafts_, sbuf_, opening_;
     basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go while it samples or a grammar holds it
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;

@@ -20,8 +20,8 @@ struct ReplyRows {
     bool eos = false;    ///< the last emitted token ends the reply
     int keep = 0;        ///< rows the session keeps: commit `keep`, then the next token is picks[keep - 1] at p + keep
 
-    /// Admission emits one token. The slot needs room for the anchor's pick and at least one more.
-    bool can_seed_slot(int64_t limit) const { return emit == 1 && !eos && limit >= 3; }
+    /// Of an admission's window: the slot needs room for the anchor's pick and at least one more behind what it sent.
+    bool can_seed_slot(int64_t limit) const { return emit > 0 && !eos && limit >= emit + 2; }
 };
 
 /// `picks`: the window's picks; rows before `e0` are prompt rows (their picks are not sent); `a`: the last accepted
