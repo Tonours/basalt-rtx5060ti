@@ -243,6 +243,7 @@ bool Session::evict_graphs(int64_t keep_keys) {
         graphs_.clear();
         ds_.graphs.clear();
         nocapture_.clear();
+        ds_nocapture_.clear();
     } else {
         for (auto it = graphs_.begin(); it != graphs_.end();) {
             if (single_window_graph_keys(it->first) != keep_keys) {
@@ -260,7 +261,10 @@ bool Session::evict_graphs(int64_t keep_keys) {
                 ++it;
             }
         }
-        if (removed) nocapture_.clear();
+        if (removed) {
+            nocapture_.clear();
+            ds_nocapture_.clear();
+        }
     }
     if (removed) (void) cudaDeviceGraphMemTrim(m_.device());
     return removed;

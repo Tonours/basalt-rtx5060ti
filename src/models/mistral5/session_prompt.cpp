@@ -68,7 +68,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
             }
         }
-        prompt_->start(stream_);
+        prompt_->start(stream_, n_of(0), S == 1);
         // The next block starts after every chunk of the previous block. Count it once,
         // when the stream gets there, rather than when the host enqueues the work.
         const size_t blocks = m_.blocks().size();

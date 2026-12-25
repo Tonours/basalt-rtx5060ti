@@ -394,10 +394,19 @@ bool Mistral5Model::shared_init(std::string& err) {
 
 Session::~Session() {
     if (m_.tp2()) {
+        if (d_hist_) {
+            if (stream_) cudaStreamSynchronize(stream_);
+            cudaFree(d_hist_);
+            d_hist_ = nullptr;
+        }
         destroy_tp2();
         return;
     }
     if (stream_) cudaStreamSynchronize(stream_);
+    if (d_hist_) {
+        cudaFree(d_hist_);
+        d_hist_ = nullptr;
+    }
     m_.unregister_session(this);
     if (backed_ > 0 || pk_.backed() > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)

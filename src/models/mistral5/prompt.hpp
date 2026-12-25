@@ -64,6 +64,7 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static constexpr int kRoutedMaxRows = 3072;
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -117,6 +118,8 @@ public:
     bool began() const { return began_; }
     /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection.
     bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_; }
+    /// True when this pass selectively stages only the experts routed by a short single-chunk prompt.
+    bool routed() const { return routed_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
@@ -124,7 +127,7 @@ public:
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Prepare the staging buffers for a pass.
-    void start(cudaStream_t st);
+    void start(cudaStream_t st, int rows = 0, bool single = false);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes(); `planes`: where x is
     /// rounded to, in place of the path's own choice.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes = nullptr);
@@ -179,7 +182,7 @@ private:
                  bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    bool issue(int l, int rows, std::string& err);
+    bool issue(int l, int rows, std::string& err, const uint8_t* used = nullptr);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     bool check_loan_outside(bool peer_direct, uint64_t loan, uint64_t savings, uint64_t need_out,
@@ -221,6 +224,7 @@ private:
     bool kv_copy_pending_ = false;
     struct Staged {
         int k;
+        int expert;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
         uint64_t bytes;
         const uint8_t* peer = nullptr;
@@ -254,8 +258,10 @@ private:
     bool rode_ = false;                 // whether the open pass was asked for the short last piece's stream too
     bool aged_ = false;                 // windows_ran()
     int room_rows_ = kPassChunks * kMaxChunk;   // pass_rows()
-    bool hold_ = false, first_pending_ = false;
+    bool hold_ = false, first_pending_ = false, routed_ = false;
     bool inp_alias_ = false, own_scan_bufs_ = false;
+    int32_t* route_h_ = nullptr;                     // pinned [kRoutedMaxRows * n_used] for selective short-prompt staging
+    std::vector<uint8_t> used_;                      // [n_expert] scratch mask per layer in routed_ mode
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;

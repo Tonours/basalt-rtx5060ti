@@ -79,6 +79,8 @@ struct TierExperts::Impl {
     uint8_t* acts = nullptr;             // [rows_cap][kNativeActBytes]
     std::vector<uint8_t> quant;          // [rows_cap] a row with a pair off the card
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
+    std::vector<uint32_t> seen_gen;      // [n_expert] O(1) dedup stamp for learn()
+    uint32_t seen_epoch = 0;
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     std::vector<int> job_miss;           // [pairs] a job's expert among the layer's distinct ones off the cards
@@ -347,12 +349,18 @@ struct TierExperts::Impl {
             [&](int l) {
                 ids = h_log + (size_t) l * stride;
                 nu = 0;
+                if (seen_gen.size() < (size_t) n_expert) seen_gen.assign((size_t) n_expert, 0);
+                if (++seen_epoch == 0) {
+                    std::fill(seen_gen.begin(), seen_gen.end(), 0);
+                    seen_epoch = 1;
+                }
                 for (int i = 0; i < n; ++i) {
                     const int32_t e = ids[i];
-                    if (e < 0) continue;
-                    bool seen = false;
-                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[(size_t) j] == e;
-                    if (!seen) uniq[(size_t) nu++] = e;
+                    if (e < 0 || e >= n_expert) continue;
+                    if (seen_gen[(size_t) e] != seen_epoch) {
+                        seen_gen[(size_t) e] = seen_epoch;
+                        uniq[(size_t) nu++] = e;
+                    }
                 }
                 return nu > 0;
             },
@@ -463,7 +471,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
-    if (automatic && m.slots() == 1 && m.mtp() && !tier.peer() && !tier.spill().experts &&
+    if (automatic && m.mtp() && !tier.peer() && !tier.spill().experts &&
         !core::current_device_integrated() && n_layers == DecodePlan::kDraft + 1 &&
         g.n_moe == DecodePlan::kDraft && g.n_expert == DecodePlan::kExperts) {
         const uint64_t bytes = m.pack().experts.back().blob_bytes;

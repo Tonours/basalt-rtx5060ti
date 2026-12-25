@@ -17,6 +17,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <utility>
 
@@ -66,6 +67,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+                window_cold_ = true;
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true, -1, vhead);
             } else {
@@ -74,14 +76,19 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 for (const auto& kv : graphs_)
                     if (single_window_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
                 if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
+                const auto cap_t0 = std::chrono::steady_clock::now();
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true, -1, vhead);
                     using Priority = core::CapturedGraph::Priority;
-                    ok = gr.end(stream_, err, Priority::Captured) && gr.launch(stream_, err);
+                    ok = gr.end(stream_, err, Priority::Captured);
                 }
+                const auto cap_t1 = std::chrono::steady_clock::now();
+                window_cold_ = true;
+                capture_ms_ += std::chrono::duration<double, std::milli>(cap_t1 - cap_t0).count();
+                if (ok) ok = gr.launch(stream_, err);
                 if (ok) {
                     graphs_.emplace(key, std::move(gr));
                 } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
@@ -235,16 +242,26 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
-    adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
+    const bool kv_only = keys_only && !s.qkv.paired && ld > qd && (qd % 16) == 0 && ((ld - qd) % 16) == 0 && (s.qkv.K % 128) == 0;
+    if (kv_only) {
+        const Mx8 kv_mat{s.qkv.w + (size_t) qd * (size_t) (s.qkv.K / 128) * 132, ld - qd, s.qkv.K, false};
+        mx8(w, kv_mat, xq ? nullptr : x, rows, w.proj);
+        adapt(w, {{At::K, w.proj}, {At::V, w.proj + g_.head_dim}}, ld - qd, x, rows, w.ad_z);
+    } else {
+        mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
+        adapt(w, {{At::Q, w.proj}, {At::K, w.proj + qd}, {At::V, w.proj + qd + g_.head_dim}}, ld, x, rows, w.ad_z);
+    }
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
+    const int64_t kv_ld = kv_only ? (ld - qd) : ld;
+    const int64_t kv_off = kv_only ? 0 : qd;
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
-        kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, n, sc, stream_);
+        kv_store(w.proj + (size_t) r0 * kv_ld + kv_off, w.proj + (size_t) r0 * kv_ld + kv_off + g_.head_dim, kv_ld, pos + r0, n, sc,
+                 stream_);
         idx_prepare(w.iq + (size_t) r0 * g_.idx_heads * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b,
                     g_.idx_eps, pos + r0, n, H, head_scale, sc, w.qf + (size_t) r0 * g_.idx_heads * g_.idx_dim,
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
@@ -382,7 +399,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                     idx_topk_kchunk_merge(pos + r0, n, g_.top_k, (int) k_chunk, kc_n,
                                           w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
                 }
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, sc,
+                prompt_->stage_kv_wait(stream_);
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
                                  att + (size_t) g0 * qd, stream_);
             }
             if (k_panels_hi) { k_panels = nullptr; q_panels = nullptr; }   // tail rows fall back safely to idx_scores
@@ -523,7 +541,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
     if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
-        if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
+        if (ring && rows <= 4 && segs_.empty() && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
             bk::router_logits_3072(x, mw.router.w, rows, w.rlog, stream_);
         else
@@ -678,7 +696,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         // Keep synchronous when At::Up/At::Down adapters run: with inp_alias_, w.xf == w.xr == w.latn,
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
-        const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
+        const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() && !prompt_->routed() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
@@ -781,9 +799,13 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
     if (history_len_ > 0) {
         const size_t n = (size_t) w_.R * history_len_;
         if (d_hist_len_ < n) {
-            bool ok = true;
-            d_hist_ = (int32_t*) alloc(n * 4, ok);
-            if (!ok) {
+            if (d_hist_) {
+                (void) cudaStreamSynchronize(st);
+                cudaFree(d_hist_);
+                d_hist_ = nullptr;
+                d_hist_len_ = 0;
+            }
+            if (cudaMalloc(&d_hist_, n * 4) != cudaSuccess) {
                 cudaGetLastError();
                 err = "out of device memory for the sampling history";
                 return nullptr;
@@ -821,7 +843,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
         call_sp.n_drawn = drawn_n;
     }
     if (compact) {
-        *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
+        *compact = !history_len_ &&
                    bk::try_sample_compact(logits_, rows, g_.n_vocab, call_sp, pick_, w_.xa,
                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
     }
