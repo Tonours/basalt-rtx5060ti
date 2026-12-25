@@ -60,8 +60,8 @@ StqPromptMode stq_prompt_mode();
 /// Overrides the active prompt mode (for parity tests).
 void stq_set_prompt_mode(StqPromptMode mode);
 
-/// Bytes of StqDecodeScratch for up to `rows` rows and projection limits (`max_k` = max(2*max(E, qd), F),
-/// `max_out` = max(F, QG)).
+/// Bytes of StqDecodeScratch for up to `rows` rows, `max_k` and `max_out` the widest input and output of the products
+/// that use it.
 size_t stq_decode_scratch_bytes(int rows, int64_t max_k, int64_t max_out);
 /// Carves `s` out of a 256-byte-aligned device buffer `base` of at least stq_decode_scratch_bytes().
 void stq_decode_scratch_init(StqDecodeScratch& s, void* base, int rows, int64_t max_k, int64_t max_out);
@@ -117,7 +117,7 @@ void stq_dense_swiglu_prepped(const StqDenseMat& gate, const StqDenseMat& up, ui
 void stq_dense_mlp_prepped(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, float* y,
                            int64_t ld_y, int T, const StqDecodeScratch& sc, void* stream);
 
-// ---- Prompt kernels (M = 1..kChunk, fused on-the-fly PAIR1 decode + row-invariant FP16 tensor-core GEMM) -------------
+// ---- Prompt kernels (M = 1..kChunk, PAIR1 decoded on the fly, row-invariant products in StqPromptMode's format) ------
 
 /// Row-wise RMS norm in FP32 (same 1024-thread reduction order as ffn_end): out[r][i] = rms(x[r]) * w[i].
 void stq_rms_norm_f32(const float* x, const float* w, float eps, int rows, int width, float* out, void* stream);

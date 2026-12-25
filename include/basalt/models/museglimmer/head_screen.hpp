@@ -18,8 +18,9 @@ struct Nvfp4HeadScreen {
 };
 
 /// What a row keeps: the tokens whose screened score is within kHeadReach of its best one's, and its kHeadLeast best ones
-/// in any case, as a row whose best token stands high has the next ones far under it; at most kHeadCandidates. A score is
-/// in units of the spread that signs without any relation to the row would give it.
+/// in any case, as a row whose best token stands high has the next ones far under it; at most kHeadCandidates, and none
+/// under the score that more than kHeadCandidates tokens would reach by chance. A score is in units of the spread that signs
+/// without any relation to the row would give it.
 constexpr int kHeadCandidates = 1024;
 constexpr int kHeadLeast = 512;
 constexpr float kHeadReach = 7.f;

@@ -58,11 +58,6 @@ struct DraftWeights {
     uint64_t bytes = 0;
 };
 
-/// One session's rings, in bytes (fp16 keys and values of every drafter layer).
-inline uint64_t draft_ring_bytes(const DraftGeometry& d) {
-    return (uint64_t) d.layers * 2 * draft_ring_cells(d) * d.n_kv * d.hd * 2;
-}
-
 /// The widest input and the widest output of a window's STQ products: the model's and, with `drafter`, its drafter's; the inputs
 /// of a fused context, one a layer, stand side by side.
 struct StqWidths {

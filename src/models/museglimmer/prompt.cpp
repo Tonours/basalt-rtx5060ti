@@ -54,9 +54,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     const size_t plane = std::max({C * E, ((size_t) stage_cells * kd + 1) / 2, min_floats});
     stage_bytes_ = plane * sizeof(float);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
-    // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
-    // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
-    // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
+    // qp_, qg_ and att_ lie one after the other, qp_ first, for STQ's activations: the inputs of the attention's two
+    // products take qp_ (hi_in[0]), which is free then, the MLP's take all three (hi_in[0..1], hi_down).
     const size_t qp_at = (c.at + 255) & ~(size_t) 255;
     qp_ = c.take<float>(C * qd);
     const size_t qp_bytes = c.at - qp_at;

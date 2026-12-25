@@ -44,7 +44,7 @@ no rotary positions), hidden 6,656, 32 query heads and 2 key/value heads of 128,
 | Part | Format |
 | --- | --- |
 | Attention projections (`attn_qgkv`: q, gate, k, v; `attn_output`), MLP (`ffn_gate`, `ffn_up`, `ffn_down`), token embedding, output head | NVFP4 (type 45, `NVFP4_PLANES`): E2M1 codes as stored, then the UE4M3 block scales in tiles; the FP32 `weight_scale_2` as `<name>.scale` |
-| The MLP's static activation scales (`input_scale`) | F32 `<name>.input_scale`, as stored (the engine scales the MLP's prompt activations per token, as the model was trained) |
+| The MLP's static activation scales (`input_scale`) | F32 `<name>.input_scale`, as stored (the engine rounds the MLP's prompt activations to NVFP4 with them) |
 | Norms (a layer's four centered norms, the final norm) | BF16, as stored (the engine applies `1 + w` for the centered norms) |
 | Vision attention (`v.blk.N.attn_qkv`, `v.blk.N.attn_out`) and the MLP's second product (`v.blk.N.ffn_down`) | MXFP8 (type 46), codes and scales as stored |
 | Vision MLP's first product (`v.blk.N.ffn_up`) | NVFP4 (type 45), as the text model's |
@@ -67,7 +67,9 @@ with or without it.
 
 A pack may add the factor of the output head that finds a draft row's candidates, `dflash.head.*`: small matrices fitted to the
 drafter's states, not the release's bytes. With it the engine reads 136 bytes a token to pick a row's candidates, then takes
-their products from the head itself; without it, a one-bit copy of the whole head picks them. The verify step does not use it.
+their products from the head itself; without it, a one-bit copy of the whole head picks them, or the whole head scores every
+token where the engine keeps no such copy (a split, an 8-bit pack, a card without room for it). The verify step does not use
+the factor, and an 8-bit pack's is not read.
 
 | Tensor | Format |
 | --- | --- |

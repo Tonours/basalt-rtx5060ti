@@ -86,7 +86,7 @@ bool Session::commit_behind(int n, int64_t pos, std::string& err) {
 
 // A solo window over the drafter's tree: the request's drafts are the tree's first nodes (draft_end; best-first, so a
 // prefix is a tree), row t node t at position pos + depth(t), its k and v in the cell of pos + t, its keys the cells of its
-// ancestors (attention.hpp's key table), so each row gets the bits of a path window of its own path. Row t draws at its
+// ancestors (kernels.hpp's key table), so each row gets the bits of a path window of its own path. Row t draws at its
 // depth, as that window's row would; the kept path runs from the root through the nodes whose token is their parent's
 // pick. The card walks it behind the draw (tree_compact): its cells and tap sums move to rows 0 .. L - 1, where a path
 // window of the kept drafts leaves them, and the output is the plain decode's. The drafter's commit takes every row of the

@@ -65,9 +65,11 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 ## Arithmetic
 
 - **Weights:** every product reads the release's NVFP4 codes, E4M3 scales and FP32 tensor scale as stored.
-- **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
-  the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
-  and merges them, so a row's result does not depend on the rows beside it.
+- **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations (a
+  request alone may [screen the head](../precision/museglimmer.md#summary) on a one-bit copy first); the attention splits
+  each row's keys in chunks by its own position and merges them, so a row's result does not depend on the rows beside it. A
+  query is two fp16 terms on the fp16 tensor cores; over a global layer's `nvfp4` cache it is three NVFP4 terms, which
+  multiply the keys' codes as stored ([KV cache](../precision/museglimmer.md#kv-cache)).
 - **Prompt:** chunks of up to 2,304 positions, each ending at a multiple of 2,304 (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
@@ -180,9 +182,9 @@ with its time in the prompt, each 2 x 2 square of its patches averaged as the re
 `--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
 cells, the main card also the embedding, the head, sampling and the drafter. Without `--gpu-share` the main card takes every layer it has
 room for at the context and the later cards the rest, so a model that nearly fits one card keeps its decode speed there;
-`--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise those of one card, at every
-`--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
-with fp16 cells), or two 16 GB cards for the pack.
+`--gpu-share` divides by the shares instead. The split's logits are bitwise those of one card, but for prompts read over an
+`nvfp4` cache or with an STQ pack, which one card rounds in other places ([several GPUs](../architecture/multi-gpu.md)).
+Uses: a context whose cells do not fit one card (1,048,576 positions with fp16 cells), or two 16 GB cards for the pack.
 
 ## Chat
 

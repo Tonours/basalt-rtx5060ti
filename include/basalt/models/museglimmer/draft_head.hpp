@@ -5,8 +5,8 @@
 // basis turns a state into kDraftHeadRank coordinates z, and a token's approximate product is
 //   a z[0] + b + s4 (c4 . z[1 .. 64]) + s2 (c2 . z[65 ..]),
 // its codes in four and two bits around their middle (7.5 and 1.5), a, b, s4 and s2 its fp16 numbers. A row's candidates
-// are the tokens whose approximate product comes within kDraftHeadMargin of its best, kDraftHeadKeep at most; their exact
-// products give the row's best tokens. A row's result depends on that row alone.
+// are, of each chunk's four best tokens, those whose approximate product comes within kDraftHeadMargin of the row's best,
+// kDraftHeadKeep at most; their exact products give the row's best tokens. A row's result depends on that row alone.
 #pragma once
 
 #include <cstddef>

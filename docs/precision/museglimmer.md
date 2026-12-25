@@ -21,10 +21,11 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
   1,024 best by that score get the exact NVFP4 product and the others count as out of reach. At temperature 1 and `top_k`
   64 the others held 0.004% of the probability the request draws from over 72,864 rows of public conversations (more than
   1% of it in 53 rows, 18% in the worst) and 0.006% over 2,315 rows of raw text; at temperature 0.6 and `top_p` 0.95,
-  0.0005% and none. They never held the likeliest token. Batches, splits, other requests and returned logits take the
-  exact head.
+  0.0005% and none. They never held the likeliest token. Batches, splits, 8-bit packs, other requests, returned logits and
+  a card without room for the copy take the exact head.
 - **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
-  request gives the same tokens; a split over several cards gives one card's.
+  request gives the same tokens; a split over several cards gives one card's, but for prompts read over an `nvfp4` cache or
+  with an STQ pack, which the two round in different places ([several GPUs](../architecture/multi-gpu.md)).
 
 ## Weights
 
@@ -115,8 +116,9 @@ unchanged:
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding. Outputs preserve exact 32-bit row identity across
   batch and window widths (`T = 1..64`), CUDA graph capture/replay, `--spec 16` verification, and `--gpu-mode split`.
 - **Prompt (`M = 1..kChunk`):** attention and MLP projections run W4A4, the trellis values and the turned activations rounded
-  to NVFP4 (`mxf4nvf4`, FP32 accumulation), with row-invariant chunk splits (independent of chunk boundaries or split card
-  cuts); a drafter's run in block-scaled MXFP8.
+  to NVFP4 (`mxf4nvf4`, FP32 accumulation), with row-invariant chunk splits (independent of chunk boundaries). The attention
+  projections' outputs are kept in BF16, but in FP32 in the first layer of a split's later card. A drafter's products run in
+  block-scaled MXFP8.
 
 Measured over the full [quality suite v2](quality-suite.md) (`417` conversations, `322,164` assistant rows, same BF16
 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main),

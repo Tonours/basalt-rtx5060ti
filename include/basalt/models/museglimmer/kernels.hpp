@@ -1,7 +1,7 @@
 // include/basalt/models/museglimmer/kernels.hpp - the Muse Glimmer kernels: the token embedding (an NVFP4 row and its
 // weightless norm), the attention's per-head norms, rotary embedding and cache writes, attention over a sliding window's
 // ring or a global layer's cells with the output gate, and the glue between the products (the post-sublayer norms and
-// residuals, the SwiGLU of the prompt's MLP, the logits' multiplier and softcap).
+// residuals, the logits' multiplier and softcap).
 //
 // All activations are fp32 rows ([rows][width], row-major) and every pointer is device memory unless a comment says
 // otherwise. A row's result never depends on how many rows share its call or where it sits among them. `stream` may be
@@ -305,7 +305,6 @@ struct FfnEnd {
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)
 /// into the logits (`n` apart).
-
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
 
 }  // namespace basalt::models::museglimmer
