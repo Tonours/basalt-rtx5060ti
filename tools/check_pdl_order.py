@@ -135,7 +135,9 @@ def pre_wait_loads(ins):
         tm = re.search(r'\b(0x[0-9a-f]+)\s*$', body)
         if op.startswith(('BRA', 'CALL', 'BREAK', 'WARPSYNC')) and tm and int(tm.group(1), 16) in at:
             succ[k].append(at[int(tm.group(1), 16)])
-        if not (op.startswith(('BRA', 'EXIT', 'RET', 'BRX', 'JMX', 'KILL')) and not i.startswith('@')) and k + 1 < n:
+        # a branch falls through on its guard (@P0 BRA t) or on a condition among its operands (BRA.U !UP0, t)
+        conditional = i.startswith('@') or (op.startswith('BRA') and ',' in body)
+        if not (op.startswith(('BRA', 'EXIT', 'RET', 'BRX', 'JMX', 'KILL')) and not conditional) and k + 1 < n:
             succ[k].append(k + 1)
     reach, stack = [False] * n, [0]
     while stack:

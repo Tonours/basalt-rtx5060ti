@@ -489,6 +489,13 @@ class TestPdlRoots(unittest.TestCase):
                 for reg in ("R8", "R9"):
                     self.assertEqual(tracer.before(7, reg), {"p+0", "p+8", "p+16", "p+20"})
 
+    def test_a_branch_on_a_condition_operand_falls_through(self):
+        for branch, seen in (("BRA.U !UP0, 0x30", [1]), ("BRA.DIV UR4, 0x30", [1]), ("@P0 BRA 0x30", [1]), ("BRA 0x30", [])):
+            with self.subTest(branch=branch):
+                ins = [(0x0, branch), (0x10, "LDG.E.CONSTANT R2, desc[UR4][R0.64]"), (0x20, "NOP"), (0x30, "ACQBULK"),
+                       (0x40, "LDG.E.CONSTANT R3, desc[UR4][R0.64]"), (0x50, "EXIT")]
+                self.assertEqual(pdl.pre_wait_loads(ins), seen)
+
 
 class TestCheckIsaIsolation(unittest.TestCase):
     def test_dedicated_avx512_matches_msvc_and_ninja_paths(self):
