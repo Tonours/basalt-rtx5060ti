@@ -276,6 +276,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     memo_used_ = 0;
     memo_keys_.clear();
     memo_ids_.clear();
+    held_.clear();
     std::fill(byte_id_, byte_id_ + 256, -1);
     std::fill(spm_ascii_, spm_ascii_ + 128, -1);
     spm_space_id_ = -1;

@@ -891,6 +891,15 @@ void held_starts() {
         same = same && a && b && ids == want;
     }
     CHECK(same);
+    // another vocabulary starts without them
+    std::string text = "<x>";
+    grow(text, 20000);
+    CHECK(kept.encode(text, true, {}, {}, ids, err));
+    CHECK(kept.load(R"({"!":3,"<":2,"x":1,">":0," ":4,"!<x>":5,"<x>":6,"<x>x":7,"xx":8})", "x x", "[1,1,1,1,1,3,4,3,1]", err));
+    Tokenizer other;
+    other.set_pretokenize(kQwen35);
+    CHECK(other.load(R"({"!":3,"<":2,"x":1,">":0," ":4,"!<x>":5,"<x>":6,"<x>x":7,"xx":8})", "x x", "[1,1,1,1,1,3,4,3,1]", err));
+    CHECK(kept.encode(text, true, {}, {}, ids, err) && other.encode(text, true, {}, {}, want, err) && ids == want);
 }
 
 }  // namespace
