@@ -25,6 +25,17 @@ def _truncate(value: str) -> tuple[str, bool]:
     return value[:CHARS], len(value) > CHARS
 
 
+def _dumped(req: dict) -> tuple[str, bool]:
+    """The request's JSON as `_truncate` keeps it, written no further than that."""
+    parts, n = [], 0
+    for part in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(req):
+        parts.append(part)
+        n += len(part)
+        if n > CHARS:
+            break
+    return _truncate("".join(parts))
+
+
 _SUMMARY_SKIP = frozenset(("input", "output", "reasoning", "response", "tools", "tool_calls"))
 
 
@@ -133,10 +144,9 @@ class Monitor:
     # ------------------------------------------------------------------ lifecycle
     def begin(self, path: str, req: dict):
         try:
-            raw = json.dumps(req, ensure_ascii=False, indent=2)
+            text, cut = _dumped(req)
         except (TypeError, ValueError):
-            raw = repr(req)
-        text, cut = _truncate(raw)
+            text, cut = _truncate(repr(req))
         fmt = req.get("response_format")
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.svc.model,
                   "started_at": time.time(), "finished_at": None, "state": "queued",
