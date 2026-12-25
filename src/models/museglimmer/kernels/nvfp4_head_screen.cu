@@ -357,15 +357,15 @@ __device__ __forceinline__ void screen_tile(const uint4* __restrict__ codes, con
     }
 }
 
-/// Every row's cut: its lowest bin kept, within kHeadReach of its best one and with no more than kHeadCandidates tokens in
-/// the kept bins together (the best bin always stays).
+/// Every row's cut: its lowest bin kept, within kHeadReach of its best one or needed for kHeadLeast tokens, and with no more
+/// than kHeadCandidates in the kept bins together (the best bin always stays).
 __device__ void find_cuts(const uint32_t* __restrict__ bins, int* cut) {
     constexpr int kEach = kBins / 32, kReach = (int) (kHeadReach * kBinsPerUnit);
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     for (int r = warp; r < kRows; r += kThreads / 32) {
         const int last = kBins - 1 - lane * kEach;   // the lanes walk down from the last bin
         uint32_t n[kEach], sum = 0u;
-        int best = -1, low = kBins;
+        int best = -1, low = kBins, deep = kBins;
 #pragma unroll
         for (int i = 0; i < kEach; ++i) {
             n[i] = bins[r * kBins + last - i];
@@ -381,12 +381,14 @@ __device__ void find_cuts(const uint32_t* __restrict__ bins, int* cut) {
         kept -= sum;
 #pragma unroll
         for (int i = 0; i < kEach; ++i) {
+            if (kept < (uint32_t) kHeadLeast) deep = last - i;
             kept += n[i];
             if (kept <= (uint32_t) kHeadCandidates) low = last - i;
         }
         best = __reduce_max_sync(kAll, best);
         low = __reduce_min_sync(kAll, low);
-        if (lane == 0) cut[r] = max(min(low, best), best - kReach);
+        deep = __reduce_min_sync(kAll, deep);
+        if (lane == 0) cut[r] = max(min(low, best), min(best - kReach, deep));
     }
 }
 

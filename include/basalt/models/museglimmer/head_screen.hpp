@@ -17,9 +17,11 @@ struct Nvfp4HeadScreen {
     int64_t V_pad = 0;          ///< the head's rows
 };
 
-/// What a row keeps: the tokens whose screened score is within kHeadReach of its best one's, at most kHeadCandidates of
-/// them. A score is in units of the spread that signs without any relation to the row would give it.
+/// What a row keeps: the tokens whose screened score is within kHeadReach of its best one's, and its kHeadLeast best ones
+/// in any case, as a row whose best token stands high has the next ones far under it; at most kHeadCandidates. A score is
+/// in units of the spread that signs without any relation to the row would give it.
 constexpr int kHeadCandidates = 1024;
+constexpr int kHeadLeast = 512;
 constexpr float kHeadReach = 7.f;
 
 /// The exact logits of a screened row: n[r] <= kHeadCandidates tokens, each once, in no order.
@@ -49,9 +51,9 @@ void nvfp4_head_screen_logprobs(const Nvfp4HeadScreen& screen, const void* head_
                                 void* hits, void* stream);
 
 /// The verify step's head: `out` gets each row's candidates with the full head's logits (scaled by `out_mult`, softcapped).
-/// What it leaves out is far below the row's best, so greedy picks and a top_k of 64 or less without penalties, bias or
-/// mask can draw from the lists. `out_greedy`, when given, gets each row's best token (the lowest id of a tie).
-/// A captured graph can hold it.
+/// What it leaves out carries next to none of the row's probability, so greedy picks and a top_k of 64 or less without
+/// penalties, bias or mask can draw from the lists. `out_greedy`, when given, gets each row's best token (the lowest id of
+/// a tie). A captured graph can hold it.
 void nvfp4_head_screen_verify(const Nvfp4HeadScreen& screen, const void* head_planes, const float* head_scale,
                               const void* x_bf16, int n_rows, int n_vocab, float out_mult, float softcap,
                               const HeadCandidates& out, void* scratch, void* hits, void* stream,

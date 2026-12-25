@@ -313,8 +313,9 @@ void run_case(int V, int V_pad, int rows, int referenced, bool whole_copy) {
     std::snprintf(msg, sizeof msg, "%zu tokens kept in %d rows: %zu out of the vocabulary or twice, %zu products with other bits", kept, rows, strays, bits);
     check(strays == 0 && bits == 0, msg);
 
-    // Which tokens: those over a cut that lies kHeadReach under the best one, or at the floor that a quarter more than the
-    // list's length of unrelated tokens would reach, or higher where the next bin (1/16) would overfill the list.
+    // Which tokens: those over a cut that lies kHeadReach under the best one or at the kHeadLeast-th best, the lower of the
+    // two, but not under the floor that a quarter more than the list's length of unrelated tokens would reach, and higher
+    // where the next bin (1/16) would overfill the list.
     double floor = 0.0;
     while (0.5 * V * std::erfc(floor / std::sqrt(2.0)) > 1.25 * mg::kHeadCandidates) floor += 1e-4;
     size_t mixed = 0, off = 0;
@@ -331,7 +332,10 @@ void run_case(int V, int V_pad, int rows, int referenced, bool whole_copy) {
         size_t next = 0;   // left out, in the highest such bin
         for (int t = 0; t < V; ++t) next += !in[(size_t) t] && z[(size_t) t] > floor + std::floor((high - floor) * 16.0) / 16.0 - 1e-3;
         const size_t n = raw[(size_t) r].size();
-        const double cut = std::max(floor, best - mg::kHeadReach);
+        std::vector<double> order(z.begin(), z.begin() + V);
+        const int least = std::min(V, mg::kHeadLeast) - 1;
+        std::nth_element(order.begin(), order.begin() + least, order.end(), std::greater<>());
+        const double cut = std::max(floor, std::min(best - mg::kHeadReach, order[(size_t) least]));
         std::printf("     row %d kind %d: best score %.2f, %zu kept down to %.2f, the best left out %.2f (%zu in its bin)\n", r, kind[(size_t) r],
                     best, n, low, high, next);
         if (kind[(size_t) r] == 3) { mixed += n != 0; continue; }
