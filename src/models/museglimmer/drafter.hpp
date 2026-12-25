@@ -63,6 +63,22 @@ inline uint64_t draft_ring_bytes(const DraftGeometry& d) {
     return (uint64_t) d.layers * 2 * draft_ring_cells(d) * d.n_kv * d.hd * 2;
 }
 
+/// The widest input and the widest output of a window's STQ products: the model's and, with `drafter`, its drafter's; the inputs
+/// of a fused context, one a layer, stand side by side.
+struct StqWidths {
+    int64_t in = 0, out = 0;
+};
+inline StqWidths stq_widths(const Geometry& g, bool drafter) {
+    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    StqWidths w{std::max<int64_t>(2 * std::max(E, qd), g.n_ff), std::max<int64_t>(g.n_ff, 2 * qd + 2 * kd)};
+    const DraftGeometry& d = g.draft;
+    if (!drafter || d.layers == 0) return w;
+    const int64_t dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
+    w.in = std::max<int64_t>({w.in, dq, d.n_ff, d.stq ? d.layers * E : E});
+    w.out = std::max<int64_t>({w.out, E, dq + 2 * dk, d.n_ff, 4 * E / d.conv_group});
+    return w;
+}
+
 /// The drafter's scratch beside a forward's (Shared's, R rows): the taps' sum and a block's buffers.
 struct DraftScratch {
     float* dacc = nullptr;       ///< [R][E] the taps' projected sum of the window's rows

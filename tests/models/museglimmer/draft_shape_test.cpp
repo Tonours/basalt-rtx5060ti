@@ -1,7 +1,8 @@
-// tests/models/museglimmer/draft_shape_test.cpp - which drafters run the fused steps (drafter_is_stq), on tensor tables built
-// here (CPU, no pack): the release's shapes in STQ do; one past what the fused kernels hold, or with a matrix of another type,
-// runs its products one by one.
-#include "models/museglimmer/model.hpp"
+// tests/models/museglimmer/draft_shape_test.cpp - a drafter's shapes, on geometries and tensor tables built here (CPU, no pack).
+// Which drafters run the fused steps (drafter_is_stq): the release's shapes in STQ do; one past what the fused kernels hold, or
+// with a matrix of another type, runs its products one by one. The STQ products' scratch (stq_widths) holds every product of a
+// drafter, wider than its model's too.
+#include "models/museglimmer/drafter.hpp"
 
 #include <cstdio>
 #include <functional>
@@ -45,6 +46,18 @@ bool fused(const std::function<void(mg::Geometry&)>& change, const std::string& 
     return mg::drafter_is_stq(p);
 }
 
+// Whether the scratch of this geometry holds every product of its drafter.
+bool held(const std::function<void(mg::Geometry&)>& change) {
+    mg::Geometry g = geometry();
+    change(g);
+    const mg::DraftGeometry& d = g.draft;
+    const int64_t E = g.n_embd, dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
+    const mg::StqWidths w = mg::stq_widths(g, true);
+    const auto fits = [&](int64_t rows, int64_t K) { return K <= w.in && rows <= w.out; };
+    return fits(E, E) && fits(dq + 2 * dk, E) && fits(E, dq) && fits(d.n_ff, 2 * E) && fits(E, d.n_ff) && fits(4 * E / d.conv_group, E) &&
+           (!d.stq || fits(2 * dk, d.layers * E));
+}
+
 }  // namespace
 
 int main() {
@@ -58,6 +71,13 @@ int main() {
     check(!fused([](G& g) { g.draft.conv_group = 64; }), "a kernel projection that is not whole blocks of 128");
     check(!fused([](G& g) { g.draft.conv_group = 26; }), "groups that part a lane's four channels");
     check(!fused([](G& g) { g.n_embd = 8192, g.draft.conv_group = 32; }), "wider rows than the convolution holds");
+    check(held([](G&) {}) && held([](G& g) { g.draft.stq = true; }), "the release's products fit their scratch");
+    check(held([](G& g) { g.draft.n_ff = 39936; }), "a feed-forward wider than the model's");
+    check(held([](G& g) { g.draft.n_head = 192, g.draft.n_kv = 96; }), "more heads than the model's");
+    check(held([](G& g) { g.draft.conv_group = 1; }), "a convolution of single channels");
+    const mg::Geometry g = geometry();
+    const mg::StqWidths alone = mg::stq_widths(g, false), with = mg::stq_widths(g, true);
+    check(alone.in == 19968 && alone.out == 19968 && with.in == alone.in && with.out == alone.out, "the release's drafter widens nothing");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
