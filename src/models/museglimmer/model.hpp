@@ -304,8 +304,8 @@ constexpr uint64_t kSessionGraphs = 48ull << 20;
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
                       bool mx8 = false, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1,
                       bool text_split = false);
-/// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
-/// a tile's cells never wrap.
+/// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys, so a tile's cells
+/// never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
 /// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (bumps `int8` from 512 to 544 B/token).
 inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv) {
