@@ -201,7 +201,11 @@ void Session::kv_trim(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
     if (m_.vram_loan()) {
-        if (positions == 0) stale_ = false;
+        if (positions == 0) {
+            stale_ = false;
+            ds_.drawn_active = false;
+            ds_.drawn_n = 0;
+        }
         return;   // keep the backing promised to this slot for the duration of the loan
     }
     if (positions >= backed_) return;
@@ -214,6 +218,8 @@ void Session::kv_trim(int64_t positions) {
         backed_ = 0;
         idle_kept_ = pk_.backed() > 0;
         stale_ = false;
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
         return;
     }
     if (positions == 0) {
@@ -222,7 +228,11 @@ void Session::kv_trim(int64_t positions) {
     }
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
-    if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+    if (positions == 0) {
+        stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
+    }
 }
 
 bool Session::evict_graphs(int64_t keep_keys) {
@@ -411,6 +421,8 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     head_rows_ = 0;
     head_full_ = true;
     stale_ = false;
+    ds_.drawn_active = false;
+    ds_.drawn_n = 0;
     return {};
 }
 
