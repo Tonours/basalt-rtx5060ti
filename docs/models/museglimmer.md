@@ -72,9 +72,10 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
   part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
-  projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
-  fp16 tensor cores; over a global layer's NVFP4 cache on one card it multiplies the keys' codes as stored by each query as
-  two NVFP4 terms, and the values, rounded to E4M3 once for the chunk, by E4M3 weights. The chunk does not run the head.
+  projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style, a block of
+  positions norming, scaling and rotating its own queries: on the fp16 tensor cores, but over a global layer's NVFP4 cache on
+  one card it multiplies the keys' codes as stored by each query as two NVFP4 terms, and the values, rounded to E4M3 once for
+  the chunk, by E4M3 weights ([what that moves](../precision/museglimmer.md#kv-cache)). The chunk does not run the head.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
@@ -110,9 +111,9 @@ tensor scale, sliding-window layers BF16): only the 13 global layers' cells are 
 group's scale is its largest magnitude divided by 6 rounded to E4M3, and each channel takes the nearest E2M1 code
 (0, 0.5, 1, 1.5, 2, 3, 4 or 6, ties to the even code) against that scale; a decoded value is exact in fp16. `fp8` and `int8`
 quantize the rings too. The scores of an `nvfp4` cache multiply its keys' codes as stored, in decode windows and in the prompt
-chunks of a conversation held on one card; the other formats, and those chunks of a split's cards or of a cache in system RAM,
-decode the cells to fp16 tiles. A conversation on disk belongs to the cut that saved it: under another one its rings would lie
-in another order, so it is not used there and the prompt is read again.
+chunks of a conversation held on one card; the other formats, and those chunks of a split's cards, of a cache in system RAM or
+past 479,232 positions, decode the cells to fp16 tiles. A conversation on disk belongs to the cut that saved it: under another
+one its rings would lie in another order, so it is not used there and the prompt is read again.
 
 For late corrections to a long tool result, `--late-edit-checkpoint` (off by default) saves the last complete
 2,048-token chunk boundary before the turn when it is still in the sliding rings. The boundary must cover at least

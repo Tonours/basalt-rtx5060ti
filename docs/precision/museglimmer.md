@@ -67,7 +67,12 @@ channels (272 bytes per position and layer against 512); `fp8` unit-scale E4M3; 
 publishes the cache (E2M1 codes, an E4M3 scale per 16 channels, 144 bytes) and keeps the window layers' rings fp16.
 Decode multiplies those keys as they are stored: a query, times a power of two, is held as the sum of three NVFP4 rows, each
 the rounding of what the rows before it leave. The values are decoded to fp16 exactly. A prompt chunk on one card takes two
-such rows a query, and rounds the values and the softmax's weights to E4M3.
+such rows a query, and rounds the values and the softmax's weights to E4M3. In real layers behind 14K to 62K tokens a head's
+output is then 1.27% rms from the exact product over the same cache (0.97% from the values, 0.62% from the queries, 0.53% from
+the weights; 5.5% for the worst head of a row), where the cache's own rounding moves it 6 to 12% from an fp16 cache's. Against
+fp16 products the loss of the next tokens of four public texts behind 32K and 64K tokens moves by -0.003 +- 0.006 (4,096
+rows).
+
 Eight prompts as above, against A16:
 
 | `--kv` | mean KLD | top-1 |
