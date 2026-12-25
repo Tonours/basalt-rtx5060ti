@@ -67,7 +67,7 @@ with or without it.
 
 A pack may add the factor of the output head that finds a draft row's candidates, `dflash.head.*`: small matrices fitted to the
 drafter's states, not the release's bytes. With it the engine reads 136 bytes a token to pick a row's candidates, then takes
-their products from the head itself; without it, a 2-bit copy of the whole head picks them. The verify step does not use it.
+their products from the head itself; without it, a one-bit copy of the whole head picks them. The verify step does not use it.
 
 | Tensor | Format |
 | --- | --- |

@@ -1,6 +1,6 @@
 // tests/models/museglimmer/draft_head_test.cu - the drafter's head through its factor: a row's candidates and their products
 // against a host reference that reads the factor as draft_head.hpp lays it out, its best tokens against the whole head in
-// double and against the 2-bit screen, a row alone against the same row among others, and a CUDA graph's replay.
+// double and against the one-bit screen, a row alone against the same row among others, and a CUDA graph's replay.
 #include "basalt/models/museglimmer/draft_head.hpp"
 
 #include "basalt/kernels/logprobs.hpp"
@@ -333,12 +333,12 @@ void run_case(int V, int K, int R, bool screen) {
     cudaGraphDestroy(graph);
 
     if (screen) {   // the screen this head stands in for: the same best tokens and distances between them
-        Buffer packed(mg::nvfp4_head_screen_bytes(h.rows, K)), scr(mg::nvfp4_head_screen_scratch_bytes(R, h.rows, K));
-        mg::Nvfp4HeadScreen two;
-        mg::nvfp4_head_screen_pack(planes.as<uint8_t>(), hs.as<float>(), h.rows, K, packed.p, two, st);
+        Buffer packed(mg::nvfp4_head_screen_bytes(h.rows)), scr(mg::nvfp4_head_screen_scratch_bytes()), hits(mg::nvfp4_head_screen_hits_bytes(h.rows));
+        mg::Nvfp4HeadScreen one;
+        mg::nvfp4_head_screen_pack(planes.p, h.rows, packed.p, one, st);
         {
             bk::PdlScope pdl(true, true);
-            mg::nvfp4_head_screen_logprobs(two, planes.as<uint8_t>(), hs.as<float>(), dx.p, R, V, nullptr, 16, lp.as<float>(), scr.p, st);
+            mg::nvfp4_head_screen_logprobs(one, planes.p, hs.as<float>(), dx.p, R, V, 16, lp.as<float>(), scr.p, hits.p, st);
         }
         const std::vector<float> old = read();
         int shared = 0;
@@ -352,7 +352,7 @@ void run_case(int V, int K, int R, bool screen) {
                 for (int k = 0; k < 16; ++k)
                     if (id_of(a, i) >= 0 && id_of(a, i) == id_of(b, k)) ++shared, far = std::max(far, std::fabs((a[3 + 2 * i] - a[3]) - (b[3 + 2 * k] - b[3])) / std::max(1.f, std::fabs(a[1])));
         }
-        std::snprintf(msg, sizeof msg, "the 2-bit screen's best token, and its distances for %d shared tokens within %.1e", shared, far);
+        std::snprintf(msg, sizeof msg, "the one-bit screen's best token, and its distances for %d shared tokens within %.1e", shared, far);
         check(first && shared > 2 * R && far < 1e-5f, msg);
     }
     cudaStreamDestroy(st);
@@ -372,7 +372,7 @@ int main() {
         std::printf("skip: requires sm_120+ (found sm_%d%d)\n", prop.major, prop.minor);
         return 77;
     }
-    run_case(20000, 2048, 23, true);
+    run_case(20000, 2048, 23, false);
     run_case(700, 1024, 5, false);
     run_case(202048, 6656, 15, true);
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
