@@ -171,8 +171,8 @@ leaves the choice between a repeated passage and the neural drafts to the usual 
 When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.
-A request's first window drafts too: what most of the conversation's replies began with, token by token. That is their
-usual header (` to=self<|message|>`), so a reply's text starts a window sooner when the model writes it again.
+A request's first window drafts too: what most of the conversation's last five replies began with, token by token. That
+is their usual header (` to=self<|message|>`), so a reply's text starts a window sooner when the model writes it again.
 
 ## Images and video
 

@@ -268,6 +268,8 @@ int run_prompt_parts_test() {
               "each token as more than half of those that began so went on");
         check(reply_opening(chat_of({{4, 5, 1}, {4, 5, 1}, {4, 2, 6}, {4, 2, 6}}), 3, 15) == Ids{4}, "half of them are not enough");
         check(reply_opening(chat_of({{4, 5, 1}, {4, 2, 6}, {3}}), 3, 15) == Ids{4}, "one reply is not enough");
+        check(reply_opening(chat_of({{3, 1}, {3, 1}, {3, 1}, {3, 1}, {4, 5, 1}, {4, 5, 2}, {4, 5, 3}}), 3, 15) == Ids{4, 5},
+              "replies that open anew outweigh the older ones");
         check(reply_opening(chat_of({{4, 5, 6, 1}, {4, 5, 6, 1}}), 3, 2) == Ids{4, 5}, "at most what the window takes");
         check(reply_opening(chat_of({{4, 5}, {4, 5}}), 3, 15) == Ids{4, 5}, "not the prompt's own end");
         check(reply_opening(chat_of({{}, {}}), 3, 15).empty(), "empty replies open with nothing");

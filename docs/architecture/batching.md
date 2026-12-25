@@ -83,8 +83,8 @@ first decode window holds it whole, its rows before the last forced and the last
 `checkpoint_lag_rows` the tail may start before the turn checkpoint, which is then saved behind that window, once the token
 is out. Beside running slots a model that sets `prompt_fold_rows` leaves the tail to the request's slot, as above.
 With `first_window_drafts` the window that draws the first token goes on behind it with what most of the conversation's
-replies began with, token by token (`reply_opening`): a header the model writes turn after turn comes out with the first
-token, and an admission hands its slot every token the window drew.
+last five replies began with, token by token (`reply_opening`): a header the model writes turn after turn comes out with
+the first token, and an admission hands its slot every token the window drew.
 
 ## Shared code and what a model provides
 
