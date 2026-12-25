@@ -324,11 +324,8 @@ void launch_t8_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const De
     }
 }
 
-void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
-    if (launch_dense_rows(a, st)) {
-        check_cuda("stq_dense_rows");
-        return;
-    }
+// The product summed over the whole of K in each block: one sum in a.out, whatever dense_rows_parts says.
+void launch_whole(const DenseRowsArgs& a, cudaStream_t st) {
     if (a.T <= 64 && launch_dense_ws_spec(a, st)) {
         check_cuda("stq_dense_ws_spec");
         return;
@@ -366,7 +363,13 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
                 break;
         }
     }
-    check_cuda("stq_dense_rows");
+    check_cuda("stq_dense_t8");
+}
+
+// The product at its fastest: dense_rows_parts(a) sums in a.out.
+void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
+    if (launch_dense_rows(a, st)) check_cuda("stq_dense_rows");
+    else launch_whole(a, st);
 }
 
 void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
@@ -415,10 +418,10 @@ int launch_gate_up(const StqDenseMat& gate, const StqDenseMat& up, int T, const 
         launch_rows(a, st);
         return dense_rows_parts(a);
     }
-    launch_rows(make_rows_args(gate, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
-    launch_rows(make_rows_args(up, nullptr, T, sc, sc.inner_u + (size_t) T * (size_t) gate.rows,
-                               hi + (size_t) T * (size_t) gate.K, sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
-                st);
+    launch_whole(make_rows_args(gate, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
+    launch_whole(make_rows_args(up, nullptr, T, sc, sc.inner_u + (size_t) T * (size_t) gate.rows,
+                                hi + (size_t) T * (size_t) gate.K, sc.act_inv + (size_t) T * (size_t) (gate.K / kHad)),
+                 st);
     return 1;
 }
 

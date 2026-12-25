@@ -8,6 +8,8 @@
 #include "stq_dense_internal.cuh"
 #include "stq_pair_common.cuh"
 
+#include <algorithm>
+
 namespace basalt::models::museglimmer::stq_detail {
 namespace bk = basalt::kernels;
 namespace {
@@ -152,12 +154,12 @@ __global__ void __launch_bounds__(32 * kWarps) stq_rows_kernel(DenseRowsArgs a) 
 }
 
 // `groups` of rows by the quarters of K. In a grid of one wave no SM may take more than its share of the blocks, however early it
-// is free: the launch asks for the shared memory that leaves room for no more.
+// is free: the launch asks for the shared memory that leaves room for no more, up to the most a kernel gets by default.
 template<class Kernel>
 void launch_wave(Kernel kernel, int groups, size_t smem, const DenseRowsArgs& a, cudaStream_t st) {
     const dim3 grid(groups, kRowsParts);
     const int sms = current_device_sm_count(), blocks = (int) (grid.x * grid.y), share = (blocks + sms - 1) / sms;
-    const size_t most = (size_t) current_device_smem_per_sm() / (size_t) (share + 1) + 16;
+    const size_t most = std::min<size_t>((size_t) current_device_smem_per_sm() / (size_t) (share + 1) + 16, 48 * 1024);
     bk::launch_pdl(kernel, grid, dim3(32 * kWarps), most > smem ? (most - smem + 15) / 16 * 16 : 0, st, a);
 }
 
