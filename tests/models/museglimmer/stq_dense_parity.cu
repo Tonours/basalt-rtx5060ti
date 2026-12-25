@@ -1,7 +1,8 @@
 // tests/models/museglimmer/stq_dense_parity.cu - GPU parity and microbenchmark for Muse Glimmer's dense STQ-Trellis
 // (PAIR1) decode kernels:
 //   - all 21 even rates n = 24..64 against double-precision CPU reference and SIMD CPU reference
-//   - all 5 Muse Glimmer geometries (8704x6656, 6656x4096, 19968x6656, 6656x19968, 4096x6656) at n = 40, 48, 56, 64
+//   - all 5 Muse Glimmer geometries (8704x6656, 6656x4096, 19968x6656, 6656x19968, 4096x6656) at n = 40, 48, 56, 64, and the
+//     block drafter's own (1664x6656, 2048x6656, 6144x6656, 6656x6656)
 //   - bitwise row identity across T = 1, 2, 4, 5, 8, 9, 16, 17, 32, 33, 64 and neighbor row perturbations
 //   - SwiGLU epilogue (BF16 + FP32) and full fused MLP (gate+up+SwiGLU+down) parity and T-invariance
 //   - mixed-rate fused MLP (the -v2 packs' gate/up/down rates): dual vs fallback gate+up launches, FP64 parity, T-invariance
@@ -185,6 +186,10 @@ void test_geometries_and_t_identity(const mg::StqDecodeScratch& sc, cudaStream_t
         {"ffn_gate  19968x6656 n=40", 19968, 6656, 40},
         {"ffn_down  6656x19968 n=48", 6656, 19968, 48},
         {"q_only    4096x6656 n=64", 4096, 6656, 64},
+        {"draft_qkv 6144x6656 n=48", 6144, 6656, 48},
+        {"draft_kv  2048x6656 n=48", 2048, 6656, 48},
+        {"draft_conv 1664x6656 n=48", 1664, 6656, 48},
+        {"draft_fc  6656x6656 n=48", 6656, 6656, 48},
     };
     const int Ts[] = {1, 2, 4, 5, 8, 9, 16, 17, 32, 33, 64};
 
@@ -295,7 +300,8 @@ void test_full_window(const mg::StqDecodeScratch& sc, cudaStream_t st) {
         int64_t rows, K;
         int first;
     };
-    for (const Shape& g : {Shape{"attn_qgkv", QGKV, E, 52}, Shape{"attn_o", E, QD, 52}}) {
+    for (const Shape& g : {Shape{"attn_qgkv", QGKV, E, 52}, Shape{"attn_o", E, QD, 40}, Shape{"draft_qkv", 6144, E, 40},
+                           Shape{"draft_kv", 2048, E, 40}, Shape{"draft_conv", 1664, E, 40}, Shape{"draft_fc", E, E, 40}}) {
         std::string bad;
         for (int n = g.first; n <= 60; n += 2) {
             const mg::StqDenseMat m = mat(g.rows, g.K, n);
