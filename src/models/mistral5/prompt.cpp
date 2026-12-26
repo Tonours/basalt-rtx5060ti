@@ -9,7 +9,9 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
@@ -38,6 +40,7 @@ constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kStageRoom = 32 * kMiB;   // beside the staging's own bytes: its zeroed page and the allocation's granule
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
+constexpr int kStqPrefillBatch = 16;       // PAIR1 experts dequantized to MXFP8 per prefill batch (~49.5 MiB)
 
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
@@ -199,7 +202,24 @@ uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
     return buffer_bytes(g, context, kHomeChunk) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+bool PromptPath::has_stq_prefill() const {
+    const int nl = std::min(m_.geo().n_moe, (int) m_.pack().experts.size());
+    for (int l = 0; l < nl; ++l) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        if (bk::cpu::stq_pair_supported(el.gu_type) || bk::cpu::stq_pair_supported(el.d_type)) return true;
+    }
+    return false;
+}
+
+size_t PromptPath::stq_mx8_need() const {
+    if (!has_stq_prefill()) return 0;
+    const Geometry& g = m_.geo();
+    const size_t mat = std::max(bk::exl3_mxfp8_mat_bytes(g.n_latent, g.n_ff_exp),
+                                bk::exl3_mxfp8_mat_bytes(g.n_ff_exp, g.n_latent));
+    return (size_t) std::min(kStqPrefillBatch, std::max(1, g.n_expert)) * mat;
+}
+
+uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows) + stq_mx8_need(); }
 
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
@@ -277,6 +297,15 @@ cudaError_t PromptPath::alloc_all() {
         sparse_perm_scr_ = (uint8_t*) a(want_b);
         sparse_perm_bytes_ = sparse_perm_scr_ ? want_b : 0;
     }
+    stq_mx8_buf_ = nullptr;
+    stq_mx8_bytes_ = 0;
+    if (ok) {
+        const size_t need_stq = stq_mx8_need();
+        if (need_stq > 0) {
+            stq_mx8_buf_ = (uint8_t*) a(need_stq);
+            stq_mx8_bytes_ = stq_mx8_buf_ ? need_stq : 0;
+        }
+    }
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -314,6 +343,8 @@ void PromptPath::free_all() {
     gdp_tc_bytes_ = 0;
     sparse_perm_scr_ = nullptr;
     sparse_perm_bytes_ = 0;
+    stq_mx8_buf_ = nullptr;
+    stq_mx8_bytes_ = 0;
     hold_ = false;
     inp_alias_ = false;
     own_scan_bufs_ = false;
@@ -501,7 +532,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     stage_n_ = most;
     const uint64_t pass_est = ((uint64_t) (pass - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g);
     const uint64_t need_out = tier->free_floor() + staging_bytes() + prompt_work_bytes(g, rows_, m_.context(), true) +
-                              input_bytes(g, rows_, true) + kBlasWorkspace + kStageRoom + pass_est;
+                              input_bytes(g, rows_, true) + stq_mx8_need() + kBlasWorkspace + kStageRoom + pass_est;
     bool outside_ok = true;
     if (!check_loan_outside(pd, loan, savings(), need_out, outside_ok, err)) {
         free_all();
@@ -551,8 +582,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     uint64_t loan_tc = 0;
     if (!alloc_gdp_tc_buf(protect, loan, kMargin, loan_tc, err)) { free_all(); return false; }
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(L, g.clamp);
     const uint64_t loan_after_tc = protect ? (loan > loan_tc ? loan - loan_tc : 0) : bufs_.left;
     uint64_t untouched = 0;
     if (!alloc_scan_fork(protect, loan_after_tc, kMargin, untouched, err)) return false;
@@ -560,6 +589,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        bk::native_expert_gateless(L, g.clamp);
         int k = 0, nb = 0, tail = stage_n_;
         const int occupied = l < banks_ ? 0 : (int) ram_[(size_t) l - banks_].size();
         for (int e = 0; e < NE; ++e) {
@@ -715,7 +747,7 @@ bool PromptPath::issue(int l, int rows, std::string& err, const uint8_t* used) {
         batch_src_.push_back(x.host);
         batch_len_.push_back(x.bytes);
     };
-    const bool perm_file = m_.tier()->sparse_down() && sparse_perm_scr_ != nullptr;
+    const bool perm_file = m_.tier()->fmt(l).sparse_down && sparse_perm_scr_ != nullptr;
     const size_t down_off = perm_file ? m_.tier()->fmt(l).down_off : 0;
     unperm_downs_.clear();
     for (Staged& x : ram_[(size_t) l]) {
@@ -933,36 +965,111 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
-                     const float* rw) {
+                     const float* rw, int gu_type, int d_type, uint8_t* stq_mx8_buf, size_t stq_mx8_bytes) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
-    mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
-    mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
-    up.blobs = up_blobs;
-    up.w_rows = F;
-    up.w_cols = LT;
-    up.n = NE;
-    up.act = xq_lat;
-    up.act_rows = lat_rows;
-    up.bounds = b.bounds;
-    up.blk_off = b.blk;
-    up.blocks = mx::max_blocks_w4(max_pairs, NE);
-    up.ids = b.tok;
-    up.w_mxfp4 = true;
-    up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
-    up.relu2_rows = max_pairs;
-    up.relu2_cap = g.clamp;
-    mx::run(up, st);
-    mx::Product dn = up;
-    dn.relu2_act = nullptr;
-    dn.colmajor_w4 = colmajor_down;
-    dn.down_sectors = down_sectors;
+    const bool stq_up = bk::cpu::stq_pair_supported(gu_type);
+    const bool stq_dn = bk::cpu::stq_pair_supported(d_type);
+    if (stq_up) {
+        const size_t up_stride = bk::exl3_mxfp8_mat_bytes(LT, F);
+        const int batch = stq_mx8_buf && up_stride > 0 ? (int) (stq_mx8_bytes / up_stride) : 0;
+        if (batch <= 0) throw std::runtime_error("mistral5 prompt: missing STQ MXFP8 dequant buffer for W_up");
+        bk::NativeExpertLayout L = bk::native_expert_layout(gu_type, d_type, LT, F);
+        bk::native_expert_gateless(L, g.clamp);
+        const size_t vec_off = L.bytes - (stq_dn ? 4u : 2u) * (size_t) (LT + F);
+        for (int e0 = 0; e0 < NE; e0 += batch) {
+            const int nb = std::min(batch, NE - e0);
+            bk::exl3_dequant_pair1_mat_mxfp8_dev(gu_type, LT, F, 0, vec_off, vec_off + 2 * (size_t) LT,
+                                                 up_blobs + e0, b.bounds + e0, stq_mx8_buf, up_stride, nb, st);
+            mx::plan_blocks(b.bounds + e0, nb, b.blk, st);
+            mx::Product up;
+            up.base = stq_mx8_buf;
+            up.stride = up_stride;
+            up.w_rows = F;
+            up.w_cols = LT;
+            up.n = nb;
+            up.act = xq_lat;
+            up.act_rows = lat_rows;
+            up.bounds = b.bounds + e0;
+            up.blk_off = b.blk;
+            up.blocks = mx::max_blocks(max_pairs, nb);
+            up.ids = b.tok;
+            up.w_mxfp4 = false;
+            up.relu2_act = b.xq_h;
+            up.relu2_rows = max_pairs;
+            up.relu2_cap = g.clamp;
+            mx::run(up, st);
+        }
+    } else {
+        mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
+        mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+        up.blobs = up_blobs;
+        up.w_rows = F;
+        up.w_cols = LT;
+        up.n = NE;
+        up.act = xq_lat;
+        up.act_rows = lat_rows;
+        up.bounds = b.bounds;
+        up.blk_off = b.blk;
+        up.blocks = mx::max_blocks_w4(max_pairs, NE);
+        up.ids = b.tok;
+        up.w_mxfp4 = true;
+        up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
+        up.relu2_rows = max_pairs;
+        up.relu2_cap = g.clamp;
+        mx::run(up, st);
+    }
+    if (stq_dn) {
+        const size_t dn_stride = bk::exl3_mxfp8_mat_bytes(F, LT);
+        const int batch = stq_mx8_buf && dn_stride > 0 ? (int) (stq_mx8_bytes / dn_stride) : 0;
+        if (batch <= 0) throw std::runtime_error("mistral5 prompt: missing STQ MXFP8 dequant buffer for W_down");
+        bk::NativeExpertLayout L = bk::native_expert_layout(gu_type, d_type, LT, F);
+        bk::native_expert_gateless(L, g.clamp);
+        const size_t vec_off = L.bytes - 4u * (size_t) (LT + F);
+        const size_t suh_d_off = vec_off + 2u * (size_t) (LT + F);
+        const size_t svh_d_off = suh_d_off + 2u * (size_t) F;
+        if (rw) cudaMemsetAsync(out, 0, (size_t) rows * (size_t) LT * sizeof(float), st);
+        for (int e0 = 0; e0 < NE; e0 += batch) {
+            const int nb = std::min(batch, NE - e0);
+            bk::exl3_dequant_pair1_mat_mxfp8_dev(d_type, F, LT, L.down_off, suh_d_off, svh_d_off,
+                                                 up_blobs + e0, b.bounds + e0, stq_mx8_buf, dn_stride, nb, st);
+            mx::plan_blocks(b.bounds + e0, nb, b.blk, st);
+            mx::Product dn;
+            dn.base = stq_mx8_buf;
+            dn.stride = dn_stride;
+            dn.w_rows = LT;
+            dn.w_cols = F;
+            dn.n = nb;
+            dn.act = b.xq_h;
+            dn.act_rows = max_pairs;
+            dn.bounds = b.bounds + e0;
+            dn.blk_off = b.blk;
+            dn.blocks = mx::max_blocks(max_pairs, nb);
+            dn.dst_ids = b.dst;
+            if (rw) {
+                dn.dst_tok = b.tok;
+                dn.dst_weights = rw;
+            }
+            dn.dst = out;
+            dn.ld_dst = LT;
+            mx::run(dn, st);
+        }
+        return;
+    }
+    if (stq_up) mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
+    mx::Product dn;
     dn.blobs = dn_blobs;
     dn.w_rows = LT;
     dn.w_cols = F;
+    dn.n = NE;
     dn.act = b.xq_h;
     dn.act_rows = max_pairs;
-    dn.ids = nullptr;
+    dn.bounds = b.bounds;
+    dn.blk_off = b.blk;
+    dn.blocks = mx::max_blocks_w4(max_pairs, NE);
+    dn.w_mxfp4 = true;
+    dn.colmajor_w4 = colmajor_down;
+    dn.down_sectors = down_sectors;
     dn.dst_ids = b.dst;
     if (rw) {
         cudaMemsetAsync(out, 0, (size_t) rows * (size_t) LT * sizeof(float), st);
@@ -997,10 +1104,12 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         if (!issue(l, rows, err, used_.data())) throw std::runtime_error(err);
     }
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+    const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
+    const ExpertLayer& el = m_.pack().experts[(size_t) l];
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors,
+                    nullptr, el.gu_type, el.d_type, stq_mx8_buf_, stq_mx8_bytes_);
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.

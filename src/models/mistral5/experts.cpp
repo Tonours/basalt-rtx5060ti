@@ -84,7 +84,7 @@ struct TierExperts::Impl {
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     std::vector<int> job_miss;           // [pairs] a job's expert among the layer's distinct ones off the cards
-    kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
+    std::vector<kernels::NativeExpertLayout> layouts;   // per-layer expert layout for peer cards
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::vector<uint8_t> peer_ran;          // [card] a launch of this visit is outstanding on it
     std::thread server;
@@ -161,7 +161,7 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+            if (!ps[c]->launch_layout(layer, layouts[(size_t) layer], x_m, ids_m, rows, k, kind.data(), err, out_m)) {
                 fail("the second card: " + err);
                 return;
             }
@@ -431,8 +431,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.on_peer.assign(tab_n, 0);
     p.peer_card.assign(tab_n, -1);
     p.peer_ran.assign(tier.peers().size(), 0);
-    p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
-    kernels::native_expert_gateless(p.layout, g.clamp);
+    p.layouts.resize((size_t) n_layers);
+    for (int l = 0; l < n_layers; ++l) {
+        const ExpertLayer& el = m.pack().experts[(size_t) l];
+        p.layouts[(size_t) l] = kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        kernels::native_expert_gateless(p.layouts[(size_t) l], g.clamp);
+    }
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
@@ -483,10 +487,13 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     if (automatic && m.mtp() && !tier.peer() &&
         !core::current_device_integrated() && n_layers == DecodePlan::kDraft + 1 &&
         g.n_moe == DecodePlan::kDraft && g.n_expert == DecodePlan::kExperts) {
-        const uint64_t bytes = m.pack().experts.back().blob_bytes;
-        if (bytes && bytes % 256 == 0 && std::all_of(m.pack().experts.begin(), m.pack().experts.end(),
-                [&](const auto& layer) { return layer.blob_bytes == bytes; }))
-            p.copies.enable(bytes);
+        std::vector<uint64_t> lb((size_t) n_layers);
+        bool ok_lb = true;
+        for (int l = 0; l < n_layers; ++l) {
+            lb[(size_t) l] = m.pack().experts[(size_t) l].blob_bytes;
+            if (!lb[(size_t) l] || lb[(size_t) l] % 256 != 0) ok_lb = false;
+        }
+        if (ok_lb) p.copies.enable(std::move(lb));
     }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.server = std::thread([&p] { p.serve(); });

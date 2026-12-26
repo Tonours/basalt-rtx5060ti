@@ -23,6 +23,7 @@ struct DecodePlan {
         int layer, expert;
         const uint8_t* src;
         uint64_t offset;
+        uint64_t bytes = 0;
     };
     std::vector<Copy> copies;
     uint64_t size = 0;
@@ -33,8 +34,13 @@ struct DecodePlan {
     static bool has(uint32_t mask, int l) { return (unsigned) l < 32 && (mask & (1u << l)); }
 
     template<class Locate>
-    void build(uint64_t bytes, uint64_t pad, uint64_t room, Locate locate) {
+    void build(const std::vector<uint64_t>& layer_bytes, uint64_t pad, uint64_t room, Locate locate) {
         for (int l : {kDraft, 1, 2, 4, 0}) {
+            if ((size_t) l >= layer_bytes.size() || layer_bytes[(size_t) l] == 0) {
+                if (l == kDraft) return;
+                continue;
+            }
+            const uint64_t bytes = layer_bytes[(size_t) l];
             const size_t first = copies.size();
             uint64_t end = size;
             bool fits = true;
@@ -42,7 +48,7 @@ struct DecodePlan {
                 const Source src = locate(l, e);
                 if (src.resident) continue;
                 if (!src.pinned || room - end < bytes) { fits = false; break; }
-                copies.push_back({l, e, src.pinned, end});
+                copies.push_back({l, e, src.pinned, end, bytes});
                 end += bytes;
             }
             if (copies.size() == first && fits) continue;
@@ -54,6 +60,12 @@ struct DecodePlan {
             reserved |= 1u << l;
             size = end + pad;
         }
+    }
+
+    template<class Locate>
+    void build(uint64_t bytes, uint64_t pad, uint64_t room, Locate locate) {
+        std::vector<uint64_t> lb((size_t) kDraft + 1, bytes);
+        build(lb, pad, room, locate);
     }
 
     bool end_layer(size_t sent) const {

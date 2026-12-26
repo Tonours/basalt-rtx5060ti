@@ -29,7 +29,8 @@ class DecodeCopies {
     cudaStream_t copy_ = nullptr;
     uint8_t* data_ = nullptr;
     uint8_t* bounce_ = nullptr;
-    uint64_t bytes_ = 0;
+    std::vector<uint64_t> layer_bytes_;
+    uint64_t max_bytes_ = 0;
     size_t sent_ = 0;
     bool pending_ = false;
     bool file_backed_ = false;
@@ -47,7 +48,7 @@ class DecodeCopies {
         const uint64_t room = free - tier.free_floor() - kGuard;
         const bool file_backed = tier.reads_open();
         DecodePlan next;
-        next.build(bytes_, kPad, room, [&](int layer, int expert) {
+        next.build(layer_bytes_, kPad, room, [&](int layer, int expert) {
             const auto s = tier.locate(layer, expert);
             const uint8_t* src =
                 s.dev ? nullptr : (file_backed ? tier.host_blob(layer, expert) : tier.pinned_blob(layer, expert));
@@ -79,20 +80,19 @@ class DecodeCopies {
 
     bool copy_file_safe_batch(core::ExpertTier& tier, std::string& err) {
         constexpr int kBatch = 48;
-        const bool sparse = tier.sparse_down();
         for (int i = 0; i < kBatch && sent_ < plan_.copies.size(); ++i) {
             const auto& c = plan_.copies[sent_++];
             uint8_t* dst = data_ + c.offset;
             const auto s = tier.locate(c.layer, c.expert);
             cudaError_t ce = cudaSuccess;
             if (s.dev) {
-                ce = cudaMemcpyAsync(dst, s.dev, bytes_, cudaMemcpyDeviceToDevice, copy_);
+                ce = cudaMemcpyAsync(dst, s.dev, c.bytes, cudaMemcpyDeviceToDevice, copy_);
             } else if (const uint8_t* pin = tier.pinned_blob(c.layer, c.expert)) {
-                ce = cudaMemcpyAsync(dst, pin, bytes_, cudaMemcpyHostToDevice, copy_);
+                ce = cudaMemcpyAsync(dst, pin, c.bytes, cudaMemcpyHostToDevice, copy_);
             } else if (s.pinned) {
-                ce = cudaMemcpyAsync(dst, s.pinned, bytes_, cudaMemcpyHostToDevice, copy_);
+                ce = cudaMemcpyAsync(dst, s.pinned, c.bytes, cudaMemcpyHostToDevice, copy_);
             } else if (const uint8_t* file_src = tier.host_blob(c.layer, c.expert)) {
-                if (!bounce_ && cudaHostAlloc((void**) &bounce_, bytes_, cudaHostAllocDefault) != cudaSuccess) {
+                if (!bounce_ && cudaHostAlloc((void**) &bounce_, max_bytes_, cudaHostAllocDefault) != cudaSuccess) {
                     (void) cudaGetLastError();
                     err = "cannot allocate decode copy bounce buffer";
                     return false;
@@ -101,12 +101,11 @@ class DecodeCopies {
                     err = "decode copy stream failed";
                     return false;
                 }
-                std::memcpy(bounce_, file_src, bytes_);
-                if (sparse) {
-                    const auto& f = tier.fmt(c.layer);
+                std::memcpy(bounce_, file_src, c.bytes);
+                const auto& f = tier.fmt(c.layer);
+                if (f.sparse_down)
                     kernels::cpu::mxfp4_permute_down_colmajor(bounce_ + f.down_off, f.n_embd, f.n_ff);
-                }
-                ce = cudaMemcpyAsync(dst, bounce_, bytes_, cudaMemcpyHostToDevice, copy_);
+                ce = cudaMemcpyAsync(dst, bounce_, c.bytes, cudaMemcpyHostToDevice, copy_);
                 if (ce == cudaSuccess) ce = cudaStreamSynchronize(copy_);
             } else {
                 err = "decode copy expert has no backing source";
@@ -118,7 +117,7 @@ class DecodeCopies {
             }
             table_[c.layer * DecodePlan::kExperts + c.expert] = dst;
             if (plan_.end_layer(sent_)) {
-                if (cudaMemsetAsync(dst + bytes_, 0, kPad, copy_) != cudaSuccess) {
+                if (cudaMemsetAsync(dst + c.bytes, 0, kPad, copy_) != cudaSuccess) {
                     err = "cannot pad decode copies";
                     return false;
                 }
@@ -147,7 +146,12 @@ public:
         if (bounce_) cudaFreeHost(bounce_);
     }
 
-    void enable(uint64_t bytes) { bytes_ = bytes; }
+    void enable(std::vector<uint64_t> layer_bytes) {
+        layer_bytes_ = std::move(layer_bytes);
+        max_bytes_ = 0;
+        for (uint64_t b : layer_bytes_) max_bytes_ = std::max(max_bytes_, b);
+    }
+    void enable(uint64_t bytes) { enable(std::vector<uint64_t>((size_t) DecodePlan::kDraft + 1, bytes)); }
     bool active() const { return data_ != nullptr; }
     uint64_t size() const { return plan_.size; }
     void new_request() { if (!active()) plan_.age = 0; }
@@ -158,7 +162,7 @@ public:
     }
 
     bool advance(core::ExpertTier& tier, std::string& err) {
-        if (!bytes_ || pending_) return true;
+        if (!max_bytes_ || pending_) return true;
         if (!active() && plan_.due() && !start(tier, err)) return false;
         if (plan_.reserved == plan_.ready) return true;
         if (file_backed_) return copy_file_safe_batch(tier, err);
@@ -184,13 +188,13 @@ public:
         for (int i = 0; i < kBatch; ++i) {
             const auto& c = plan_.copies[sent_++];
             uint8_t* dst = data_ + c.offset;
-            if (cudaMemcpyAsync(dst, c.src, bytes_, cudaMemcpyHostToDevice, copy_) != cudaSuccess) {
+            if (cudaMemcpyAsync(dst, c.src, c.bytes, cudaMemcpyHostToDevice, copy_) != cudaSuccess) {
                 err = "cannot stage a decode expert";
                 return false;
             }
             table_[c.layer * DecodePlan::kExperts + c.expert] = dst;
             if (plan_.end_layer(sent_)) {
-                if (cudaMemsetAsync(dst + bytes_, 0, kPad, copy_) != cudaSuccess) {
+                if (cudaMemsetAsync(dst + c.bytes, 0, kPad, copy_) != cudaSuccess) {
                     err = "cannot pad decode copies";
                     return false;
                 }
