@@ -9,6 +9,7 @@
 #include "exl3_codes.cuh"
 
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -153,7 +154,8 @@ __device__ __forceinline__ void exl3_out_item(const unsigned long long* __restri
                                               const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff, int e, int g,
                                               int b, unsigned tx, float* sm, bool active,
                                               const Exl3ExpertDesc* __restrict__ descs = nullptr,
-                                              const int32_t* __restrict__ ent_expert_ids = nullptr) {
+                                              const int32_t* __restrict__ ent_expert_ids = nullptr,
+                                              bool gateless = false) {
     const int half = (int) (tx >> 7), t128 = (int) (tx & 127u), i = b * kHad + t128;
     float* smh = sm + half * 128;
     float v = 0.f;
@@ -170,12 +172,64 @@ __device__ __forceinline__ void exl3_out_item(const unsigned long long* __restri
             }
         }
         if (active) {
-            svh = (const __half*) (grp_ptr[g] + vo) + 2 * (n_embd + n_ff) + n_ff;
+            svh = (const __half*) (grp_ptr[g] + vo) + (gateless ? (n_embd + 2 * n_ff) : (2 * (n_embd + n_ff) + n_ff));
             v = dn[(size_t) e * n_embd + i];
         }
     }
     v = fwht128(v, smh, t128);
     if (active) out[(size_t) ent_dst[e] * n_embd + i] = v * __half2float(svh[i]);
+}
+
+// Gateless middle stage for Full-STQ: h = H (suh_d * relu2_cap(H (up inner) * svh_u)), split into ha.
+__device__ __forceinline__ void exl3_mid_relu2_item(const unsigned long long* __restrict__ grp_ptr,
+                                                    const float* __restrict__ up, ActRef ha, size_t vec_off, int n_embd,
+                                                    int n_ff, float relu2_cap, int e, int g, int b, unsigned tx,
+                                                    float* sm, float* smax) {
+    const int t128 = (int) (tx & 127u), i = b * kHad + t128;
+    const __half* vec = (const __half*) (grp_ptr[g] + vec_off);
+    const float uv = fwht128(up[(size_t) e * n_ff + i], sm, t128) * __half2float(vec[n_embd + i]);
+    const float r = uv <= 0.f ? 0.f : fmaxf(relu2_cap * tanhf(uv / relu2_cap), 0.f);
+    const float h = __fmul_rn(r, r);
+    const float hv = fwht128(h * __half2float(vec[n_embd + n_ff + i]), sm, t128);
+    split128(hv, smax, ha, (size_t) e, n_ff, b, tx, 0, true);
+}
+
+struct Exl3Q81Block {
+    __half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Exl3Q81Block) == 36, "Exl3Q81Block must match ggml block_q8_1");
+
+// Gateless middle stage for Hybrid STQ W_up + MXFP4 W_down: u = H (up inner) * svh_u, capped ReLU^2, then q8_1
+// (matching iq_kernels_quant.cuh's q8_1_store_code bit-for-bit) + optional nonzero-code ballot mask.
+template<bool MASK>
+__device__ __forceinline__ void exl3_mid_relu2_q8_1_item(const unsigned long long* __restrict__ grp_ptr,
+                                                         const float* __restrict__ up, Exl3Q81Block* __restrict__ hq,
+                                                         uint32_t* __restrict__ act_mask, size_t vec_off, int n_embd,
+                                                         int n_ff, float relu2_cap, int e, int g, int b, unsigned tx,
+                                                         float* sm) {
+    const int t128 = (int) (tx & 127u), i = b * kHad + t128;
+    const __half* vec = (const __half*) (grp_ptr[g] + vec_off);
+    const float uv = fwht128(up[(size_t) e * n_ff + i], sm, t128) * __half2float(vec[n_embd + i]);
+    const float r = uv <= 0.f ? 0.f : fmaxf(relu2_cap * tanhf(uv / relu2_cap), 0.f);
+    const float xi = __fmul_rn(r, r);
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    const long long gi = (long long) e * n_ff + i;
+    const long long ib = gi >> 5;
+    const int lane = t128 & 31;
+    hq[ib].qs[lane] = q;
+    if (lane == 0) hq[ib].ds = q8_1_ds(d, sum);
+    if constexpr (MASK) {
+        const uint32_t bm = __ballot_sync(0xffffffffu, q != 0);
+        if (lane == 0) act_mask[ib] = bm;
+    }
 }
 
 }  // namespace
