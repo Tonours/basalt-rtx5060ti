@@ -64,6 +64,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
             const ExpertJobMulti& jx = mjobs_[exp_idx];
             if (t >= jx.nt) return false;
             const NativeFmt& jfx = jx.fmt ? *jx.fmt : *nfmt_;
+            if (is_up && jfx.relu2_cap > 0.f) return false;
             const bool is_stq = stq_pair_supported(jfx.gu_type);
             if (!is_stq && !exl3_supported(jfx.gu_type)) return false;
             Exl3PoolBuf& ebx = *exl3_buf_[(size_t) exp_idx];
@@ -81,14 +82,15 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
             st.store(2, std::memory_order_release);
             return true;
         };
+        const bool gateless = jf.relu2_cap > 0.f;
         // Claim g and u preps of expert `e` in parallel first; while waiting for another thread to finish `e`'s
         // preps, help prep subsequent experts in this batch so later experts incur zero prep spin-wait.
         for (int t = 0; t < j.nt; ++t) {
             (void) prep_one(e, false, t);
-            (void) prep_one(e, true, t);
+            if (!gateless) (void) prep_one(e, true, t);
         }
         int help_e = e + 1;
-        const bool need_g = which != 1, need_u = which != 0;
+        const bool need_g = which != 1, need_u = !gateless && which != 0;
         for (int t = 0; t < j.nt; ++t) {
             YieldSpin spin(kYieldEvery);
             while ((need_g && eb.g_state[t].load(std::memory_order_acquire) != 2) ||
@@ -103,7 +105,9 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
                 if (!helped) spin();
             }
         }
-        if (which >= 0)
+        if (gateless)
+            stq_gu_rows_prepped_one(isa, jf, j.blob, ga, j.nt, gp, r0, r1, false);
+        else if (which >= 0)
             stq_gu_rows_prepped_one(isa, jf, j.blob, which ? ua : ga, j.nt, which ? up : gp, r0, r1, which == 1);
         else if (stq_pair_supported(jf.gu_type))
             stq_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
@@ -212,6 +216,22 @@ void ExpertPool::down_rows_done(int e, int r0, int r1) {
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
+    if (jf.relu2_cap > 0.f && stq_pair_supported(jf.gu_type)) {
+        const Exl3Isa isa = exl3_isa();
+        float* up[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) up[t] = sb.ff[t];
+        stq_up_finish_relu2(isa, jf, mjobs_[e].blob, mjobs_[e].nt, up);
+        if (jf.sparse_down) return;
+        if (stq_pair_supported(jf.d_type)) {
+            const int ne = (int) jf.n_embd, nf = (int) jf.n_ff;
+            const uint8_t* suh_d = mjobs_[e].blob + jf.bytes - jf.tail + 2 * (size_t) (ne + nf);
+            Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
+            for (int t = 0; t < mjobs_[e].nt; ++t) stq_prep(isa, sb.ff[t], suh_d, nf, eb.d_act[t]);
+            return;
+        }
+        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(jf, sb.ff[t], sb.hq[t]);
+        return;
+    }
     if (jf.sparse_down) return;
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
         const Exl3Isa isa = exl3_isa();

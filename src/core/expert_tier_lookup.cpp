@@ -531,7 +531,7 @@ bool ExpertTier::visit(int layer, const int32_t* ids, int k, bool* reading, std:
 
 int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err) {
     const int n = reads_.next_landed(read_states_, read_index_, reading, landed, k);
-    if (n > 0 && sparse_down_ && !direct_vram_ssd_) {
+    if (n > 0 && fmt_[(size_t) read_layer_].sparse_down && !direct_vram_ssd_) {
         const size_t down_off = fmt_[(size_t) read_layer_].down_off;
         for (int i = 0; i < k; ++i) {
             if (!landed[i]) continue;
@@ -547,7 +547,7 @@ int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err
 
 bool ExpertTier::finish_reads(std::string& err) {
     if (reads_.wait(err)) {
-        if (sparse_down_ && !direct_vram_ssd_) {
+        if (fmt_[(size_t) read_layer_].sparse_down && !direct_vram_ssd_) {
             const size_t down_off = fmt_[(size_t) read_layer_].down_off;
             for (size_t i = 0; i < blobs_.size(); ++i) {
                 if (!read_permuted_[i]) {

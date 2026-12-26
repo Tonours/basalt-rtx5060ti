@@ -1,6 +1,7 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/core/profile_learning.hpp"
 
 #include "basalt/core/device.hpp"
@@ -384,18 +385,25 @@ bool ExpertTier::init_sparse_down(std::string& err) {
     if (homes_.file > 0 && cover_ <= 0) return true;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
+    std::vector<uint8_t> elig((size_t) n_layers_, 0);
+    int n_elig = 0;
     for (int l = 0; l < n_layers_; ++l) {
         const kc::NativeFmt& f = fmt_[(size_t) l];
-        if (f.down_sectors || f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
-            f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes ||
-            s_.layers[(size_t) l].blob_bytes != f.bytes)
-            return true;
+        const bool up_ok = (f.up_type == GGML_TYPE_MXFP4 && f.tail == 0 && f.bytes == f.down_off + down_bytes) ||
+                           (kc::stq_pair_supported(f.up_type) && f.bytes == f.down_off + down_bytes + f.tail);
+        if (!f.down_sectors && f.relu2_cap > 0.f && f.d_type == GGML_TYPE_MXFP4 && up_ok &&
+            f.n_embd == s_.n_embd && f.n_ff == s_.n_ff && s_.layers[(size_t) l].blob_bytes == f.bytes) {
+            elig[(size_t) l] = 1;
+            ++n_elig;
+        }
     }
+    if (n_elig == 0) return true;
     const auto t0 = std::chrono::steady_clock::now();
     if (homes_.main > 0) {
         std::vector<uint8_t*> dev_downs;
-        dev_downs.reserve((size_t) n_layers_ * (size_t) homes_.main);
+        dev_downs.reserve((size_t) n_elig * (size_t) homes_.main);
         for (int l = 0; l < n_layers_; ++l) {
+            if (!elig[(size_t) l]) continue;
             const size_t down_off = fmt_[(size_t) l].down_off;
             for (int64_t s = base_lo_[(size_t) l]; s < base_lo_[(size_t) l] + base_n(l); ++s) {
                 if (owner_[(size_t) s] < 0) continue;
@@ -445,27 +453,30 @@ bool ExpertTier::init_sparse_down(std::string& err) {
         std::vector<std::thread> workers;
         for (int t = 0; t < n_threads; ++t)
             workers.emplace_back([&] {
-                for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;)
+                for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;) {
+                    if (!elig[(size_t) l]) continue;
                     for (int e = 0; e < n_expert_; ++e)
                         if (ram_idx_[(size_t) l * n_expert_ + e] >= 0)
                             kc::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd,
                                                             s_.n_ff);
+                }
             });
         for (std::thread& w : workers) w.join();
     }
     sparse_down_ = true;
-    for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
+    for (int l = 0; l < n_layers_; ++l)
+        if (elig[(size_t) l]) fmt_[(size_t) l].sparse_down = true;
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (homes_.file > 0)
         basalt::log::info(s_.area.c_str(),
-                          "sparse column-major W_down: %d layers x (%d VRAM + %d RAM, %d file on-demand) experts permuted in %.2f s",
-                          n_layers_, homes_.main, cover_, homes_.file, dt);
+                          "sparse column-major W_down: %d/%d layers x (%d VRAM + %d RAM, %d file on-demand) experts permuted in %.2f s",
+                          n_elig, n_layers_, homes_.main, cover_, homes_.file, dt);
     else if (homes_.main > 0)
-        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
-                          n_layers_, homes_.main, cover_, dt);
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d/%d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
+                          n_elig, n_layers_, homes_.main, cover_, dt);
     else
-        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s",
-                          n_layers_, n_expert_, dt);
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d/%d layers x %d experts permuted in %.2f s",
+                          n_elig, n_layers_, n_expert_, dt);
     return true;
 }
 

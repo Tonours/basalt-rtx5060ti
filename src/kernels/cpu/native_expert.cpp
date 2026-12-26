@@ -198,12 +198,14 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
-    const bool pair = stq_pair_supported(gu_type) || stq_pair_supported(d_type);
+    const bool pair_gu = stq_pair_supported(gu_type), pair_d = stq_pair_supported(d_type);
+    const bool hybrid_pair_mxfp4 = pair_gu && up_type == gu_type && d_type == GGML_TYPE_MXFP4;
+    const bool pair = pair_gu || pair_d;
     if (exl3_supported(gu_type) || exl3_supported(d_type) || pair) {
-        // one trellis codebook per layer: the mul1 ids and the PAIR1 ids do not mix
-        if ((!exl3_supported(gu_type) && !stq_pair_supported(gu_type)) ||
-            (!exl3_supported(d_type) && !stq_pair_supported(d_type)) || up_type != gu_type ||
-            stq_pair_supported(gu_type) != stq_pair_supported(d_type)) {
+        // one trellis codebook per layer: the mul1 ids and the PAIR1 ids do not mix, except PAIR1 up + MXFP4 down
+        if (!hybrid_pair_mxfp4 &&
+            ((!exl3_supported(gu_type) && !pair_gu) || (!exl3_supported(d_type) && !pair_d) || up_type != gu_type ||
+             pair_gu != pair_d)) {
             err = "native experts: an EXL3 layer needs EXL3 gate, up and down of one gate/up type";
             return false;
         }
@@ -216,27 +218,29 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
             err = "native experts: EXL3 expert geometry is not whole 128-value blocks";
             return false;
         }
-        if (n_embd > kExl3MaxN || n_ff > kExl3MaxN) {
+        if (n_embd > kExl3MaxN || n_ff > kExl3MaxN || (hybrid_pair_mxfp4 && n_ff > kNativeMaxFF)) {
             err = "native experts: EXL3 experts take at most " + std::to_string(kExl3MaxN) + " inputs per matrix";
             return false;
         }
         f.gu_type = gu_type;
         f.up_type = gu_type;
         f.d_type = d_type;
-        f.gu_act = f.d_act = kNativeActF32;
+        f.gu_act = kNativeActF32;
+        f.d_act = hybrid_pair_mxfp4 ? (int) traits(GGML_TYPE_MXFP4)->vec_dot_type : kNativeActF32;
         f.n_embd = n_embd;
         f.n_ff = f.n_ffk = n_ff;
         f.swiglu_limit = swiglu_limit > 0.f ? swiglu_limit : 0.f;
         f.gate_softcap = f.up_softcap = 0.f;
-        f.gu_row = pair ? stq_pair_matrix_bytes(gu_type, n_embd, 1) : exl3_matrix_bytes(gu_type, n_embd, 1);
+        f.gu_row = pair_gu ? stq_pair_matrix_bytes(gu_type, n_embd, 1) : exl3_matrix_bytes(gu_type, n_embd, 1);
         f.up_row = f.gu_row;
-        f.d_row = pair ? stq_pair_matrix_bytes(d_type, n_ff, 1) : exl3_matrix_bytes(d_type, n_ff, 1);
+        f.d_row = hybrid_pair_mxfp4 ? ggml_row_size(GGML_TYPE_MXFP4, n_ff)
+                                    : (pair_d ? stq_pair_matrix_bytes(d_type, n_ff, 1) : exl3_matrix_bytes(d_type, n_ff, 1));
         f.up_off = f.gu_row * (size_t) n_ff;
         f.down_off = 2 * f.up_off;
-        f.tail = exl3_vec_bytes(n_embd, n_ff);
+        f.tail = hybrid_pair_mxfp4 ? (size_t) (4 * (n_embd + n_ff)) : exl3_vec_bytes(n_embd, n_ff);
         f.bytes = f.down_off + f.d_row * (size_t) n_embd + f.tail;
         f.act_bytes = sizeof(float) * (size_t) n_embd;
-        f.h_bytes = sizeof(float) * (size_t) n_ff;
+        f.h_bytes = hybrid_pair_mxfp4 ? ggml_row_size((ggml_type) f.d_act, n_ff) : sizeof(float) * (size_t) n_ff;
         // the activation has no fixed buffer here (n_embd <= kExl3MaxN above): callers size it by native_act_stride()
         if (f.h_bytes > kNativeHBytes) {
             err = "native experts: activation larger than the pool's buffers";
@@ -321,6 +325,8 @@ void native_fmt_gateless(NativeFmt& f, float cap) {
     f.relu2_cap = cap;
     f.up_off = 0;
     f.down_off = f.up_row * (size_t) f.n_ff;
+    if (stq_pair_supported(f.gu_type))
+        f.tail = (stq_pair_supported(f.d_type) ? 4u : 2u) * (size_t) (f.n_embd + f.n_ff);
     f.bytes = f.down_off + f.d_row * (size_t) f.n_embd + f.tail;
 }
 
@@ -376,7 +382,11 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
-    if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
+    if (f.relu2_cap > 0.f) {   // gateless: the up rows, then the squared ReLU in place
+        if (stq_pair_supported(f.gu_type)) {
+            stq_up_relu2_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
+            return;
+        }
         NativeFmt u = f;
         u.relu2_cap = 0.f;
         u.down_sectors = false;
