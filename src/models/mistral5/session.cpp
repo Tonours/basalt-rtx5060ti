@@ -539,6 +539,7 @@ int64_t Session::keys_of(int64_t last) const {
 bool Session::settle(int64_t pos, std::string& err, bool keep_window) {
     if (m_.tp2()) return settle_tp2(pos, err);
     if (pos == 0) {   // a new conversation
+        batch_logits_ = nullptr;
         win_rows_ = 0;
         win_committed_ = 0;
         mtp_next_ = 0;
