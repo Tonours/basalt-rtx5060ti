@@ -285,10 +285,7 @@ void Session::clear_graphs() {
     graphs_.clear();
     direct_.clear();
     split_graphs_.clear();
-    if (ds_) {
-        ds_->draft_graph = core::CapturedGraph{};
-        ds_->draft_graph_warm = false;
-    }
+    drop_draft_graphs();
 }
 
 void Session::kv_trim(int64_t positions) {

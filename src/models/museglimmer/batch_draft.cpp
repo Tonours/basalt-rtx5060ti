@@ -144,7 +144,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 cb.K = E;
                 cb.m[0] = {w.head.basis, kDraftHeadBasisRows, w.head.basis_scale, d.z, kDraftHeadBasisRows};
                 wg::gemm(cb, packed, Rh, sh.ws, s);
-                draft_head_logprobs(w.head, d.z, kDraftHeadBasisRows, hm.w, hm.scale, packed, E, Rh, (int) V, dg.top_k, d.lp, d.head_scr, s);
+                const uint8_t* exact_scales = m_.has_head_screen() ? m_.head_screen().exact : nullptr;
+                const int64_t exact_rows = exact_scales ? std::min<int64_t>(m_.head_screen().V_pad, kHeadScreenExactRows) : 0;
+                draft_head_logprobs(w.head, d.z, kDraftHeadBasisRows, hm.w, hm.scale, packed, E, Rh, (int) V, dg.top_k, d.lp, d.head_scr, s,
+                                    exact_scales, exact_rows);
             } else if (screened) {
                 nvfp4_head_screen_logprobs(m_.head_screen(), hm.w, hm.scale, packed, Rh, (int) V, dg.top_k, d.lp, d.head_scr,
                                            sh.hraw, s);

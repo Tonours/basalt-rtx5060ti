@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -303,6 +304,8 @@ private:
     // positions already); the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s, bool placed = false);
     void draft_reset(int64_t pos);
+    void run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body);
+    void drop_draft_graphs();
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
     // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
     bool split_init(std::string& err);
@@ -365,6 +368,7 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0, head_first_ = 0;     // the rows whose logits are kept, and the window's row of the first
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    std::map<int, SoloGraph> commit_graphs_; // draft_commit's captured graphs, by rows
 };
 
 }  // namespace basalt::models::museglimmer

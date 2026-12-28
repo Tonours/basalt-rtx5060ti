@@ -32,13 +32,14 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
 }
 
-// The context of n rows (dacc: their projected taps) into the session's rings at pos ..
+// The context of n rows (dacc: their projected taps) into the session's rings at pos .. (pos_dev: pos on the card, for a graph)
 void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
-                 float* v, const int32_t* cpos, const wg::Workspace& ws, const StqDecodeScratch& stq, cudaStream_t s) {
+                 float* v, const int32_t* cpos, const wg::Workspace& ws, const StqDecodeScratch& stq, cudaStream_t s,
+                 const int32_t* pos_dev = nullptr) {
     DraftOps ops{w, g, act, nullptr, ws, stq, s};
     wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
-    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
-    note_commit(ds, pos, n);
+    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s,
+                                  pos_dev);
 }
 
 }  // namespace
@@ -144,20 +145,58 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     if (!ds_) return;
     DraftScratch& d = x_->draft;
     if (!placed) upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
-    if (m_.drafter().g.stq) {
-        DraftRings to;
-        to.segs.n = 1, to.segs.row0[1] = n, to.cell0[0] = pos, to.cap = ds_->cells;
-        const DraftState* own = ds_.get();
-        stq_context_layers(m_.drafter(), g_, d, x_->stq, dacc, to, &own, n, s);
-        note_commit(*ds_, pos, n);
+    const auto commit = [&](const int32_t* pos_dev) {
+        if (m_.drafter().g.stq) {
+            DraftRings to;
+            to.segs.n = 1, to.segs.row0[1] = n, to.cap = ds_->cells;
+            if (pos_dev) to.cell0_dev[0] = pos_dev;
+            else to.cell0[0] = pos;
+            const DraftState* own = ds_.get();
+            stq_context_layers(m_.drafter(), g_, d, x_->stq, dacc, to, &own, n, s);
+            return;
+        }
+        bk::PdlScope pdl(true, true);
+        commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, x_->stq, s, pos_dev);
+    };
+    if (!m_.cut().split() && !view_ && s == stream_ && dacc == d.dacc)
+        run_solo(commit_graphs_[n], d, n, 0, [&] { commit(d.cpos); });
+    else
+        commit(nullptr);
+    note_commit(*ds_, pos, n);
+}
+
+void Session::run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body) {
+    if (!gr.holds(*ds_, &d, rows, n)) gr.bind(*ds_, &d, rows, n);
+    if (gr.failed || !gr.warm) {
+        gr.warm = true;
+        body();
         return;
     }
-    bk::PdlScope pdl(true, true);
-    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, x_->stq, s);
+    std::string err;
+    bool ok = gr.graph.valid();
+    if (!ok && gr.graph.begin(stream_, err)) {
+        body();
+        ok = gr.graph.end(stream_, err);
+    }
+    if (ok && gr.graph.launch(stream_, err)) return;
+    (void) cudaGetLastError();
+    basalt::log::warn("basalt museglimmer", "no graph for the drafter's pass of %d rows, launched direct: %s", rows, err.c_str());
+    gr.failed = true;
+    gr.graph = core::CapturedGraph();
+    body();
+}
+
+void Session::drop_draft_graphs() {
+    commit_graphs_.clear();
+    if (ds_) {
+        ds_->draft_graph = core::CapturedGraph{};
+        ds_->draft_graph_warm = false;
+    }
 }
 
 void Session::draft_reset(int64_t pos) {
     if (!ds_) return;
+    if (pos == 0) drop_draft_graphs();
     ds_->from = ds_->end = ds_->written_end = pos;
     ds_->pending = 0;
 }

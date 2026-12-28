@@ -10,6 +10,8 @@ namespace basalt::models::museglimmer {
 /// The one-bit copy. A token's row, less the mean of the head's rows, is turned by an orthonormal Hadamard of each 128
 /// inputs and keeps the signs of its values (1: positive) and one scale. The signs are a codeword of a parity code over
 /// the 26 slices of 256 inputs, the nearest one to the values: 20 slices are stored, 6 are exclusive-ors of stored ones.
+constexpr int64_t kHeadScreenExactRows = 65536;
+
 struct Nvfp4HeadScreen {
     uint8_t* codes = nullptr;   ///< [V_pad / 16][20][32] uint4: 16 tokens' signs of 256 inputs, as a tensor core reads them
     float* scales = nullptr;    ///< [V_pad], in units of their mean

@@ -270,10 +270,10 @@ __device__ __forceinline__ uint32_t ue4m3_bf16(uint8_t b) {
 }
 
 struct ExactArgs {
-    const uint8_t *codes, *scales;   // the head's planes
+    const uint8_t *codes, *scales, *exact_scales;   // the head's planes, and optional row-major scales for tok < exact_rows
     const float* head_scale;
     const uint16_t* x;               // bf16 [rows][K]
-    int K, n_rows;
+    int K, n_rows, exact_rows;
     const int32_t *list, *count;
     float* exact;                    // [rows][kDraftHeadKeep] the candidates' products
 };
@@ -295,10 +295,11 @@ __device__ __forceinline__ void stage_turns(const ExactArgs& a, Turns& s, int ti
 // A lane's part of token tok's product with the state in x.
 __device__ __forceinline__ float token_product(const ExactArgs& a, const uint4* x, int tok, int lane) {
     const uint2* w = reinterpret_cast<const uint2*>(a.codes + (size_t) tok * (a.K >> 1));
+    const uint8_t* ex = (a.exact_scales && tok < a.exact_rows) ? (a.exact_scales + (size_t) tok * (a.K >> 4)) : nullptr;
     float acc = 0.f;
     for (int g = lane; g < a.K >> 4; g += 32) {   // groups of 16 under one scale
         const uint2 c = __ldg(w + g);
-        const uint32_t sc = ue4m3_bf16(__ldg(a.scales + nv4::scale_index(tok, g, a.K)));
+        const uint32_t sc = ue4m3_bf16(__ldg(ex ? ex + g : a.scales + nv4::scale_index(tok, g, a.K)));
         const uint4 x0 = x[2 * g], x1 = x[2 * g + 1];
         const uint32_t b[2][4] = {{x0.x, x0.y, x0.z, x0.w}, {x1.x, x1.y, x1.z, x1.w}};
 #pragma unroll
@@ -432,7 +433,7 @@ std::size_t draft_head_scratch_bytes(int64_t rows) noexcept {
 
 void draft_head_logprobs(const DraftHead& h, const float* z, int64_t ld_z, const void* head_planes, const float* head_scale,
                          const void* x_bf16, int64_t K, int n_rows, int n_vocab, int top_k, float* out_lp, void* scratch,
-                         void* stream) {
+                         void* stream, const uint8_t* exact_scales, int64_t exact_rows) {
     if (n_rows <= 0) return;
     if (top_k < 1 || top_k > std::min(bk::kLogprobMaxTop, kDraftHeadKeep) || h.rows % kDraftHeadChunk || h.rows / kDraftHeadChunk > kMaxChunks ||
         K % 512 || n_vocab > h.rows)
@@ -453,8 +454,9 @@ void draft_head_logprobs(const DraftHead& h, const float* z, int64_t ld_z, const
         const int n = std::min(kRowsTile, n_rows - r0);
         const ScoreArgs sa{h.factor, z + (size_t) r0 * ld_z, ld_z, n, n_vocab, n_chunks, s.top};
         const CollectArgs ca{s.top, n_chunks, s.list, s.count};
-        const ExactArgs ea{codes, codes + nv4::scale_offset(h.rows, K), head_scale, static_cast<const uint16_t*>(x_bf16) + (size_t) r0 * K,
-                           (int) K, n, s.list, s.count, s.exact};
+        const ExactArgs ea{codes, codes + nv4::scale_offset(h.rows, K), exact_scales, head_scale,
+                           static_cast<const uint16_t*>(x_bf16) + (size_t) r0 * K, (int) K, n,
+                           (int) std::min<int64_t>(exact_rows, h.rows), s.list, s.count, s.exact};
         const OrderArgs oa{s.list, s.count, s.exact, top_k, out_lp + (size_t) r0 * bk::kLogprobStride};
         bk::launch_pdl(draft_head_score_kernel, dim3((unsigned) score_grid), dim3(32 * kWarps), 0, st, sa);
         bk::launch_pdl(draft_head_collect_kernel, dim3((unsigned) n), dim3(kCollectThreads), 0, st, ca);

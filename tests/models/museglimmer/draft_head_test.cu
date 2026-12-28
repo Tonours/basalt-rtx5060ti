@@ -336,6 +336,15 @@ void run_case(int V, int K, int R, bool screen) {
         Buffer packed(mg::nvfp4_head_screen_bytes(h.rows)), scr(mg::nvfp4_head_screen_scratch_bytes()), hits(mg::nvfp4_head_screen_hits_bytes(h.rows));
         mg::Nvfp4HeadScreen one;
         mg::nvfp4_head_screen_pack(planes.p, h.rows, packed.p, one, st);
+        // Contiguous head_screen.exact scales must produce bit-identical draft_head_logprobs output.
+        cudaMemset(lp.p, 0, (size_t) R * stride * 4);
+        {
+            bk::PdlScope pdl(true, true);
+            wg::gemm(c, dx.as<uint16_t>(), R, ws, st);
+            mg::draft_head_logprobs(head, z.as<float>(), mg::kDraftHeadBasisRows, planes.p, hs.as<float>(), dx.as<uint16_t>(), K, R, V, 16,
+                                    lp.as<float>(), scratch.p, st, one.exact, std::min<int64_t>(one.V_pad, mg::kHeadScreenExactRows));
+        }
+        check(std::memcmp(read().data(), ref.data(), ref.size() * 4) == 0, "the same bits with contiguous head_screen.exact scales");
         {
             bk::PdlScope pdl(true, true);
             mg::nvfp4_head_screen_logprobs(one, planes.p, hs.as<float>(), dx.p, R, V, 16, lp.as<float>(), scr.p, hits.p, st);

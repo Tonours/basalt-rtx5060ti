@@ -45,6 +45,6 @@ std::size_t draft_head_scratch_bytes(int64_t rows) noexcept;
 /// place of the logsumexp); its pick's is -inf. Capturable.
 void draft_head_logprobs(const DraftHead& h, const float* z, int64_t ld_z, const void* head_planes, const float* head_scale,
                          const void* x_bf16, int64_t K, int n_rows, int n_vocab, int top_k, float* out_lp, void* scratch,
-                         void* stream);
+                         void* stream, const uint8_t* exact_scales = nullptr, int64_t exact_rows = 0);
 
 }  // namespace basalt::models::museglimmer

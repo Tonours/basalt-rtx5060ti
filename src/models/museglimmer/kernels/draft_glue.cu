@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -359,7 +360,14 @@ void draft_heads(const DraftHeads& h, const DraftRings& rings, int rows, void* s
              (!h.ss || h.E / kHad <= kSumThreads),
          "draft_heads: shape");
     DraftHeads a = h;
-    for (int i = 0; i < kHad / 2; ++i) a.rope.inv_freq[i] = (float) std::pow((double) h.rope.theta, -2.0 * (double) i / (double) kHad);
+    static thread_local float cached_theta = -1.f;
+    static thread_local float cached_inv[kHad / 2];
+    if (cached_theta != h.rope.theta) {
+        for (int i = 0; i < kHad / 2; ++i)
+            cached_inv[i] = (float) std::pow((double) h.rope.theta, -2.0 * (double) i / (double) kHad);
+        cached_theta = h.rope.theta;
+    }
+    std::memcpy(a.rope.inv_freq, cached_inv, sizeof cached_inv);
     bk::launch_pdl(draft_heads_kernel, dim3(blocks_of(h.n_head + 2 * h.n_kv, kHeadWarps), (unsigned) rows), dim3(32 * kHeadWarps), 0,
                    static_cast<cudaStream_t>(stream), a, rings);
     check("draft_heads");

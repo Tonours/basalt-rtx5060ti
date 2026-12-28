@@ -132,6 +132,27 @@ struct DraftState {
     ~DraftState() { draft_graph = core::CapturedGraph{}; }
 };
 
+/// A lone session's drafter pass as a CUDA graph. The graph keeps the addresses and row counts it was captured with, so it is
+/// good only while they are the pass's own; the positions are data on the card, which a commit or a rewind may move.
+struct SoloGraph {
+    core::CapturedGraph graph;
+    bool warm = false;               ///< the first pass has run, direct: its kernels are loaded
+    bool failed = false;             ///< the graph could not be captured or launched: the passes run direct
+    std::vector<uint16_t*> dk, dv;   ///< the rings, the scratch and the rows (the pass's, its head's) of the graph
+    const DraftScratch* sc = nullptr;
+    int rp = 0, rn = 0;
+
+    bool holds(const DraftState& ds, const DraftScratch* scratch, int rows, int n) const {
+        return dk == ds.dk && dv == ds.dv && scratch == sc && rows == rp && n == rn;
+    }
+    void bind(const DraftState& ds, const DraftScratch* scratch, int rows, int n) {
+        graph = core::CapturedGraph();
+        warm = failed = false;
+        dk = ds.dk, dv = ds.dv;
+        sc = scratch, rp = rows, rn = n;
+    }
+};
+
 
 inline spec::dflash2::Shape draft_shape(const Geometry& g) {
     const DraftGeometry& d = g.draft;
