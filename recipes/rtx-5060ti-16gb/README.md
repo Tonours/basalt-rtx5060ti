@@ -103,7 +103,7 @@ All Basalt runs use `Mistral-5-Nano-Preview-MXFP4-MtpSTQ250.basalt` (51.4 GiB lo
 
 ```bash
 # 1. Muse Glimmer 1.5 30B (glimmer-opt-v16)
-git clone -b glimmer-opt-v16 https://github.com/Tonours/basalt.git basalt-glimmer-v16
+git clone -b glimmer-opt-v16 https://github.com/Tonours/basalt-rtx5060ti.git basalt-glimmer-v16
 cd basalt-glimmer-v16
 # (Run build-docker.sh from main or pass the same CMake flags)
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON \
@@ -112,7 +112,7 @@ cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON 
 cmake --build build -j 14 --target basalt basalt-bench
 
 # 2. Mistral 5 Nano 95B-A7B (nano-opt21)
-git clone -b nano-opt21 https://github.com/Tonours/basalt.git basalt-nano-opt21
+git clone -b nano-opt21 https://github.com/Tonours/basalt-rtx5060ti.git basalt-nano-opt21
 cd basalt-nano-opt21
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON \
   -DBASALT_MODELS=mistral5 -DCMAKE_CUDA_ARCHITECTURES=120a \

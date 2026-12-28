@@ -1,7 +1,7 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 > [!IMPORTANT]
-> **This repository (`Tonours/basalt`) is a fork of [jesdga95/basalt](https://github.com/jesdga95/basalt)** (MIT License, Copyright © Jesús Gulfo and contributors).
+> **This repository (`Tonours/basalt-rtx5060ti`) is a fork of [jesdga95/basalt](https://github.com/jesdga95/basalt)** (MIT License, Copyright © Jesús Gulfo and contributors).
 >
 > All core engine architecture, Blackwell kernels, model formats, and upstream documentation originate from **[jesdga95/basalt](https://github.com/jesdga95/basalt)** ([basaltllm.com](https://basaltllm.com)). This fork maintains tuned source branches, Linux OS tuning, reproducible configs, and verified A/B benchmarks for running flagship dense and hybrid-MoE models on a **single 16 GB NVIDIA RTX 5060 Ti (Blackwell `sm_120a`) + AMD Ryzen 7 5700X (Zen 3) + 64 GB DDR4** workstation.
 
@@ -13,9 +13,9 @@ All measurements below were captured on the **same single-GPU RTX 5060 Ti 16 GB 
 
 | Model | Type & Residency | Fork Branch | Pack / Quant | `pp16384` | `pp32768` | `pp65536` | `tg conv` | `tg prose` | `tg struct` |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|
-| **Muse Glimmer 1.5 30B** | Dense (100% VRAM, `~14.0 GiB`) | [`glimmer-opt-v16`](https://github.com/Tonours/basalt/tree/glimmer-opt-v16) | `STQ-3.00-Attn3.50-Dft2.50` (`nvfp4` KV `262K × 2`) | **4,993 t/s** | **4,797 t/s** | **4,405 t/s** | **151.1 t/s** *(325 t/s live coding)* | **118.0 t/s** | **712.0 t/s** |
-| **Mistral 5 Nano 95B-A7B** | MoE (GPU + RAM hybrid, `0%` SSD) | [`nano-opt21`](https://github.com/Tonours/basalt/tree/nano-opt21) | `MXFP4-MtpSTQ250` (`nvfp4` KV `262K × 1`) | **4,297 t/s** | **6,134 t/s** *(6,505 w/ `mr=2`)* | **6,065 t/s** | **107.9 t/s** *(116 t/s live coding)* | **119.0 t/s** | **443.6 t/s** |
-| **Qwen4-35B-A3B** | MoE (GPU + RAM hybrid, `0%` SSD) | [`main`](https://github.com/Tonours/basalt/tree/main) (`f616ea7a65`) | `NVFP4` + DFlash2 (`nvfp4` KV `262K`) | **11,877 t/s** | **12,546 t/s** | **12,429 t/s** | **323.5 t/s** | **212.9 t/s** | **790.9 t/s** |
+| **Muse Glimmer 1.5 30B** | Dense (100% VRAM, `~14.0 GiB`) | [`glimmer-opt-v16`](https://github.com/Tonours/basalt-rtx5060ti/tree/glimmer-opt-v16) | `STQ-3.00-Attn3.50-Dft2.50` (`nvfp4` KV `262K × 2`) | **4,993 t/s** | **4,797 t/s** | **4,405 t/s** | **151.1 t/s** *(325 t/s live coding)* | **118.0 t/s** | **712.0 t/s** |
+| **Mistral 5 Nano 95B-A7B** | MoE (GPU + RAM hybrid, `0%` SSD) | [`nano-opt21`](https://github.com/Tonours/basalt-rtx5060ti/tree/nano-opt21) | `MXFP4-MtpSTQ250` (`nvfp4` KV `262K × 1`) | **4,297 t/s** | **6,134 t/s** *(6,505 w/ `mr=2`)* | **6,065 t/s** | **107.9 t/s** *(116 t/s live coding)* | **119.0 t/s** | **443.6 t/s** |
+| **Qwen4-35B-A3B** | MoE (GPU + RAM hybrid, `0%` SSD) | [`main`](https://github.com/Tonours/basalt-rtx5060ti/tree/main) (`f616ea7a65`) | `NVFP4` + DFlash2 (`nvfp4` KV `262K`) | **11,877 t/s** | **12,546 t/s** | **12,429 t/s** | **323.5 t/s** | **212.9 t/s** | **790.9 t/s** |
 
 Ready-to-use configs, expert profiles, systemd units, OS tuning files, and Docker build scripts live in **[`recipes/rtx-5060ti-16gb/`](recipes/rtx-5060ti-16gb/README.md)**.
 
@@ -50,7 +50,7 @@ Every benchmark in this repository was measured on the following single-GPU desk
 
 All synthetic numbers come from `basalt-bench --seed 42` at 180 W on the reference rig above.
 
-### 1. Muse Glimmer 1.5 30B (Dense, 100% VRAM) — Branch [`glimmer-opt-v16`](https://github.com/Tonours/basalt/tree/glimmer-opt-v16)
+### 1. Muse Glimmer 1.5 30B (Dense, 100% VRAM) — Branch [`glimmer-opt-v16`](https://github.com/Tonours/basalt-rtx5060ti/tree/glimmer-opt-v16)
 
 - **Pack**: `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50-Dft2.50.basalt` (`13.86 GiB` on disk, `11.5 GiB` weights loaded, `~14.0 GiB` total VRAM with `262K × 2` `nvfp4` KV + STQ-2.50 DFlash2 drafter + dynamic vision).
 - **Key branch optimizations**: `sm_120a` + `-march=znver3`; **48-key / 4-stage / 12-warp FP16 SWA prefill** on all 39 local layers; **W4A4 (`mxf4nvf4`)** STQ prompt path; NVFP4-key attention; row-split STQ products; 1-bit verify head; STQ-2.50 DFlash2 factored head; sorted 64-candidate split sampler (`#4323`); winning draft-tree retention (`fb960fa5e`); superseded park eviction (`#5072`); tool-calling fixes (`e324fdc3f`, `a3dbee2c2`).
@@ -80,7 +80,7 @@ Measured across end-to-end 3D WebGL + fullstack TypeScript/SQLite coding benchma
 
 ---
 
-### 2. Mistral 5 Nano 95B-A7B (MoE, GPU + RAM Hybrid) — Branch [`nano-opt21`](https://github.com/Tonours/basalt/tree/nano-opt21)
+### 2. Mistral 5 Nano 95B-A7B (MoE, GPU + RAM Hybrid) — Branch [`nano-opt21`](https://github.com/Tonours/basalt-rtx5060ti/tree/nano-opt21)
 
 - **Pack**: `Mistral-5-Nano-Preview-MXFP4-MtpSTQ250.basalt` (`51.4 GiB` loaded: `4.3 GiB` VRAM / 2,639 GPU experts + `47.1 GiB` RAM / 12,209 RAM experts, `0%` SSD spill) + [`profiles/mtp-weighted.prof`](recipes/rtx-5060ti-16gb/profiles/mtp-weighted.prof).
 - **Key branch optimizations**: `sm_120a` + `-march=znver3`; per-layer mixed **STQ-PAIR1 2.50 bpw MTP** + 16-lane AVX2 PAIR1 CPU kernel; **97 MiB 1-bit Hadamard verify head**; `sparse_down` unlocked; short prompt folding; **PDL gate-norm output projection overlap (`32c94d56b`)**; sorted 64-candidate split sampler (`76a4ed014`); in-place batch logits & sync elimination (`3a69860b3`); 16-warp packed MXFP8 + `float4` `gdp_conv_prep_segs` (`2c766dbe8`).
@@ -102,7 +102,7 @@ Measured across end-to-end 3D WebGL + fullstack TypeScript/SQLite coding benchma
 
 ---
 
-### 3. Qwen4-35B-A3B (MoE, GPU + RAM Hybrid) — Branch [`main`](https://github.com/Tonours/basalt/tree/main) (`f616ea7a65`)
+### 3. Qwen4-35B-A3B (MoE, GPU + RAM Hybrid) — Branch [`main`](https://github.com/Tonours/basalt-rtx5060ti/tree/main) (`f616ea7a65`)
 
 - **Pack**: `Qwen4-35B-A3B-NVFP4.basalt` (`39.9 GiB` loaded in `15 s`, engine ready in `23 s`, `262K` `nvfp4` KV cache, DFlash2 `spec=16`, AVX2 CPU experts on Ryzen 7 5700X).
 
@@ -141,7 +141,7 @@ Requires CUDA 13+, CMake 3.24+, Ninja, and GCC 13+ (or use [`recipes/rtx-5060ti-
 
 ```bash
 # Muse Glimmer 1.5 30B (glimmer-opt-v16)
-git clone -b glimmer-opt-v16 https://github.com/Tonours/basalt.git basalt-glimmer-v16
+git clone -b glimmer-opt-v16 https://github.com/Tonours/basalt-rtx5060ti.git basalt-glimmer-v16
 cd basalt-glimmer-v16
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON \
   -DBASALT_MODELS=museglimmer -DCMAKE_CUDA_ARCHITECTURES=120a \
@@ -149,7 +149,7 @@ cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON 
 cmake --build build -j 14 --target basalt basalt-bench
 
 # Mistral 5 Nano 95B-A7B (nano-opt21)
-git clone -b nano-opt21 https://github.com/Tonours/basalt.git basalt-nano-opt21
+git clone -b nano-opt21 https://github.com/Tonours/basalt-rtx5060ti.git basalt-nano-opt21
 cd basalt-nano-opt21
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON \
   -DBASALT_MODELS=mistral5 -DCMAKE_CUDA_ARCHITECTURES=120a \
@@ -157,7 +157,7 @@ cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON 
 cmake --build build -j 14 --target basalt basalt-bench
 
 # Qwen4-35B-A3B & all upstream models (main)
-git clone https://github.com/Tonours/basalt.git basalt-main
+git clone https://github.com/Tonours/basalt-rtx5060ti.git basalt-main
 cd basalt-main
 cmake --workflow --preset release
 ```
