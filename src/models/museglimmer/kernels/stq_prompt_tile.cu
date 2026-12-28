@@ -342,15 +342,31 @@ __global__ void stq_prompt_steps_kernel(const StqSteps a, int M) {
     uint8_t* row = (second ? a.act[1] : a.act[0]) + (size_t) M * (size_t) (a.cols / 2) +
                    (size_t) (t / kBT) * (size_t) ktiles * fp4d::kScaleTileBytes + (t % kBT) * 16;
     const uint4* in = reinterpret_cast<const uint4*>(second ? a.steps[1] : a.steps[0]) + (size_t) t * (size_t) n8;
+    constexpr int kHeld = 5;   // holds up to cols = 20480 (4096, 6656, 19968) in registers across both passes
+    uint4 held[kHeld];
+    const bool fits = n8 <= kHeld * 32;
     uint32_t top = 0;
     if (t < M) {
         float ss = 0.0f;
+        if (fits) {
+#pragma unroll
+            for (int j = 0; j < kHeld; ++j) {
+                const int i = lane + 32 * j;
+                if (i >= n8) break;
+                const uint4 w = in[i];
+                held[j] = w;
+                top = max(top, max(max(max(w.x & 0xffffu, w.x >> 16), max(w.y & 0xffffu, w.y >> 16)),
+                                   max(max(w.z & 0xffffu, w.z >> 16), max(w.w & 0xffffu, w.w >> 16))));
+                if (a.sums) ss += a.sums[(size_t) t * (size_t) n8 + (size_t) i];
+            }
+        } else {
 #pragma unroll 1
-        for (int i = lane; i < n8; i += 32) {
-            const uint4 w = in[i];
-            top = max(top, max(max(max(w.x & 0xffffu, w.x >> 16), max(w.y & 0xffffu, w.y >> 16)),
-                               max(max(w.z & 0xffffu, w.z >> 16), max(w.w & 0xffffu, w.w >> 16))));
-            if (a.sums) ss += a.sums[(size_t) t * (size_t) n8 + (size_t) i];
+            for (int i = lane; i < n8; i += 32) {
+                const uint4 w = in[i];
+                top = max(top, max(max(max(w.x & 0xffffu, w.x >> 16), max(w.y & 0xffffu, w.y >> 16)),
+                                   max(max(w.z & 0xffffu, w.z >> 16), max(w.w & 0xffffu, w.w >> 16))));
+                if (a.sums) ss += a.sums[(size_t) t * (size_t) n8 + (size_t) i];
+            }
         }
         top = __reduce_max_sync(0xffffffffu, top);
         const float norm = a.sums ? 1.0f / sqrtf(warp_sum(ss) / (float) a.cols + a.eps) : 1.0f;
@@ -363,12 +379,21 @@ __global__ void stq_prompt_steps_kernel(const StqSteps a, int M) {
         const int sh = 1 - (d >> 3);
         return step < 8u || sh > 4 ? 0u : (8u + (step & 7u) + (1u << (sh - 1))) >> sh;
     };
-#pragma unroll 1
-    for (int i = lane; i < n8; i += 32) {
-        const uint4 w = t < M ? in[i] : make_uint4(0, 0, 0, 0);
+    const auto emit = [&](int i, const uint4& w) {
         const uint32_t lo = scale(w.x & 0xffffu) | (scale(w.x >> 16) << 8) | (scale(w.y & 0xffffu) << 16) | (scale(w.y >> 16) << 24);
         const uint32_t hi = scale(w.z & 0xffffu) | (scale(w.z >> 16) << 8) | (scale(w.w & 0xffffu) << 16) | (scale(w.w >> 16) << 24);
         *reinterpret_cast<uint2*>(row + (size_t) (i >> 1) * fp4d::kScaleTileBytes + (i & 1) * 8) = make_uint2(lo, hi);
+    };
+    if (fits) {
+#pragma unroll
+        for (int j = 0; j < kHeld; ++j) {
+            const int i = lane + 32 * j;
+            if (i >= n8) break;
+            emit(i, t < M ? held[j] : make_uint4(0, 0, 0, 0));
+        }
+    } else {
+#pragma unroll 1
+        for (int i = lane; i < n8; i += 32) emit(i, t < M ? in[i] : make_uint4(0, 0, 0, 0));
     }
 }
 

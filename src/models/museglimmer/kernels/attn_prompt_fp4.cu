@@ -27,7 +27,7 @@ namespace bk = basalt::kernels;
 
 constexpr int HD = kHeadDim;
 constexpr int kTile = 64, kGroups = kTile / 8;          // keys a tile, and a score product's 8 columns in it
-constexpr int kWarps = 8, kStages = 6;                  // positions a block takes, a warp each; tiles staged
+constexpr int kWarps = 12, kStages = 6;                  // positions a block takes, a warp each; tiles staged
 constexpr int kCodeRow = HD / 2, kScaleRow = 16;        // bytes of a staged key: its codes, two heads' scales
 constexpr int kScalesAt = kTile * kCodeRow, kValuesAt = kScalesAt + kTile * kScaleRow;
 constexpr int kSixteen = 16 * HD, kValues = 4 * kSixteen;   // bytes of 16 keys' values and of a tile's
