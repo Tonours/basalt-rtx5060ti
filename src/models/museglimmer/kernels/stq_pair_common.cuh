@@ -112,6 +112,17 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
 }
 
+__device__ __forceinline__ void cp_async_evict_16(void* smem_ptr, const void* glob_ptr, unsigned long long policy) {
+    asm volatile("cp.async.cg.shared.global.L2::128B.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 ::"r"((unsigned) __cvta_generic_to_shared(smem_ptr)), "l"(glob_ptr), "l"(policy));
+}
+
+__device__ __forceinline__ unsigned long long evict_first() {   // a window reads the weights once: they leave the cache first
+    unsigned long long once;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(once));
+    return once;
+}
+
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 
 template<int N_WAIT>

@@ -41,12 +41,13 @@ __device__ __forceinline__ void ws4_stage_const(const DenseRowsArgs& a, unsigned
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (M == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) (kt_n * N);
 
+    const unsigned long long once = evict_first();
     auto issue_half = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) N);
         uint4* dst4 = (uint4*) sm[warp].wsmem[stage];
-        if (lane < N) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if (lane < N) cp_async_evict_16(dst4 + lane, src4 + lane, once);
         if constexpr (N > 32) {
-            if (lane + 32 < N) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+            if (lane + 32 < N) cp_async_evict_16(dst4 + lane + 32, src4 + lane + 32, once);
         }
         cp_async_commit();
     };
@@ -160,6 +161,7 @@ __device__ __forceinline__ void ws4_stage_2bp_const(const DenseRowsArgs& a, unsi
     const uint32_t* pt0 = (M == 0 ? a.w0 : a.w1) + (size_t) pb0 * (size_t) (kt_n * N);
     const uint32_t* pt1 = pt0 + (size_t) (kt_n * N);
 
+    const unsigned long long once = evict_first();
     auto issue_half = [&](int stage, int hidx) {
         const size_t off = (size_t) (4 * hidx) * (size_t) N;
         const uint4* s0 = (const uint4*) (pt0 + off);
@@ -167,13 +169,13 @@ __device__ __forceinline__ void ws4_stage_2bp_const(const DenseRowsArgs& a, unsi
         uint4* d0 = (uint4*) sm[warp].wsmem[stage][0];
         uint4* d1 = (uint4*) sm[warp].wsmem[stage][1];
         if (lane < N) {
-            cp_async_cg_16(d0 + lane, s0 + lane);
-            cp_async_cg_16(d1 + lane, s1 + lane);
+            cp_async_evict_16(d0 + lane, s0 + lane, once);
+            cp_async_evict_16(d1 + lane, s1 + lane, once);
         }
         if constexpr (N > 32) {
             if (lane + 32 < N) {
-                cp_async_cg_16(d0 + lane + 32, s0 + lane + 32);
-                cp_async_cg_16(d1 + lane + 32, s1 + lane + 32);
+                cp_async_evict_16(d0 + lane + 32, s0 + lane + 32, once);
+                cp_async_evict_16(d1 + lane + 32, s1 + lane + 32, once);
             }
         }
         cp_async_commit();
