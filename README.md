@@ -1,5 +1,7 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+> **Fork Notice (`Tonours/basalt`)**: Optimized single-GPU **RTX 5060 Ti 16 GB (Blackwell `sm_120a`) + Ryzen 7 5700X (Zen 3) + 64 GB RAM** builds, OS tuning, configs, and A/B benchmarks live in **[`recipes/rtx-5060ti-16gb/`](recipes/rtx-5060ti-16gb/README.md)** — engine branches: **[`glimmer-opt-v16`](../../tree/glimmer-opt-v16)** (Muse Glimmer 1.5 30B: `4,993 t/s` prefill, `151 / 712 t/s` bench, `325 t/s` live coding) and **[`nano-opt21`](../../tree/nano-opt21)** (Mistral 5 Nano 95B: `4,297–6,505 t/s` prefill, `108 / 444 t/s` decode). Upstream: [jesdga95/basalt](https://github.com/jesdga95/basalt).
+
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM

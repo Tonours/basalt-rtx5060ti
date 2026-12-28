@@ -1,0 +1,34 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50-Dft2.50.basalt",
+      "gpu": "0",
+      "max-context": 262144,
+      "kv": "nvfp4",
+      "vram-reserve-mib": 256,
+      "max-running": 2,
+      "spec": 16,
+      "vision": "dynamic",
+      "media-cache": true,
+      "fit-max-tokens": true,
+      "prompt-cache": 16,
+      "prompt-cache-root": 1024,
+      "conversation-cache-mib": 16384,
+      "conversation-cache-disk-mib": 32768,
+      "conversation-cache-slots": 12,
+      "conversation-cache-eviction": "value",
+      "conversation-cache-prefault-mib": 2048,
+      "prompt-cache-every": 9216,
+      "thinking-loop-tokens": 32
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8097,
+    "allowed-host": [
+      "127.0.0.1",
+      "localhost"
+    ]
+  }
+}
