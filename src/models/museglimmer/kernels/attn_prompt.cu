@@ -36,11 +36,10 @@ __device__ __forceinline__ void ldsm4t(unsigned& r0, unsigned& r1, unsigned& r2,
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
 }
 
-constexpr int kKeys = 32;   // keys a tile
-
 // A tile of kKeys rows of HD halves in shared memory: two [kKeys][64] halves of the columns, each in the 128-byte swizzle
 // the tensor copies write (a row's 16-byte pieces in the order of their index xor the row's index mod 8), so the
 // ldmatrix reads of 8 rows find 8 different banks.
+template <int kKeys>
 __device__ __forceinline__ int sw(int r, int c) {
     return (c >> 6) * kKeys * 64 + r * 64 + ((((c & 63) >> 3) ^ (r & 7)) << 3) + (c & 7);
 }
@@ -125,13 +124,13 @@ struct PromptArgs {
     int key_begin, key_end;   // absolute keys in this stage, [begin, end)
 };
 
-// KF: the cache format (KvType)
-template <int KF>
+// KF: the cache format (KvType), kKeys: keys per tile (48 for 12-warp fp16, 32 for fallback/quantized)
+template <int KF, int kKeys = 32>
 struct Cfg {
     static constexpr bool kDirect = KF == (int) KvType::F16;
     static constexpr int kCons = kDirect ? 12 : 7;                    // the computing warps; one more fetches and converts
     static constexpr int kThreads = (kDirect ? kCons : kCons + 1) * 32;
-    static constexpr int kStages = kDirect ? 5 : 4, kRawStages = kDirect ? 0 : 3;   // tiles staged in fp16, and as the cells are
+    static constexpr int kStages = (kDirect && kKeys == 48) ? 4 : (kDirect ? 5 : 4), kRawStages = kDirect ? 0 : 3;
     static constexpr int kStage = 2 * kKeys * HD * 2;   // bytes: a tile's keys then its values (fp16, swizzled)
     // a raw stage (int8, E4M3): the keys' codes, the values' codes, then (int8) each row's 16 bytes of scales
     // (NVFP4: a row's codes are HD / 2 bytes, and like int8 each row takes 16 bytes of scales: 8 a head)
@@ -143,9 +142,9 @@ struct Cfg {
     static constexpr size_t smem() { return (size_t) kBarAt + (2 * kStages + kRawStages) * 8; }   // then the barriers
 };
 
-template <int KF, bool kSlabs>
-__global__ void __launch_bounds__(Cfg<KF>::kThreads, 1) attn_prompt_kernel(const __grid_constant__ PromptArgs a, int rows) {
-    using C = Cfg<KF>;
+template <int KF, int kKeys, bool kSlabs>
+__global__ void __launch_bounds__(Cfg<KF, kKeys>::kThreads, 1) attn_prompt_kernel(const __grid_constant__ PromptArgs a, int rows) {
+    using C = Cfg<KF, kKeys>;
     static_assert(!kSlabs || C::kDirect);
     static constexpr int KS = HD / 16, NT = HD / 8, NK = kKeys / 8;   // static: read inside lambdas (MSVC)
     static constexpr int kStages = C::kStages, kRawStages = C::kRawStages;
@@ -245,7 +244,7 @@ __global__ void __launch_bounds__(Cfg<KF>::kThreads, 1) attn_prompt_kernel(const
                     out = make_uint4(q[0], q[1], q[2], q[3]);
                 }
                 const int part = row >= kKeys, rr = row - part * kKeys;
-                *reinterpret_cast<uint4*>(kt + part * kKeys * HD + sw(rr, 8 * c)) = out;
+                *reinterpret_cast<uint4*>(kt + part * kKeys * HD + sw<kKeys>(rr, 8 * c)) = out;
             }
         };
         for (int i = 0; i < kRawStages && t0 + i <= t1; ++i) fetch(i);
@@ -313,7 +312,7 @@ __global__ void __launch_bounds__(Cfg<KF>::kThreads, 1) attn_prompt_kernel(const
             for (int kb = 0; kb < kKeys / 16; ++kb) {   // the chains of every key tile in turn
                 unsigned b0, b1, b2, b3;
                 ldsm4(b0, b1, b2, b3,
-                      Kt + sw(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+                      Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
                 mma16816(sh[2 * kb], qf[ks], b0, b1);
                 mma16816(sh[2 * kb + 1], qf[ks], b2, b3);
             }
@@ -376,7 +375,7 @@ __global__ void __launch_bounds__(Cfg<KF>::kThreads, 1) attn_prompt_kernel(const
 #pragma unroll
             for (int dt = 0; dt < NT; dt += 2) {
                 unsigned b0, b1, b2, b3;
-                ldsm4t(b0, b1, b2, b3, Vt + sw(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
+                ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
                 mma16816(pv[dt], pa, b0, b1);
                 mma16816(pv[dt + 1], pa, b2, b3);
             }
@@ -435,9 +434,9 @@ __global__ void __launch_bounds__(Cfg<KF>::kThreads, 1) attn_prompt_kernel(const
     }
 }
 
-template <int KF, bool kSlabs = false>
+template <int KF, int kKeys = 32, bool kSlabs = false>
 void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
-    using C = Cfg<KF>;
+    using C = Cfg<KF, kKeys>;
     static_assert(C::smem() <= 99 * 1024, "one block an SM");
     SegKv& kv = a.kv;
     const int64_t cb = kv_cell_bytes((KvType) KF, a.sh.n_kv, HD);   // cs 0: the cells side by side
@@ -470,9 +469,20 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
         }
     }
     const dim3 grid((unsigned) cut_blocks(a.blocks, rows, a.sh.n_kv, 16 * C::kCons / G));
-    const auto kernel = attn_prompt_kernel<KF, kSlabs>;
+    const auto kernel = attn_prompt_kernel<KF, kKeys, kSlabs>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
+}
+
+inline void launch_f16(const PromptArgs& a, int rows, int G, cudaStream_t st, bool slabs = false) {
+    const bool use48 = a.sh.window == 0 || a.kv.cap % 48 == 0;
+    if (slabs) {
+        if (use48) launch<(int) KvType::F16, 48, true>(a, rows, G, st);
+        else launch<(int) KvType::F16, 32, true>(a, rows, G, st);
+    } else {
+        if (use48) launch<(int) KvType::F16, 48, false>(a, rows, G, st);
+        else launch<(int) KvType::F16, 32, false>(a, rows, G, st);
+    }
 }
 
 template <int KF>
@@ -503,8 +513,9 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
     if (!slabbed) stage_cells = cells;
     else {
         if constexpr (!kCanSlab) return false;
-        stage_cells = stage_cells / kKeys * kKeys;
-        if (a.sh.window > 0 || cells != a.pos0 + rows || stage_cells < kKeys || !p.stage_state || p.stage_state_bytes < need || !p.out)
+        constexpr int64_t kSlabKeys = 32;
+        stage_cells = stage_cells / kSlabKeys * kSlabKeys;
+        if (a.sh.window > 0 || cells != a.pos0 + rows || stage_cells < kSlabKeys || !p.stage_state || p.stage_state_bytes < need || !p.out)
             return false;
         a.state = static_cast<float*>(p.stage_state);
     }
@@ -523,11 +534,13 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
         if constexpr (kCanSlab) {
             if (slabbed) {
                 a.kv.cap = count, a.key_begin = (int) begin, a.key_end = (int) begin + count;
-                launch<(int) KvType::F16, true>(a, rows, G, st);
+                launch<(int) KvType::F16, 32, true>(a, rows, G, st);
                 continue;
             }
+            launch<(int) KvType::F16, 32, false>(a, rows, G, st);
+        } else {
+            launch_f16(a, rows, G, st, false);
         }
-        launch<(int) KvType::F16>(a, rows, G, st);
     }
     return true;
 }
@@ -564,7 +577,8 @@ void attend(const AttnPrompt& p, const PromptArgs& a, int rows, int G, cudaStrea
     const bool expand = KF == (int) KvType::F16 || (rows >= 128 && p.pos0 + rows >= 4096);
     if (!expand && p.host_vmm && try_launch_raw_staged<KF>(p, a, rows, G, st)) return;
     if ((expand || p.host_vmm) && try_launch_staged<KF>(p, a, rows, G, st)) return;
-    launch<KF>(a, rows, G, st);
+    if constexpr (KF == (int) KvType::F16) launch_f16(a, rows, G, st, false);
+    else launch<KF>(a, rows, G, st);
 }
 
 }  // namespace
