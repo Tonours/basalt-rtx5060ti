@@ -1,222 +1,210 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-> **Fork Notice (`Tonours/basalt`)**: Optimized single-GPU **RTX 5060 Ti 16 GB (Blackwell `sm_120a`) + Ryzen 7 5700X (Zen 3) + 64 GB RAM** builds, OS tuning, configs, and A/B benchmarks live in **[`recipes/rtx-5060ti-16gb/`](recipes/rtx-5060ti-16gb/README.md)** — engine branches: **[`glimmer-opt-v16`](../../tree/glimmer-opt-v16)** (Muse Glimmer 1.5 30B: `4,993 t/s` prefill, `151 / 712 t/s` bench, `325 t/s` live coding) and **[`nano-opt21`](../../tree/nano-opt21)** (Mistral 5 Nano 95B: `4,297–6,505 t/s` prefill, `108 / 444 t/s` decode). Upstream: [jesdga95/basalt](https://github.com/jesdga95/basalt).
+> [!IMPORTANT]
+> **This repository (`Tonours/basalt`) is a fork of [jesdga95/basalt](https://github.com/jesdga95/basalt)** (MIT License, Copyright © Jesús Gulfo and contributors).
+>
+> All core engine architecture, Blackwell kernels, model formats, and upstream documentation originate from **[jesdga95/basalt](https://github.com/jesdga95/basalt)** ([basaltllm.com](https://basaltllm.com)). This fork maintains tuned source branches, Linux OS tuning, reproducible configs, and verified A/B benchmarks for running flagship dense and hybrid-MoE models on a **single 16 GB NVIDIA RTX 5060 Ti (Blackwell `sm_120a`) + AMD Ryzen 7 5700X (Zen 3) + 64 GB DDR4** workstation.
 
-Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
-on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
-(Arm64, sm_121), with what does not fit in VRAM
-(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
+---
 
-<p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
+## At a Glance — Benchmarked Models & Branches
 
-**Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
+All measurements below were captured on the **same single-GPU RTX 5060 Ti 16 GB (180 W)** desktop rig with `basalt-bench --seed 42` and verified against parity test suites.
 
-Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+| Model | Type & Residency | Fork Branch | Pack / Quant | `pp16384` | `pp32768` | `pp65536` | `tg conv` | `tg prose` | `tg struct` |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| **Muse Glimmer 1.5 30B** | Dense (100% VRAM, `~14.0 GiB`) | [`glimmer-opt-v16`](https://github.com/Tonours/basalt/tree/glimmer-opt-v16) | `STQ-3.00-Attn3.50-Dft2.50` (`nvfp4` KV `262K × 2`) | **4,993 t/s** | **4,797 t/s** | **4,405 t/s** | **151.1 t/s** *(325 t/s live coding)* | **118.0 t/s** | **712.0 t/s** |
+| **Mistral 5 Nano 95B-A7B** | MoE (GPU + RAM hybrid, `0%` SSD) | [`nano-opt21`](https://github.com/Tonours/basalt/tree/nano-opt21) | `MXFP4-MtpSTQ250` (`nvfp4` KV `262K × 1`) | **4,297 t/s** | **6,134 t/s** *(6,505 w/ `mr=2`)* | **6,065 t/s** | **107.9 t/s** *(116 t/s live coding)* | **119.0 t/s** | **443.6 t/s** |
+| **Qwen4-35B-A3B** | MoE (GPU + RAM hybrid, `0%` SSD) | [`main`](https://github.com/Tonours/basalt/tree/main) (`f616ea7a65`) | `NVFP4` + DFlash2 (`nvfp4` KV `262K`) | **11,877 t/s** | **12,546 t/s** | **12,429 t/s** | **323.5 t/s** | **212.9 t/s** | **790.9 t/s** |
 
-<p align="center">
-  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
-</p>
+Ready-to-use configs, expert profiles, systemd units, OS tuning files, and Docker build scripts live in **[`recipes/rtx-5060ti-16gb/`](recipes/rtx-5060ti-16gb/README.md)**.
 
-Installing a release for the first time? Follow the [step-by-step installation guide](docs/install.md).
+---
 
-## Requirements
+## Reference PC & OS Configuration
 
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
-- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
-- Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1) and CUDA 13.4+ ([Arm64](docs/arm64.md#windows-on-arm)).
-- Use an R580 or newer NVIDIA driver on x64 and Linux Arm64. Windows Arm64 needs R616 or newer. See [driver and library requirements](docs/platforms.md#release-archives).
-- Native installs need CUDA 13 cuBLAS at runtime. Source builds need the CUDA 13 toolkit, CMake 3.30+ for presets or 3.24+ for [manual configuration](docs/building.md), and GCC 13+ on Linux or MSVC 19.44+ on Windows. The presets use Ninja on Linux and Visual Studio 2022+ with the C++ workload on Windows.
-- Check [memory sizing](docs/metrics.md) and [GPU placement](docs/configuration/gpus.md) before downloading a pack. With `-DPEER_ADA=ON` or `-DPEER_AMPERE=ON`, [supported older cards](docs/configuration/gpus.md#an-older-peer-card) can handle experts for selected models. The main GPU must be Blackwell.
-- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
-- For the v0.9.0 Windows archives, install the
-  [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-  matching the archive (x64 or Arm64). Without it, even `basalt.exe doctor` can exit silently with `0xC0000135`.
-  Current source builds link the MSVC runtime statically by default.
+Every benchmark in this repository was measured on the following single-GPU desktop workstation:
 
-## Quick start
+| Component | Exact Specification | Tuning / Notes |
+|---|---|---|
+| **GPU** | NVIDIA GeForce **RTX 5060 Ti 16 GB** (`GB206`, Blackwell `sm_120a`, 36 SMs, 448 GB/s GDDR7) | **180 W** power limit, PCIe 4.0 x8, **`+350 MHz` core / `+6000 MHz` GDDR7** (ECC-verified clean) |
+| **CPU** | AMD **Ryzen 7 5700X** (8C / 16T, Zen 3, AVX2 + FMA, no AVX-512) | `performance` governor; binaries compiled with `-march=znver3 -mtune=znver3` |
+| **Motherboard** | ASUS **ROG STRIX B550-I GAMING** (Mini-ITX, single PCIe 4.0 x16 slot) | PCIe ASPM forced to `performance` (prevents Gen1 downclocking between turns) |
+| **System RAM** | **64 GB DDR4** (~62 GiB usable) | Holds the 47.1 GiB RAM expert tier for Mistral 5 Nano and 39.9 GiB for Qwen4 (`0%` SSD spill) |
+| **Storage & FS** | WD Blue SN550 1 TB NVMe (`WDC WDS100T2B0C-00PXH0`) on **Btrfs** | `chattr +C` (NOCOW / no zstd compression) on model & cache directories; `read_ahead_kb=1024` |
+| **OS & Kernel** | **Omarchy Linux** (Arch-based), kernel **`7.3.8-4-omarchy`** | `nvidia-persistenced` enabled, THP `defrag=defer+madvise` |
+| **Driver & CUDA** | NVIDIA Driver **`620.85.02`**, CUDA Toolkit **`13.4.92`** (`basalt-builder:cu13.4`) | Zero-copy pinned host transfers, CUDA graphs enabled |
 
-Choose a [release](#prebuilt-release), [Docker](#docker) or a [source build](#build-from-source), then [load Qwen4](#load-qwen4).
-This README follows `main`. For example, Hy4.1-flash support arrived after [v0.11.0](https://github.com/jesdga95/basalt/releases/tag/v0.11.0).
-Check the README at your release tag for the features in that archive.
+### Persistent OS Optimizations Included in `recipes/rtx-5060ti-16gb/os/`
 
-### Prebuilt release
+- **PCIe ASPM & THP** ([`99-basalt-os-opt.conf`](recipes/rtx-5060ti-16gb/os/99-basalt-os-opt.conf) → `/etc/tmpfiles.d/99-basalt-os-opt.conf`): forces `pcie_aspm=performance` and `transparent_hugepage/defrag=defer+madvise`.
+- **NVMe Read-Ahead** ([`99-nvme-readahead.rules`](recipes/rtx-5060ti-16gb/os/99-nvme-readahead.rules) → `/etc/udev/rules.d/99-nvme-readahead.rules`): raises `nvme*` `read_ahead_kb` from `128` to `1024` for faster cold model & disk conversation-cache loads.
+- **Btrfs NOCOW**: `chattr +C ~/basalt/models ~/.cache/basalt` removes copy-on-write fragmentation and zstd CPU overhead on multi-gigabyte sequential weight reads.
+- **NVIDIA Persistence Daemon**: `sudo systemctl enable --now nvidia-persistenced` keeps the GPU initialized between restarts.
+- **Systemd Service Priority**: `CPUWeight=300`, `IOWeight=300`, `LimitMEMLOCK=infinity` ([`basalt-glimmer.service`](recipes/rtx-5060ti-16gb/systemd/basalt-glimmer.service), [`basalt-nano.service`](recipes/rtx-5060ti-16gb/systemd/basalt-nano.service)).
+- **Huge-page allocator (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`)**: enabled **ONLY for Muse Glimmer 1.5** (`~2.6 GiB` active `AnonHugePages`). **Explicitly disabled for Mistral 5 Nano** — on a 43+ GiB RAM expert allocation it triggers severe kernel THP compaction stalls (`69 s` load vs `23 s` without it).
 
-Download the [latest archive](https://github.com/jesdga95/basalt/releases/latest) for your OS and CPU (Linux or Windows, x64 or Arm64).
-Extract it and install [uv](https://docs.astral.sh/uv/getting-started/installation/). Substitute your extracted folder name below.
-Run `uv sync` in the folder containing `pyproject.toml`, `uv.lock` and `serve/`.
+---
 
-```sh
-cd basalt-vX.Y.Z-linux-x64
-uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12-3.14 if the machine has none
+## Detailed Benchmarks by Model
+
+All synthetic numbers come from `basalt-bench --seed 42` at 180 W on the reference rig above.
+
+### 1. Muse Glimmer 1.5 30B (Dense, 100% VRAM) — Branch [`glimmer-opt-v16`](https://github.com/Tonours/basalt/tree/glimmer-opt-v16)
+
+- **Pack**: `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50-Dft2.50.basalt` (`13.86 GiB` on disk, `11.5 GiB` weights loaded, `~14.0 GiB` total VRAM with `262K × 2` `nvfp4` KV + STQ-2.50 DFlash2 drafter + dynamic vision).
+- **Key branch optimizations**: `sm_120a` + `-march=znver3`; **48-key / 4-stage / 12-warp FP16 SWA prefill** on all 39 local layers; **W4A4 (`mxf4nvf4`)** STQ prompt path; NVFP4-key attention; row-split STQ products; 1-bit verify head; STQ-2.50 DFlash2 factored head; sorted 64-candidate split sampler (`#4323`); winning draft-tree retention (`fb960fa5e`); superseded park eviction (`#5072`); tool-calling fixes (`e324fdc3f`, `a3dbee2c2`).
+- **Parity verified**: `museglimmer_attn_parity`, `sampler_parity`, `spec_tests` — **PASS**.
+
+#### Synthetic (`basalt-bench --seed 42`)
+
+| Engine & Pack | KV / Slots | `pp16384` | `pp32768` | `pp65536` | `tg conv` | `tg prose` | `tg struct` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`glimmer-opt-v16` + Stock `STQ-3.00-Attn3.50-Dft2.50`** *(prod)* | `nvfp4`, `262K × 2` | **4,993 t/s** | **4,797 t/s** | **4,405 t/s** | **151.1 t/s** (`18.9%`) | **118.0 t/s** (`13.4%`) | **712.0 t/s** |
+| `glimmer-opt-v14` + Stock `STQ-3.00-Attn3.50-Dft2.50` | `nvfp4`, `262K × 2` | 4,976 t/s | 4,779 t/s | 4,390 t/s | 151.9 t/s | 114.5 t/s | 712.9 t/s |
+| `glimmer-opt-v14` + Unbound `STQ-3.00-Attn3.50-Dft2.50` | `nvfp4`, `262K × 2` | 4,955 t/s | 4,755 t/s | 4,373 t/s | 143.3 t/s (`17.8%`) | 102.2 t/s (`10.8%`) | 709.9 t/s |
+| Nest-LLM `1e0c0b6` + `STQ-3.50-Attn4.00` (official `nvfp25_mix`) | `int8`, `262K × 1` | 2,033 t/s | 1,921 t/s | 1,719 t/s | 108.1 t/s (`21.0%`) | 78.9 t/s (`13.6%`) | 507.3 t/s |
+| Nest-LLM `1e0c0b6` + `STQ-3.50-Attn4.00` (`TREE_NODES=32`) | `nvfp4`, `262K × 1` | 1,979 t/s | 1,873 t/s | 1,680 t/s | 78.9 t/s (`10.8%`) | 54.6 t/s (`6.5%`) | 414.6 t/s |
+
+> **Why `glimmer-opt-v16` is 2.46× faster in prefill and +40–50% faster in decode than Nest-LLM on the RTX 5060 Ti**: `glimmer-opt-v16` executes STQ prefill on Blackwell FP4 Tensor Cores (**W4A4 `mxf4nvf4`**) with 48-key FP16 SWA attention, whereas Nest-LLM runs STQ prefill in MXFP8 (half the Tensor Core throughput) and reads +17% more weight bytes per token at 3.50 bpw.
+
+#### Real-World Agentic Coding Telemetry (Live HTTP Server)
+
+Measured across end-to-end 3D WebGL + fullstack TypeScript/SQLite coding benchmarks (`262K × 2`, `thinking-loop-tokens: 32`):
+
+| Build & Reasoning Mode | Agent Turns / Generated Tokens | Weighted Avg `tg` | Median `tg` (≥30 tok) | Peak `tg` | DFlash2 `acc` / `dl` | KV Cache Hit | Thinking Loops / Errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Unbound `v14` (`thinking=low`) | 167 req / 57,470 tok | 290.3 t/s | 269.9 t/s | 573.6 t/s | 51.4% (`dl=8.2`) | 93.6% | 0 / 0 |
+| **Stock `v16` (`thinking=low`)** | 224 req / 63,872 tok | **325.5 t/s** *(+12.1%)* | **313.0 t/s** *(+16.0%)* | **633.5 t/s** | **58.7% (`dl=9.2`)** | 95.7% | **0 / 0** |
+| **Stock `v16` (`thinking=xhigh`)** | 436 req / 319,045 tok | **243.6 t/s** | **279.5 t/s** | 589.4 t/s | 51.1% (`dl=8.3`) | **96.8%** | **0 / 0** |
+
+---
+
+### 2. Mistral 5 Nano 95B-A7B (MoE, GPU + RAM Hybrid) — Branch [`nano-opt21`](https://github.com/Tonours/basalt/tree/nano-opt21)
+
+- **Pack**: `Mistral-5-Nano-Preview-MXFP4-MtpSTQ250.basalt` (`51.4 GiB` loaded: `4.3 GiB` VRAM / 2,639 GPU experts + `47.1 GiB` RAM / 12,209 RAM experts, `0%` SSD spill) + [`profiles/mtp-weighted.prof`](recipes/rtx-5060ti-16gb/profiles/mtp-weighted.prof).
+- **Key branch optimizations**: `sm_120a` + `-march=znver3`; per-layer mixed **STQ-PAIR1 2.50 bpw MTP** + 16-lane AVX2 PAIR1 CPU kernel; **97 MiB 1-bit Hadamard verify head**; `sparse_down` unlocked; short prompt folding; **PDL gate-norm output projection overlap (`32c94d56b`)**; sorted 64-candidate split sampler (`76a4ed014`); in-place batch logits & sync elimination (`3a69860b3`); 16-warp packed MXFP8 + `float4` `gdp_conv_prep_segs` (`2c766dbe8`).
+- **Parity verified**: `sampler_parity`, `mmvq_mx_parity`, `mistral5_kernels_parity` — **PASS**.
+
+#### Synthetic (`basalt-bench --seed 42`)
+
+| Engine, Pack & Flags | `pp16384` | `pp32768` | `pp65536` | `tg conv` | `tg prose` | `tg struct` |
+|---|---:|---:|---:|---:|---:|---:|
+| `nano-opt19` prod baseline *(avg of 3 runs: `mr=2, s=4, r=256`)* | 4,209 t/s | 6,451 t/s | 5,396 t/s | 100.1 t/s | 113.6 t/s | 354.9 t/s |
+| `nano-opt21` code-only *(identical flags: `mr=2, s=4, r=256`)* | 4,289 t/s | **6,505 t/s** | 5,445 t/s | 106.2 t/s *(+6.1%)* | 119.7 t/s *(+5.4%)* | 383.2 t/s *(+8.0%)* |
+| `nano-opt21` 2-slot tuned (`mr=2, s=6, r=128`) | **4,301 t/s** | 6,499 t/s | 5,447 t/s | **108.7 t/s** *(+8.6%)* | **120.3 t/s** *(+5.9%)* | 389.8 t/s *(+9.8%)* |
+| **`nano-opt21` deployed (`mr=1, s=6, r=128`)** *(prod)* | 4,297 t/s | 6,134 t/s | **6,065 t/s** *(+12.4%)* | 107.9 t/s *(+7.8%)* | 119.0 t/s *(+4.8%)* | **443.6 t/s** *(+25.0%)* |
+| *Ref: Nest-LLM `Zipf3-v2 27.5 GiB` (`s=6, r=192`)* | *2,662 t/s* | *2,746 t/s* | *2,726 t/s* | *119.1 t/s* | *122.3 t/s* | *391.0 t/s* |
+| *Ref: Nest-LLM Stock `EXL3 3.12 bpw` (`NVFP3=all, s=6, r=192`)* | *2,185 t/s* | *2,182 t/s* | *2,170 t/s* | *137.8 t/s* | *135.1 t/s* | *443.0 t/s* |
+
+- **Live HTTP verification (`nano-opt21`)**: cold load **`26.3 s`** (`cuda0=4.3 GiB`, `ram=47.1 GiB`, `0%` SSD/PCIe spill), Python coding prompt at **`115.8 t/s`** (`acc=75%`, `dl=3.1`, `hit=65.2%`, `ttft=0.3 s`).
+- **Trade-off vs EXL3**: Basalt `MXFP4-MtpSTQ250` (`nano-opt21`) achieves **2× to 2.5× faster prefill** (`4,300–6,500 t/s` vs `2,185 t/s`) by running MXFP4 natively on Blackwell FP4 Tensor Cores, while matching EXL3 on structured generation (`443.6 t/s`).
+
+---
+
+### 3. Qwen4-35B-A3B (MoE, GPU + RAM Hybrid) — Branch [`main`](https://github.com/Tonours/basalt/tree/main) (`f616ea7a65`)
+
+- **Pack**: `Qwen4-35B-A3B-NVFP4.basalt` (`39.9 GiB` loaded in `15 s`, engine ready in `23 s`, `262K` `nvfp4` KV cache, DFlash2 `spec=16`, AVX2 CPU experts on Ryzen 7 5700X).
+
+#### Synthetic (`basalt-bench --seed 42`, 180 W)
+
+| Test | Throughput | Accept % | Draft Len |
+|---|---:|---:|---:|
+| `pp16384` | **11,877 t/s** *(10,555 wall)* | — | — |
+| `pp32768` | **12,546 t/s** *(11,703 wall)* | — | — |
+| `pp65536` | **12,429 t/s** *(11,942 wall)* | — | — |
+| `tg conv` | **323.5 t/s** | 70.6% | 3.60 |
+| `tg prose` | **212.9 t/s** | 48.8% | 2.13 |
+| `tg struct` | **790.9 t/s** | 99.4% | 14.95 |
+| `tg grammar` | **257.1 t/s** | 69.0% | 2.77 |
+
+---
+
+## What Worked vs What Regressed on RTX 5060 Ti 16 GB + Zen 3
+
+- **Worked**:
+  - Compiling with `-DCMAKE_CUDA_ARCHITECTURES=120a` and `-march=znver3 -mtune=znver3`, plus upstream `mistral5` kernel backports (`+6–8%` on identical Nano flags).
+  - `--max-running 1 --spec 6 --vram-reserve-mib 128` on Mistral 5 Nano (unlocks `kSoloRows` wide verify window + gives extra VRAM to hot experts → **`+25.0%` `tg struct`**, **`+12.4%` `pp65536`**).
+  - `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` on Glimmer (`~2.6 GiB` `AnonHugePages`), `pcie_aspm=performance`, Btrfs `chattr +C`, NVMe `read_ahead_kb=1024`.
+- **Regressed (avoid)**:
+  - `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` on Mistral 5 Nano (`43+ GiB` RAM triggers severe kernel THP compaction stalls: `69 s` load vs `23 s`).
+  - `--pool-workers 14` or `16` on Ryzen 7 5700X (SMT L1/L2 cache thrashing drops `tg` by `-10%` to `-18%`; default `8` physical cores is fastest).
+  - `--draft-vocab 16384` on Mistral 5 Nano (`-3.6%` on `tg struct`).
+
+---
+
+## Quick Start
+
+### 1. Build from Source (Blackwell `sm_120a` + Zen 3)
+
+Requires CUDA 13+, CMake 3.24+, Ninja, and GCC 13+ (or use [`recipes/rtx-5060ti-16gb/scripts/build-docker.sh`](recipes/rtx-5060ti-16gb/scripts/build-docker.sh) with `basalt-builder:cu13.4`). Replace `znver3` with `native` on other CPUs.
+
+```bash
+# Muse Glimmer 1.5 30B (glimmer-opt-v16)
+git clone -b glimmer-opt-v16 https://github.com/Tonours/basalt.git basalt-glimmer-v16
+cd basalt-glimmer-v16
+cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON \
+  -DBASALT_MODELS=museglimmer -DCMAKE_CUDA_ARCHITECTURES=120a \
+  -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -march=znver3 -mtune=znver3"
+cmake --build build -j 14 --target basalt basalt-bench
+
+# Mistral 5 Nano 95B-A7B (nano-opt21)
+git clone -b nano-opt21 https://github.com/Tonours/basalt.git basalt-nano-opt21
+cd basalt-nano-opt21
+cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON \
+  -DBASALT_MODELS=mistral5 -DCMAKE_CUDA_ARCHITECTURES=120a \
+  -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -march=znver3 -mtune=znver3"
+cmake --build build -j 14 --target basalt basalt-bench
+
+# Qwen4-35B-A3B & all upstream models (main)
+git clone https://github.com/Tonours/basalt.git basalt-main
+cd basalt-main
+cmake --workflow --preset release
 ```
 
-Continue with [the native installation check](#check-a-native-installation).
+### 2. Apply Recipes, Systemd Units & OS Tuning
 
-### Docker
+```bash
+# OS tuning (requires sudo)
+sudo cp recipes/rtx-5060ti-16gb/os/99-basalt-os-opt.conf /etc/tmpfiles.d/
+sudo cp recipes/rtx-5060ti-16gb/os/99-nvme-readahead.rules /etc/udev/rules.d/
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-basalt-os-opt.conf
+sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=block
+sudo systemctl enable --now nvidia-persistenced
 
-Install Docker and the NVIDIA container runtime on the host. From a clean checkout, build the image before adding local
-configuration or secrets. It includes the Python environment, cuBLAS and FFmpeg runtime libraries.
+# Btrfs NOCOW (skip on ext4/xfs)
+mkdir -p ~/basalt/models ~/basalt/profiles ~/.cache/basalt
+chattr +C ~/basalt/models ~/.cache/basalt
 
-```sh
-git clone https://github.com/jesdga95/basalt
-cd basalt
-docker build -t basalt .
-mkdir -p appdata/basalt models
+# Install sanitized configs, Nano expert profile, and systemd user services
+cp recipes/rtx-5060ti-16gb/configs/*.json ~/basalt/
+cp recipes/rtx-5060ti-16gb/profiles/mtp-weighted.prof ~/basalt/profiles/
+mkdir -p ~/.config/systemd/user
+cp recipes/rtx-5060ti-16gb/systemd/*.service ~/.config/systemd/user/
+systemctl --user daemon-reload
 ```
 
-To build just the Qwen4 and Flash-Next adapter, add `--build-arg BASALT_MODELS=qwen4exp` before the final dot.
-See [architecture IDs](docs/building.md#building-only-some-models) for other choices. Skip ahead to [load Qwen4](#load-qwen4).
+### 3. Model Weights (Hosted on Hugging Face)
 
-### Build from source
+Multi-gigabyte `.basalt` model packs are not stored in GitHub:
+- **Muse Glimmer 1.5 30B STQ**: [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) / [`florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt`](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt)
+- **Mistral 5 Nano 95B-A7B**: [`jesdga/Mistral-5-Nano-Basalt`](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt)
+- **Qwen4-35B-A3B**: [`jesdga/Qwen4-35B-A3B-Basalt`](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)
 
-The release preset creates `.venv` and fetches uv if needed.
+---
 
-```sh
-git clone https://github.com/jesdga95/basalt
-cd basalt
-cmake --workflow --preset release       # default models: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
-```
+## Upstream Basalt Documentation
 
-See [building](docs/building.md#building-only-some-models) to select architectures or opt into the deprecated Qwen3.6-35B-A3B with `-DBASALT_MODELS=qwen35moe`.
+Because this repository is a fork of **[jesdga95/basalt](https://github.com/jesdga95/basalt)**, the full upstream documentation is preserved under [`docs/`](docs/):
 
-### Check a native installation
+- [Installation Guide](docs/install.md) · [Building from Source](docs/building.md) · [Supported Platforms](docs/platforms.md) · [Arm64 / DGX Spark](docs/arm64.md)
+- [Running & Serving](docs/running.md) · [OpenAI & Anthropic APIs](docs/api.md) · [Memory Sizing & Metrics](docs/metrics.md) · [Multi-GPU Placement](docs/configuration/gpus.md)
+- [Model Guides](docs/models/) · [Basalt File Format](docs/model-file.md)
 
-Run `bin/basalt doctor` (PowerShell `.\bin\basalt.exe doctor`) after installing a release or building from source.
-It checks the driver, GPU, cuBLAS and Python packages and warns if FFmpeg is missing. See the
-[installation guide](docs/install.md) and [cuBLAS setup](docs/platforms.md#release-archives) for missing libraries.
+---
 
-### Load Qwen4
+## Upstream Credits & License
 
-This example uses one Blackwell card. From the Basalt folder on the host, use [uv](https://docs.astral.sh/uv/getting-started/installation/) to download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
-
-```sh
-uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
-```
-
-`uv tool run` runs the Hugging Face CLI in a separate Python environment. If CMake fetched `uv` during a source build,
-replace `uv` in the command with the executable path printed after `made by` in the configure output. Quote the path if it
-contains spaces. In PowerShell, use `& "<path-to-uv.exe>" tool run ...`.
-
-For a native install, save this as `basalt_config.json` in the Basalt folder. Relative paths start at the config file's directory.
-For Docker, save it as `appdata/basalt/basalt_config.json` and change `model` to `/models/Qwen4-35B-A3B-NVFP4.basalt`.
-
-```json
-{
-  "version": 2,
-  "models": [{ "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
-  "server": { "port": 8080 }
-}
-```
-
-### Start the server
-
-For **native installs**, [check the configuration](docs/configuration/config-check.md) before starting. In PowerShell use `.\bin\basalt.exe` in both commands.
-
-```sh
-bin/basalt config check basalt_config.json
-bin/basalt serve --config basalt_config.json
-```
-
-For **Docker**, make sure UID 1000 can write to `appdata/basalt` (mounted at `/data`) and read the pack under `models/`.
-Run these commands from the checkout. See [container permissions](docs/platforms.md#container-image) and [hardened deployment](docs/platforms.md#hardened-deployment).
-
-```sh
-docker run --rm -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" \
-  --entrypoint basalt basalt config check /data/basalt_config.json
-
-docker run --rm --runtime=nvidia \
-  -e NVIDIA_VISIBLE_DEVICES=all \
-  -v "$PWD/appdata/basalt:/data" \
-  -v "$PWD/models:/models:ro" \
-  -p 127.0.0.1:8080:8080 \
-  basalt
-```
-
-### Try a chat
-
-The server can answer requests at <http://127.0.0.1:8080/health> while weights are loading. Wait for `"loaded": true`,
-then open the [web console](docs/console.md) at <http://127.0.0.1:8080> or use a second terminal.
-
-Send the first message with the OpenAI-compatible API:
-
-```sh
-curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-```
-
-In PowerShell:
-
-```powershell
-$body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
-(Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
-```
-
-See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
-The server's own API reference is at `/openapi.json`, rendered as Swagger UI at `/docs` and ReDoc at `/redoc` ([api](docs/api.md)).
-
-## Models
-
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [1214](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt), [1017](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
-| [Qwen3.6-35B-A3B (deprecated, opt-in)](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
-| [Hy4.1-flash](docs/models/hy41-flash.md) | 1M | DFly2.1 | yes | [NVFP4](https://huggingface.co/jesdga/Hy4.1-flash-Basalt), [standard Q6_K/Q5_K conversion](docs/models/hy41-flash.md#convert-from-bf16), or [community STQ](docs/models/hy41-flash.md#community-stq-packs) | [precision](docs/precision/hy41-flash.md) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs), [STQ](docs/models/hy4-flash.md#community-stq-packs)) | [precision](docs/precision/hy4-flash.md) |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) ([STQ](docs/models/ernie55.md#community-stq-packs)) | [precision](docs/precision/ernie55.md) |
-| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
-| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | [precision](docs/precision/mistral5.md) |
-| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) ([STQ](docs/models/museglimmer.md#stq-packs)) | [precision](docs/precision/museglimmer.md) |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
-
-Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
-
-STQ-Trellis packs reduce memory use by storing weights at lower bit rates. Compare [pack sizes and quality against BF16](docs/precision/index.md),
-including [DeepSeek 1214 and 1017](docs/precision/deepseek41.md#1214-stq-packs) and [ERNIE 5.5](docs/precision/ernie55.md).
-Check the [model guide](docs/models/index.md) for supported GPU layouts and context limits.
-
-## Video
-
-Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B, Muse Glimmer 1.5 and the opt-in Qwen3.6-35B-A3B support video.
-Enable `--vision` (`--vision dynamic` for Muse Glimmer) and install the FFmpeg runtime libraries for native installs.
-See [video requests and limits](docs/running.md#video).
-
-## Documentation
-
-- **About:** [what Basalt is and who makes it](docs/about.md).
-- **Setup:** [web console](docs/console.md), [GPU configuration](docs/configuration/gpus.md), [configuration validation](docs/configuration/config-check.md).
-- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
-  [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
-  [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
-  [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4.1-flash](docs/models/hy41-flash.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
-  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md), [Mistral 5 Nano](docs/models/mistral5.md), [Muse Glimmer 1.5](docs/models/museglimmer.md),
-  [GLM-5.3-Flash](docs/models/glm-5-3-flash.md), [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
-- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
-  [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
-- **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
-
-## Credits
-
-- **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
-  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
-  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
-  kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4.1-flash and Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash), [Google](https://huggingface.co/google) (Gemma 4), [Mistral AI](https://huggingface.co/mistralai) (Mistral 5 Nano) and [Meta](https://huggingface.co/meta-models) (Muse Glimmer 1.5), under the licences on their cards;
-  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
-- **Salty:** the animated Salty in the chat is [Cobble](https://github.com/DumiFlex/pixel-mascots), drawn by [DumiFlex](https://github.com/DumiFlex) (MIT).
-
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
-left a [tip](https://github.com/sponsors/jesdga95).
-
-## License
-
-MIT, see [LICENSE](LICENSE).
+- **Upstream Project**: **[jesdga95/basalt](https://github.com/jesdga95/basalt)** — created and maintained by **Jesús Gulfo** and contributors ([basaltllm.com](https://basaltllm.com) · [Discord](https://discord.gg/HMakYWw9G6)).
+- If you find Basalt useful, consider supporting the upstream author: [GitHub Sponsors](https://github.com/sponsors/jesdga95) · [Ko-fi](https://ko-fi.com/jesdga) · [PayPal](https://paypal.me/jesdga).
+- **License**: Released under the **[MIT License](LICENSE)**, matching upstream.
