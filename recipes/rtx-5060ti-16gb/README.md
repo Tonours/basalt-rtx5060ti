@@ -62,9 +62,9 @@ Measured across full end-to-end 3D WebGL + fullstack TypeScript/SQLite coding ru
 
 | Build & Reasoning Mode | Pi Turns / Generated Tokens | Weighted Avg `tg` | Median `tg` (≥30 tok) | Peak `tg` | DFlash2 `acc` / `dl` | KV Cache Hit | Thinking Loops / Errors |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Unbound `v14` (`thinking=low`) | 167 req / 57,470 tok | 290.3 t/s | 269.9 t/s | 573.6 t/s | 51.4% (`dl=8.2`) | 93.6% | 0 / 0 |
+| **Stock `v16` (`thinking=xhigh`)** *(prod)* | 436 req / 319,045 tok | **243.6 t/s** | **279.5 t/s** | 589.4 t/s | 51.1% (`dl=8.3`) | **96.8%** | **0 / 0** |
 | **Stock `v16` (`thinking=low`)** | 224 req / 63,872 tok | **325.5 t/s** *(+12.1%)* | **313.0 t/s** *(+16.0%)* | **633.5 t/s** | **58.7% (`dl=9.2`)** | 95.7% | **0 / 0** |
-| **Stock `v16` (`thinking=xhigh`)** | 436 req / 319,045 tok | **243.6 t/s** | **279.5 t/s** | 589.4 t/s | 51.1% (`dl=8.3`) | **96.8%** | **0 / 0** |
+| Unbound `v14` (`thinking=low`) | 167 req / 57,470 tok | 290.3 t/s | 269.9 t/s | 573.6 t/s | 51.4% (`dl=8.2`) | 93.6% | 0 / 0 |
 
 ---
 
@@ -74,10 +74,10 @@ All Basalt runs use `Mistral-5-Nano-Preview-MXFP4-MtpSTQ250.basalt` (51.4 GiB lo
 
 | Engine, Pack & Flags | `pp16384` | `pp32768` | `pp65536` | `tg conv` | `tg prose` | `tg struct` |
 |---|---:|---:|---:|---:|---:|---:|
-| `nano-opt19` prod baseline *(avg of 3 runs: `mr=2, s=4, r=256`)* | 4,209 t/s | 6,451 t/s | 5,396 t/s | 100.1 t/s | 113.6 t/s | 354.9 t/s |
-| `nano-opt21` code-only *(identical flags: `mr=2, s=4, r=256`)* | 4,289 t/s | **6,505 t/s** | 5,445 t/s | 106.2 t/s *(+6.1%)* | 119.7 t/s *(+5.4%)* | 383.2 t/s *(+8.0%)* |
-| `nano-opt21` 2-slot tuned (`mr=2, s=6, r=128`) | **4,301 t/s** | 6,499 t/s | 5,447 t/s | **108.7 t/s** *(+8.6%)* | **120.3 t/s** *(+5.9%)* | 389.8 t/s *(+9.8%)* |
 | **`nano-opt21` deployed (`mr=1, s=6, r=128`)** *(prod)* | 4,297 t/s | 6,134 t/s | **6,065 t/s** *(+12.4%)* | 107.9 t/s *(+7.8%)* | 119.0 t/s *(+4.8%)* | **443.6 t/s** *(+25.0%)* |
+| `nano-opt21` 2-slot tuned (`mr=2, s=6, r=128`) | **4,301 t/s** | 6,499 t/s | 5,447 t/s | **108.7 t/s** *(+8.6%)* | **120.3 t/s** *(+5.9%)* | 389.8 t/s *(+9.8%)* |
+| `nano-opt21` code-only *(identical flags: `mr=2, s=4, r=256`)* | 4,289 t/s | **6,505 t/s** | 5,445 t/s | 106.2 t/s *(+6.1%)* | 119.7 t/s *(+5.4%)* | 383.2 t/s *(+8.0%)* |
+| `nano-opt19` prod baseline *(avg of 3 runs: `mr=2, s=4, r=256`)* | 4,209 t/s | 6,451 t/s | 5,396 t/s | 100.1 t/s | 113.6 t/s | 354.9 t/s |
 | *Ref: Nest-LLM `Zipf3-v2 27.5 GiB` (`s=6, r=192`)* | *2,662 t/s* | *2,746 t/s* | *2,726 t/s* | *119.1 t/s* | *122.3 t/s* | *391.0 t/s* |
 | *Ref: Nest-LLM Stock `EXL3 3.12 bpw` (`NVFP3=all, s=6, r=192`)* | *2,185 t/s* | *2,182 t/s* | *2,170 t/s* | *137.8 t/s* | *135.1 t/s* | *443.0 t/s* |
 
