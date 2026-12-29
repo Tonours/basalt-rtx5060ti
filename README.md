@@ -188,6 +188,25 @@ Pack: `Mistral-5-Nano-Preview-MXFP4-MtpSTQ250.basalt` (`51.4 GiB`, `fp8` KV `262
 
 ---
 
+## vs Basalt Community (395 Official Runs)
+
+Compared against all official submissions in upstream [`docs/community/runs/`](docs/community/runs/) (`v0.12.0`):
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/community-rtx5060ti-dark.svg">
+    <img src="assets/community-rtx5060ti-light.svg" alt="This fork vs Basalt v0.12.0 community benchmarks across 395 official runs" width="100%">
+  </picture>
+</p>
+
+- **Qwen4-35B-A3B (`qwen4-opt10`)**: **#1 / 40** across all 5 metrics among single RTX 5060 Ti runs (`+11%` `pp16K`, `+13.6%` `pp64K`, `+8.5%` `conv`, `+7.8%` `prose`, `+66%` `struct` vs the fastest community 5060 Ti), faster than dual 2x RTX 5060 Ti in prefill and `struct`, and **#11 / 132** across all 16 GB desktop GPUs in `struct`.
+- **Muse Glimmer 1.5 30B (`glimmer-opt-v18`)**: **#1 / 11** across all 16 GB desktop GPUs (`5060 Ti` / `5070 Ti` / `5080`) in prefill (**+36% faster than the top RTX 5080** thanks to the W4A4 FP4 STQ prompt path), and **#2 / 11** in `struct` (`709.2 t/s`). In `conv`/`prose`, 5070 Ti and 5080 stay ahead due to 2x wider GDDR7 bandwidth.
+- **Mistral 5 Nano 95B (`nano-opt23`)**: **#1 / 9** single RTX 5060 Ti in `pp64K` (**+12.1%** via single-pass `kPassChunks=4`), and **#1 on PCIe 4.0 / DDR4**. The only two faster 5060 Ti rigs in `pp16K` and decode run PCIe 5.0 x8 (28.8 GB/s) + DDR5 (`Ryzen 9 9900X` and `Core Ultra 9 285K`), roughly 2x our B550 PCIe 4.0 / DDR4 bandwidth.
+
+> **Apples-to-apples note**: Official `basalt-bench --community` rows use the stock upstream engine and `kv=int8` preset (and upstream MXFP8 STQ for Glimmer). This fork combines `kv=nvfp4`, W4A4 STQ prefill, 0-spill patches, and `kPassChunks=4`, so fork numbers stay in this repo rather than being submitted as stock community PRs.
+
+---
+
 ## What Worked vs What Broke
 
 **Keep these:**
