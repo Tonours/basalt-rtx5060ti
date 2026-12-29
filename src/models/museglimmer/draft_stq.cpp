@@ -28,7 +28,7 @@ struct Pass {
 }  // namespace
 
 void stq_block_layers(const DraftWeights& w, const Geometry& g, const DraftScratch& d, const StqDecodeScratch& sc,
-                      const spec::dflash2::Seg* segs, int S, const int* r0, int R, cudaStream_t s) {
+                      const int32_t* bpos, const spec::dflash2::Seg* segs, int S, const int* r0, int R, cudaStream_t s) {
     const DraftGeometry& dg = w.g;
     const int64_t E = g.n_embd, groups = E / dg.conv_group, ld = 4 * groups;
     const Pass p{sc, std::max(R, kRows), s};
@@ -58,7 +58,7 @@ void stq_block_layers(const DraftWeights& w, const Geometry& g, const DraftScrat
         pre_conv(p.run(L.stq_conv_a), L.base_a, L.attn_norm, {&L.stq_qkv});
         DraftHeads h;
         h.y = p.run(L.stq_qkv), h.q_norm = L.q_norm, h.k_norm = L.k_norm, h.eps = dg.eps;
-        h.rope = spec::dflash2::block_rope(dg.hd, dg.rope_base), h.pos = d.bpos, h.n_head = dg.n_head, h.n_kv = dg.n_kv, h.q_out = d.bqo;
+        h.rope = spec::dflash2::block_rope(dg.hd, dg.rope_base), h.pos = bpos, h.n_head = dg.n_head, h.n_kv = dg.n_kv, h.q_out = d.bqo;
         kernels::GqaWindowSeg gs[kernels::kWindowSegsMax];
         for (int k = 0; k < S; ++k) {
             rings.k[k] = segs[k].dk[l], rings.v[k] = segs[k].dv[l];

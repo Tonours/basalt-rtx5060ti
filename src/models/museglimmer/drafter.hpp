@@ -19,6 +19,8 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/museglimmer/draft_glue.hpp"
+#include "basalt/models/museglimmer/draft_head.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
 
@@ -26,16 +28,18 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::museglimmer {
 
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
-    StqMat stq_q, stq_k, stq_v, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when STQ_PAIR1
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
-    StqMat stq_conv_a, stq_conv_f;                       ///< non-null blob when STQ_PAIR1
+    /// The matrices the pack holds as STQ (a non-null blob, the one above unset); qkv: the rows of q, then k's, then v's.
+    StqMat stq_qkv, stq_o, stq_gate, stq_up, stq_down, stq_conv_a, stq_conv_f;
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
 };
@@ -43,22 +47,34 @@ struct DraftLayer {
 struct DraftWeights {
     DraftGeometry g;
     Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E]
-    StqMat stq_fc[kTaps];                                 ///< non-null blob when STQ_PAIR1
+    StqMat stq_fc[kTaps];                                 ///< the same where the pack holds it as STQ
     const float *hidden_norm = nullptr, *norm = nullptr;
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
-    StqMat stq_sel_h;                                     ///< non-null blob when STQ_PAIR1
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
+    DraftHead head;                                       ///< the factor of the model's head over a block's rows, if the pack holds it
     std::vector<DraftLayer> layers;
     uint64_t bytes = 0;
-    bool has_stq = false;
-    bool has_nvfp4 = false;
 };
 
-/// Keep a full target window past the visible context so rejected lookup rows cannot overwrite live keys.
-inline int64_t draft_ring_cells(const DraftGeometry& d) { return (int64_t) d.window + kBatchRows; }
 /// One session's rings, in bytes (fp16 keys and values of every drafter layer).
 inline uint64_t draft_ring_bytes(const DraftGeometry& d) {
     return (uint64_t) d.layers * 2 * draft_ring_cells(d) * d.n_kv * d.hd * 2;
+}
+
+/// The widest input and the widest output of a window's STQ products: the model's and, with `drafter`, its drafter's; the inputs
+/// of a fused context, one a layer, stand side by side.
+struct StqWidths {
+    int64_t in = 0, out = 0;
+};
+inline StqWidths stq_widths(const Geometry& g, bool drafter) {
+    const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    StqWidths w{std::max<int64_t>(2 * std::max(E, qd), g.n_ff), std::max<int64_t>(g.n_ff, 2 * qd + 2 * kd)};
+    const DraftGeometry& d = g.draft;
+    if (!drafter || d.layers == 0) return w;
+    const int64_t dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
+    w.in = std::max<int64_t>({w.in, dq, d.n_ff, d.stq ? d.layers * E : E});
+    w.out = std::max<int64_t>({w.out, E, dq + 2 * dk, d.n_ff, 4 * E / d.conv_group});
+    return w;
 }
 
 /// The drafter's scratch beside a forward's (Shared's, R rows): the taps' sum and a block's buffers.
@@ -68,18 +84,23 @@ struct DraftScratch {
     void* dact = nullptr;        ///< bf16 rows [R][E] of a tap, then of the context's normed rows
     float *dk = nullptr, *dv = nullptr;   ///< [R][n_kv hd] the context's keys and values before their prep
     int32_t* cpos = nullptr;     ///< [R][3] the context rows' positions
+    float* ss = nullptr;         ///< [max(R,B)][E / 128] sums of squares of the context's rows or a block's (draft_glue.hpp)
     // a block (kRows rows)
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
+    float* mask = nullptr;       ///< [E] the mask token's embedding row, what a block's rows after its anchor start from
     void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
+    float* z = nullptr;                      ///< [lp_rows][kDraftHeadBasisRows] the rows' coordinates in the head's factor
+    void* head_scr = nullptr;                ///< scratch of the head's screen or factor
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
     int64_t att_cells = 0;
+    int lp_rows = 0;
 };
 
 /// A session's drafter: its rings, what they hold, and its last block's drafts.
-constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::DraftTree)
+constexpr int kTreeNodes = kRows;   ///< a draft tree's nodes at most (kernels::DraftTree)
 /// The tree's edge scores are the selector's terms over this temperature: its stated chances run high (an edge stated 0.6
 /// is kept about a third of the time), so the softer scores spend the tree's nodes on alternatives near the root more and
 /// on long paths less, which keeps more tokens a window. Only which drafts are verified changes.
@@ -162,18 +183,27 @@ inline spec::dflash2::Shape draft_shape(const Geometry& g) {
     return sh;
 }
 
-// The drafter's products on the window gemm (spec/dflash2_block.hpp's Ops): NVFP4 projections as released and BF16
-// convolution projections, or opt-in STQ_PAIR1 projections through the shared dense STQ decode kernels.
+/// Rows r0 .. r0 + n - 1 of an STQ matrix (multiples of 128).
+inline StqDenseMat rows_of(StqDenseMat m, int64_t r0, int64_t n) {
+    m.trellis += r0 * m.K * m.rate_n / 128, m.svh += r0, m.rows = n;
+    return m;
+}
+/// The k and v rows of a layer's stacked q, k and v.
+inline StqDenseMat kv_of(const DraftLayer& L, const DraftGeometry& d) {
+    return rows_of(dense_of(L.stq_qkv), (int64_t) d.n_head * d.hd, 2 * (int64_t) d.n_kv * d.hd);
+}
+
+// The drafter's products against bf16 rows (spec/dflash2_block.hpp's Ops): the NVFP4 projections as released and the
+// convolutions' BF16 kernel projections on the window gemm, an STQ matrix on its own kernels.
 struct DraftOps {
     const DraftWeights& w;
     const Geometry& g;
     void* abuf;                 // the products' bf16 rows
     float* xn;                  // the normed fp32 rows (the convolutions read them)
     const kernels::wgemm::Workspace& ws;
+    const StqDecodeScratch& stq;
     cudaStream_t s;
     void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
-    const StqDecodeScratch* stq = nullptr;   // dense STQ decode scratch (when the drafter holds STQ_PAIR1 tensors)
-    const void* mlp_in = nullptr;            // deferred BF16 input for fused stq_dense_mlp (swiglu -> prod(Down))
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -195,56 +225,44 @@ struct DraftOps {
     }
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
+    // m's outputs in parts of n[i] each, one after the other
+    void parts(const StqDenseMat& m, const void* a, std::initializer_list<std::pair<float*, int64_t>> to, int R) {
+        stq_dense_gemm(m, a, true, nullptr, 0, R, stq, s);
+        int64_t off = 0;
+        for (const auto& [y, n] : to) {
+            stq_turn(stq_inner(m, R, stq), off, n, y, n, R, false, s);
+            off += n;
+        }
+    }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        const StqMat& q = k == spec::dflash2::Kind::ConvA   ? L.stq_conv_a
+                          : k == spec::dflash2::Kind::ConvF ? L.stq_conv_f
+                          : k == spec::dflash2::Kind::O     ? L.stq_o
+                                                            : L.stq_down;
+        if (q.blob) {
+            stq_dense_gemm(dense_of(q), a, true, y, q.rows, R, stq, s);
+            return;
+        }
+        kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
-            const StqMat& sm = k == spec::dflash2::Kind::ConvA ? L.stq_conv_a : L.stq_conv_f;
             const int64_t dyn = ld_dyn();
-            if (sm.blob) {
-                stq_dense_gemm(dense_of(sm), a, true, y, dyn, R, *stq, s);
-                return;
-            }
-            kernels::wgemm::Call c;
             c.fmt = kernels::wgemm::Format::Bf16;
             c.K = g.n_embd;
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
-            run(c, a, R);
-            return;
+        } else {
+            const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
+            c.fmt = kernels::wgemm::Format::Nvfp4;
+            c.K = m.K;
+            c.m[0] = mat(m, y, m.rows);
         }
-        if (k == spec::dflash2::Kind::Down && mlp_in && L.stq_gate.blob && L.stq_up.blob && L.stq_down.blob) {
-            const void* x_in = mlp_in;
-            mlp_in = nullptr;
-            stq_dense_mlp(dense_of(L.stq_gate), dense_of(L.stq_up), dense_of(L.stq_down), x_in, true, y, L.stq_down.rows, R,
-                          *stq, s);
-            return;
-        }
-        const StqMat& sm = k == spec::dflash2::Kind::O ? L.stq_o : L.stq_down;
-        if (sm.blob) {
-            stq_dense_gemm(dense_of(sm), a, true, y, sm.rows, R, *stq, s);
-            return;
-        }
-        const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
-        kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
-        c.K = m.K;
-        c.m[0] = mat(m, y, m.rows);
         run(c, a, R);
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
-        if (L.stq_q.blob || L.stq_k.blob || L.stq_v.blob) {
-            kernels::wgemm::Call c;
-            c.fmt = kernels::wgemm::Format::Nvfp4;
-            c.K = g.n_embd;
-            c.n = 0;
-            const auto add_or_stq = [&](const Mat& nv, const StqMat& sm, float* out) {
-                if (sm.blob) stq_dense_gemm(dense_of(sm), a, true, out, sm.rows, R, *stq, s);
-                else c.m[c.n++] = mat(nv, out, nv.rows);
-            };
-            add_or_stq(L.q, L.stq_q, q);
-            add_or_stq(L.k, L.stq_k, k);
-            add_or_stq(L.v, L.stq_v, v);
-            if (c.n > 0) run(c, a, R);
+        const int64_t qd = (int64_t) w.g.n_head * w.g.hd, kd = (int64_t) w.g.n_kv * w.g.hd;
+        if (L.stq_qkv.blob) {
+            parts(dense_of(L.stq_qkv), a, {{q, qd}, {k, kd}, {v, kd}}, R);
             return;
         }
         kernels::wgemm::Call c;
@@ -258,13 +276,8 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
-        if (L.stq_gate.blob && L.stq_up.blob) {
-            if (L.stq_down.blob) {
-                mlp_in = a;   // defer to prod(Kind::Down) so stq_dense_mlp fuses SwiGLU with down's input Hadamard in FP32
-                return;
-            }
-            stq_dense_swiglu(dense_of(L.stq_gate), dense_of(L.stq_up), a, true, static_cast<uint16_t*>(hbuf), nullptr, R,
-                             *stq, s);
+        if (L.stq_gate.blob) {
+            stq_dense_swiglu(dense_of(L.stq_gate), dense_of(L.stq_up), a, true, static_cast<uint16_t*>(hbuf), nullptr, R, stq, s);
             return;
         }
         kernels::wgemm::Call c;
@@ -279,16 +292,9 @@ struct DraftOps {
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
-        if (L.stq_k.blob || L.stq_v.blob) {
-            kernels::wgemm::Call c;
-            c.fmt = kernels::wgemm::Format::Nvfp4;
-            c.K = g.n_embd;
-            c.n = 0;
-            if (L.stq_k.blob) stq_dense_gemm(dense_of(L.stq_k), a, true, k, L.stq_k.rows, n, *stq, s);
-            else c.m[c.n++] = mat(L.k, k, L.k.rows);
-            if (L.stq_v.blob) stq_dense_gemm(dense_of(L.stq_v), a, true, v, L.stq_v.rows, n, *stq, s);
-            else c.m[c.n++] = mat(L.v, v, L.v.rows);
-            if (c.n > 0) run(c, a, n);
+        if (L.stq_qkv.blob) {
+            const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
+            parts(kv_of(L, w.g), a, {{k, kd}, {v, kd}}, n);
             return;
         }
         kernels::wgemm::Call c;
@@ -300,6 +306,15 @@ struct DraftOps {
         run(c, a, n);
     }
 };
+
+// draft_stq.cpp: an STQ drafter's steps, one kernel between two products.
+/// spec::dflash2::block_layers over the rows in d.x.
+void stq_block_layers(const DraftWeights& w, const Geometry& g, const DraftScratch& d, const StqDecodeScratch& sc,
+                      const int32_t* bpos, const spec::dflash2::Seg* segs, int S, const int* r0, int R, cudaStream_t s);
+/// The context of R rows (dacc: their projected taps, d.cpos their positions) into the rings of the sessions' segments: `to`
+/// has the segments' rows and first cells, ds[i] is segment i's.
+void stq_context_layers(const DraftWeights& w, const Geometry& g, const DraftScratch& d, const StqDecodeScratch& sc, const float* dacc,
+                        DraftRings to, const DraftState* const* ds, int R, cudaStream_t s);
 
 // rows' positions pos .. pos + n - 1 as [n][3] (every axis the same) in `h`
 inline void fill_positions(int32_t* h, int n, int64_t pos) {
@@ -359,16 +374,22 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a, 
     s.dact = a((size_t) R * E * 2);
     s.dk = f(R * kd), s.dv = f(R * kd);
     s.cpos = i(R * 3);
+    s.ss = f(std::max(R, B) * (E / 128));
     if (!B) return;   // side prefill only commits context rows
     s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);
+    s.mask = f(E);
     s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);
     s.att_cells = draft_ring_cells(d);
     s.battn = battn ? battn : f(draft_attn_floats(d, B));
     s.act = a((size_t) B * std::max(E, qd) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
     s.sel = f(B * d.rank);
-    s.lp = f(kRows * kernels::kLogprobStride);
+    const int64_t lp_rows = std::max<int64_t>(kRows, B);
+    s.lp_rows = (int) lp_rows;
+    s.lp = f(lp_rows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
+    s.z = f(lp_rows * kDraftHeadBasisRows);
+    s.head_scr = a(std::max(nvfp4_head_screen_scratch_bytes(), draft_head_scratch_bytes(g.vocab_rows())));
     s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
     s.tok = i(B), s.bpos = i(B * 3);
 }

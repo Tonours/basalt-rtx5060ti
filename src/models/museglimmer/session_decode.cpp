@@ -2,7 +2,42 @@
 // calls on a window's rows.
 #include "models/museglimmer/session_internal.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::museglimmer {
+
+namespace {
+
+bool verify_head_screen_disabled() {
+    static const bool off = std::getenv("BASALT_NO_VERIFY_HEAD_SCREEN") != nullptr;
+    return off;
+}
+
+struct VerifyHeadMode {
+    bool screen = false;
+    bool greedy = false;
+};
+
+VerifyHeadMode verify_head_mode(const model::DecodeRequest& r, bool want, bool want_logits, const float* session_bias) {
+    if (!want || want_logits || session_bias != nullptr || verify_head_screen_disabled()) return {};
+    const bool no_modifiers =
+        r.sampling == nullptr ||
+        (r.sampling->logit_bias == nullptr && r.sampling->allow_mask == nullptr && r.sampling->top_ids == nullptr &&
+         (r.sampling->penalty_last_n == 0 ||
+          (r.sampling->penalty_repeat == 1.0f && r.sampling->penalty_freq == 0.0f &&
+           r.sampling->penalty_present == 0.0f)));
+    if (!no_modifiers) return {};
+    const bool greedy =
+        (r.history == nullptr || r.history_len == 0) &&
+        (r.sampling == nullptr ||
+         ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f));
+    if (greedy) return {true, true};
+    if (r.sampling != nullptr && r.sampling->top_k > 0 && r.sampling->top_k <= bk::kSamplerNarrowMax)
+        return {true, false};
+    return {};
+}
+
+}  // namespace
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
@@ -21,26 +56,40 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
         const int64_t left = std::min<int64_t>(r.output_remaining, m_.context() - r.pos);
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, left > t0 ? left - t0 : 0))
+        const VerifyHeadMode vh = verify_head_mode(r, want, last && r.logits != nullptr, draws_.bias());
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, left > t0 ? left - t0 : 0, vh.screen, vh.greedy))
             return {model::Status::Error, "museglimmer: " + err};
-        draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
-        cells_valid_ = r.pos + t0 + n;
+        if (ds_) upload_positions(ds_->cpos_h, x_->draft.cpos, n, r.pos + t0, stream_);
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
-        if (!want) continue;
         err.clear();
-        const int32_t* p = draw(r, t0, head, err, stream_);
-        if (!p) return {model::Status::Error, model::pick_failure_message("museglimmer", nullptr, err)};
-        if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess)
+        const int32_t* p = want ? draw(r, t0, head, err, stream_, nullptr, !head_exact_ && vh.greedy) : nullptr;
+        if (want && !p) return {model::Status::Error, model::pick_failure_message("museglimmer", nullptr, err)};
+        if (want && cudaEventRecord(copied_, stream_) != cudaSuccess)
+            return {model::Status::Error, model::pick_failure_message("museglimmer", "event record", err)};
+        if (!commit_behind(n, r.pos + t0, err)) return {model::Status::Error, "museglimmer: " + err};
+        cells_valid_ = r.pos + t0 + n;
+        if (!want) {
+            if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess)
+                return {model::Status::Error, model::pick_failure_message("museglimmer", "host sync", {}, cudaGetErrorString(se))};
+            continue;
+        }
+        if (const cudaError_t se = core::window_sync::host_sync(copied_); se != cudaSuccess)
             return {model::Status::Error, model::pick_failure_message("museglimmer", "host sync", {}, cudaGetErrorString(se))};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
-        if (last && r.logits &&
-            core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
-            return {model::Status::Error, "museglimmer: copying the logits failed"};
+        if (last && r.logits)
+            if (model::Result c = copy_logits(head - 1, r.logits); !c.ok()) return c;
     }
-    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the window failed"};
     return {};
+}
+
+// The drafter's commit of a solo window's n rows at pos (their positions in the scratch's cpos), behind its picks: the call
+// returns while it runs, and the drafter's next block or whatever takes the scratch waits for it on the card.
+bool Session::commit_behind(int n, int64_t pos, std::string& err) {
+    if (!ds_) return true;
+    draft_commit(x_->draft.dacc, n, pos, stream_, true);
+    return leave(err);
 }
 
 // A solo window over the drafter's tree: the request's drafts are the tree's first nodes (draft_end; best-first, so a
@@ -57,7 +106,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    if (view_ || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+    if (view_ || !trees() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
         return false;
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
@@ -69,11 +118,9 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     const int32_t* tok = tr.tokens;
     const int32_t* par = tr.parent;
     const int32_t* dep = tr.depth;
-    const int E = g_.n_embd;
-    const int64_t V = g_.n_vocab;
     int32_t pos[kTreeNodes];
     int32_t* tab = tree_h_;
-    int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
+    int32_t* depth = tree_h_ + (size_t) kTreeNodes * kTreeSlots;
     for (int t = 0; t < N; ++t) {
         depth[t] = dep[t];
         pos[t] = (int32_t) (r.pos + dep[t]);
@@ -83,79 +130,59 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     }
     std::string err;
     cells_valid_ = std::min(cells_valid_, r.pos);
-    if (!forward(tok, N, r.pos, N, err, pos, true)) {
+    const VerifyHeadMode vh = verify_head_mode(r, true, r.logits != nullptr, draws_.bias());
+    if (!forward(tok, N, r.pos, N, err, pos, true, 0, vh.screen, vh.greedy)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
     }
-    head_rows_ = N;
     err.clear();
-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
+    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kTreeNodes * kTreeSlots, !head_exact_ && vh.greedy);
     if (!p) {
         res = {model::Status::Error, model::pick_failure_message("museglimmer", "tree", err)};
         return true;
     }
-    if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess) {
-        res = {model::Status::Error, model::pick_failure_message("museglimmer", "tree host sync", {}, cudaGetErrorString(se))};
+    if (const cudaError_t ce = cudaEventRecord(copied_, stream_); ce != cudaSuccess) {
+        res = {model::Status::Error, model::pick_failure_message("museglimmer", "tree event record", {}, cudaGetErrorString(ce))};
         return true;
     }
-    // the kept path: path[k] the node at depth k, out[k] the pick after it
     TreeCompact tc;
-    int32_t out[kTreeNodes];
-    int L = 0;
-    for (int cur = 0;;) {
-        tc.path[L] = cur;
-        out[L++] = p[cur];
-        int next = -1;
-        for (int c = cur + 1; c < N && next < 0; ++c)
-            if (par[c] == cur && tok[c] == p[cur]) next = c;
-        if (next < 0) break;
-        cur = next;
+    tc.n = g_.n_layers;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        tc.c[l] = caches_[(size_t) l];
+        tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
     }
-    tc.len = L;
-    hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
-    if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
-        tc.w0 = r.pos;
-        // each card moves its own layers' cells, on its own stream: the main card's on the session's, a later card's
-        // ([split]) after its window's graph, and done before the call returns, so the later cards are idle between the
-        // windows as they are after a path window (kv_back, a prompt chunk and the next window count on it)
-        for (int card = 0; card < m_.cut().cards(); ++card) {
-            const core::OnDevice on(m_.device_of(card));
-            tc.n = 0;
-            for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l, ++tc.n) {
-                tc.c[tc.n] = caches_[(size_t) l];
-                tc.cell_bytes[tc.n] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
-            }
-            tree_compact(tc, card == 0 ? stream_ : sh_->split->cards[(size_t) card].stream);
-        }
-        if (m_.cut().split() && !split_sync()) {
-            res = {model::Status::Error, "museglimmer: a card's stream failed"};
-            return true;
-        }
-        float* dacc = x_->draft.dacc;
-        for (int k = 1; k < L; ++k)
-            if (tc.path[k] != k) {
-                cudaMemcpyAsync(dacc + (size_t) k * E, dacc + (size_t) tc.path[k] * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-                cudaMemcpyAsync(logits_ + (size_t) k * V, logits_ + (size_t) tc.path[k] * V, (size_t) V * 4, cudaMemcpyDeviceToDevice,
-                                stream_);
-            }
-    }
-    draft_commit(x_->draft.dacc, L, r.pos, stream_);
-    cells_valid_ = r.pos + L;
-    std::copy(out, out + L, r.row_tokens);
-    *r.tree_accepted = L - 1;
-    if (r.next_token) *r.next_token = out[L - 1];
-    if (r.logits && core::device_copy(r.logits, logits_ + (size_t) (L - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        res = {model::Status::Error, "museglimmer: copying the logits failed"};
+    tc.w0 = r.pos, tc.picks = pick_, tc.nodes = N;
+    std::copy(tok, tok + N, tc.tokens);
+    std::copy(par, par + N, tc.parents);
+    tc.rows = x_->draft.dacc, tc.row_bytes = (int64_t) g_.n_embd * 4, tc.pos = x_->draft.cpos;
+    tree_compact(tc, stream_);
+    if (!commit_behind(N, r.pos, err)) {
+        res = {model::Status::Error, "museglimmer: " + err};
         return true;
     }
-    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) res = {model::Status::Error, "museglimmer: the window failed"};
-    else res = {};
+    if (core::window_sync::host_sync(copied_) != cudaSuccess) {
+        res = {model::Status::Error, "museglimmer: the pick failed"};
+        return true;
+    }
+    const int L = tree_path(p, tok, par, N, kept_);
+    tree_head_ = true;
+    head_rows_ = L;
+    ds_->end = r.pos + L;   // the rows past the path are no context
+    cells_valid_ = r.pos + L;
+    hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    for (int k = 0; k < L; ++k) {
+        hist_.push_back(tok[kept_[k]]);
+        r.row_tokens[k] = p[kept_[k]];
+    }
+    *r.tree_accepted = L - 1;
+    if (r.next_token) *r.next_token = r.row_tokens[L - 1];
+    res = r.logits ? copy_logits(L - 1, r.logits) : model::Result{};
     return true;
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     keep_before(0);
+    if (!claim(err)) return false;
     if (stale_) {
         err = stale().message;
         return false;
@@ -307,6 +334,8 @@ void Session::batch_take(const model::BatchView& v, int i) {
         else note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
     }
     head_rows_ = h;
+    head_exact_ = true;
+    tree_head_ = false;
     if (h == 0) return;
     cudaMemcpyAsync(logits_, blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -378,8 +407,9 @@ model::Result Session::set_logit_bias(const float* bias) {
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
+    if (!ensure_exact_logits(e)) return {model::Status::Error, "museglimmer: " + e};
     int32_t t = 0;
-    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
+    if (!draws_.redraw(head_rows(), tree_head_ ? kept_[row] : row, sampling_, allow_mask, bias, false, pick_, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
     token = t;
     return {};
@@ -387,6 +417,14 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
+    if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "museglimmer: " + e};
+    if (tree_head_) {
+        for (int k = 1; k < head_rows_; ++k)
+            if (kept_[k] != k)
+                cudaMemcpyAsync(logits_ + (size_t) k * g_.n_vocab, logits_ + (size_t) kept_[k] * g_.n_vocab,
+                                (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToDevice, stream_);
+        tree_head_ = false;
+    }
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "museglimmer: the log probabilities failed"};
@@ -419,7 +457,10 @@ model::Result Session::set_low_memory(bool, int64_t&) {
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
-    if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "museglimmer: " + e};
+    const size_t at = (size_t) (tree_head_ ? kept_[row] : row);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess ||
+        core::device_copy(out, logits_ + at * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "museglimmer: copying the logits failed"};
     return {};
 }

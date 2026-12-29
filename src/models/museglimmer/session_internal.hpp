@@ -84,6 +84,7 @@ struct Shared {
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
+    void* head_scr = nullptr;                                            // scratch of the screened head
     float* blog = nullptr;                                               // a batch's logits [R][V]
     bool batch_draw_sampled = false;                                     // batch_draw_together selected sample_rows_sorted
     bk::SamplerParams batch_row_p[kBatchRows];                           // per-row params for batch_draw_all
@@ -315,13 +316,20 @@ private:
     bool touched(int l, At at) const { return adapted_ && m_.adapters()->touches(place_of(l, at)); }
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
-                 bool tree = false, int64_t remaining = 0);
+                 bool tree = false, int64_t remaining = 0, bool vhead = false, bool vhead_greedy = false);
     bool check(std::string& err);
+    /// Synchronizes access to the shared scratch on `stream_` (waits for `draft_done` / records `draft_done`).
+    bool claim(std::string& err);
+    bool leave(std::string& err);
+    bool commit_behind(int n, int64_t pos, std::string& err);
+    bool ensure_exact_logits(std::string& err);
+    bool trees() const { return !m_.cut().split(); }
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
-    void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0);
+    void body(int rows, int head, float* logits, bool tree = false, int64_t dma_prefix = 0,
+              bool vhead = false, bool vhead_greedy = false);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree = false, int64_t dma_prefix = 0,
@@ -337,13 +345,13 @@ private:
     bool alone() const { return m_.sessions() == 1; }
     // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
-                        const int32_t* offsets = nullptr);
+                        const int32_t* offsets = nullptr, bool pre_picked = false);
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
-    void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
+    void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s, bool placed = false);
     void draft_reset(int64_t pos);
     // A lone session's drafter passes replay from CUDA graphs: no other session's stream runs on the scratch they keep. A split's
     // passes are launched direct (its head's rows may lie in a plane of the prompt path).
-    bool graphs_drafts() const { return alone() && !m_.cut().split(); }
+    bool graphs_drafts() const { return !m_.cut().split(); }
     // drafter.cpp: a pass of `rows` rows (`n` through the head) on the scratch `d` from `gr`; `body` launches it, its position
     // read on the card
     void run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body);
@@ -375,8 +383,8 @@ private:
     void draft_solo(int32_t anchor, int64_t pos, int B);
     void draft_layers(const int32_t* tok, const int32_t* bpos, const spec::dflash2::Seg* seg, int S, const int* r0, int R,
                       cudaStream_t s);
-    void draft_head(const void* packed, int rows, cudaStream_t s);
-    void draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s);
+    bool draft_head(const void* packed, int rows, cudaStream_t s);
+    void draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, bool have_lp, cudaStream_t s);
     // batch_draft.cpp: a batch window's rows (their tap sums in the main scratch) into each segment's session's rings
     void batch_commit(const model::BatchView& v, float* dacc = nullptr, void* dact = nullptr, float* dk = nullptr,
                       float* dv = nullptr, int32_t* cpos = nullptr, const int32_t* io = nullptr,
@@ -401,7 +409,13 @@ private:
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
+    HeadCandidates cand_;
+    uint16_t* vhead_x_ = nullptr;
+    bool head_exact_ = true;
+    bool tree_head_ = false;
+    int32_t kept_[kTreeNodes] = {};
     cudaEvent_t stage_ev_[kStage] = {};
+    cudaEvent_t copied_ = nullptr;
     cudaEvent_t pipe_ev_ = nullptr;
     int pipe_chain_ = 0;
     bool pipe_active_ = false;

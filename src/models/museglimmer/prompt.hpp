@@ -9,8 +9,8 @@
 // MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
 #pragma once
 
-#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
 #include <cuda_runtime.h>
@@ -23,8 +23,6 @@
 #include <vector>
 
 namespace basalt::models::museglimmer {
-
-using basalt::kernels::StqPromptScratch;
 
 class MuseGlimmerModel;
 struct Geometry;
@@ -101,6 +99,8 @@ public:
     void* stage_k() const { return base_ ? tmp_ : nullptr; }
     void* stage_v() const { return base_ ? mlp_ : nullptr; }
     size_t stage_bytes() const { return stage_bytes_; }
+    /// The rows a chunk from pos0 takes of a read that ends at `end`: at most kChunk, all on one side of coded_end_.
+    int chunk_rows(int64_t pos0, int64_t end) const;
     /// Synchronize and release the lazy host-VMM raw prefix prefetch buffers.
     void free_kv_prefetch();
 
@@ -113,14 +113,15 @@ private:
     void project_tap(int j, int rows, float* sum, cudaStream_t st, const float* x_f32 = nullptr);
     void* saved_tap(int j) const;
     size_t stage_bytes_ = 0;
+    int64_t coded_end_ = 0;            // a global layer's NVFP4 cache is attended as stored up to here, through fp16 past it
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
                 size_t min_stage_bytes = 0, bool split = false, bool has_stq_drafter = false, bool drafter_blas = true);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
-    /// [drafter] y [rows][ld] = act ([rows][w.K], bf16 when x_bf16 else fp32) times w (STQ_PAIR1) using prompt STQ scratch.
-    void stq_product(const StqMat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st, bool x_bf16 = true);
+    /// The same for an STQ matrix, after a layer's end or a chunk's: the next layer's input stays as it is.
+    void product(const StqDenseMat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;

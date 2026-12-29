@@ -24,6 +24,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <cublas_v2.h>
 
@@ -63,6 +64,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     const size_t min_floats = (min_stage_bytes + sizeof(float) - 1) / sizeof(float);
     const size_t plane = std::max({C * E, ((size_t) stage_cells * kd + 1) / 2, min_floats});
     stage_bytes_ = plane * sizeof(float);
+    coded_end_ = (int64_t) (stage_bytes_ / prompt_value_bytes(g.chunk, g.hd)) * g.chunk;
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
     // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
@@ -103,19 +105,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.spare = reinterpret_cast<uint8_t*>(mlp_), stq_.spare_bytes = plane * sizeof(float);   // written after the attention
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
             stq_.inv_down = c.take<float>(C * (F / 128));
-            // The MLP's output is written after its last gate and up strip, and nothing before the MLP is left in it.
-            const size_t strips = 2u * C * (size_t) StqPromptScratch::kStripRows;
-            stq_.u_gu = strips <= plane ? mlp_ : c.take<float>(strips);
-        } else if (!has_stq && hi_in_one <= qp_bytes) {
-            // Drafter-only STQ prompt calls (fc, k, v) run single-matrix stq_prompt_gemm after attention (qp_+qg_+att_ all dead).
-            stq_ = StqPromptScratch{};
-            stq_.max_rows = (int) C;
-            stq_.max_e = max_e;
-            stq_.max_f = max_e;
-            stq_.hi_in = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at) : nullptr;
-            stq_.attn_pool_bytes = attn_pool_bytes;
-            stq_.mlp_pool_bytes = attn_pool_bytes;
-            stq_.inv_in = c.take<float>(C * (size_t) (max_e / 128));
+            // Keep u_gu separate from mlp_ (stq_.spare): fused STQ prefill holds the attention output in spare across MLP.
+            stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
         } else {
             uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
             stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
@@ -125,17 +116,18 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first
-        // card has the next chunk's attention there then, and a later card keeps taps in wb_.
-        // STQ drafter prompt calls read dact_ while using stq_.hi_in at qp_at, so they keep dact_ outside qp_at.
-        Carve dead{c.base, qp_at};
-        Carve& d = !split && !need_stq_draft && Carve{nullptr, qp_at}.drafter_end(E, C) <= qp_at + attn_pool_bytes ? dead : c;
-        if (drafter_blas) {
+        if (!g.draft.stq) {
+            // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead on non-STQ
+            // single-card runs. On fused STQ runs qp_ already holds the next layer's prepped hi_in before taps run.
+            Carve dead{c.base, qp_at};
+            Carve& d = !split && !has_stq && Carve{nullptr, qp_at}.drafter_end(E, C) <= qp_at + attn_pool_bytes ? dead : c;
             wb_ = d.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
             blas_ws_ = d.take<uint8_t>(kBlasWorkspace);
+            dact_ = d.take<uint16_t>(C * E);
             zero_ = c.take<float>(1);
+        } else {
+            dact_ = c.take<uint16_t>(C * E);
         }
-        dact_ = d.take<uint16_t>(C * E);
         dacc_ = c.take<float>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
 }
@@ -197,19 +189,19 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    if (use_draft) {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        later_split_ = m.cut().split() && dev != m.device();
-        if (later_split_) {
-            bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
-            const core::OnDevice on(m.device());
-            ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
-            if (!ok) {
-                cudaGetLastError();
-                err = "cannot create the prompt path's tap events";
-                return false;
-            }
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const bool later = use_draft && m.cut().split() && dev != m.device();   // [split] a later card: its taps go to the main card's path
+    if (use_draft && !m.geo().draft.stq) {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+            err = "cannot open cuBLAS for the prompt path";
+            return false;
+        }
+        blas_ = h;
+        if (later) {   // its products take the main card's algorithms
+            main_bits_ = std::make_unique<MainCardBlas>();
+            if (!main_bits_->init(m.device(), err)) return false;
         }
         if (m.pack().drafter_blas) {
             cublasHandle_t h = nullptr;
@@ -224,6 +216,16 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
             }
             cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
             cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
+        }
+    }
+    if (later) {
+        bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
+        const core::OnDevice on(m.device());
+        ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            cudaGetLastError();
+            err = "cannot create the prompt path's tap events";
+            return false;
         }
     }
     return unpark(err);
@@ -369,6 +371,10 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
     forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false, adapter);
 }
 
+int PromptPath::chunk_rows(int64_t pos0, int64_t end) const {
+    return (int) std::min<int64_t>((pos0 < coded_end_ && coded_end_ < end ? coded_end_ : end) - pos0, m_->geo().chunk);
+}
+
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
                        int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics) {
     const MuseGlimmerModel& m = *m_;
@@ -408,13 +414,14 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
 }
 
-void PromptPath::stq_product(const StqMat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st, bool x_bf16) {
-    bk::PdlScope pdl(true, true);
-    StqPromptScratch lsc = stq_;
-    lsc.attn_pool_bytes = lsc.mlp_pool_bytes;   // qp_ + qg_ + att_ are all dead during tap / draft_commit
-    lsc.spare = nullptr;
-    lsc.spare_bytes = 0;
-    stq_prompt_gemm(dense_of(w), act, x_bf16, y, ld, rows, lsc, st);
+// In MXFP8 whatever the layers run: its rounding is small next to the weights' own, FP4's is not. The rows of the attention's
+// product (qg_, up to att_) are free between two layers; qp_ and tmp_ may hold the next one's input.
+void PromptPath::product(const StqDenseMat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+    StqPromptScratch sc = stq_;
+    sc.hi_in = reinterpret_cast<uint16_t*>(qg_);
+    sc.attn_pool_bytes = (size_t) (reinterpret_cast<uint8_t*>(att_) - reinterpret_cast<uint8_t*>(qg_));
+    sc.spare = nullptr, sc.spare_bytes = 0;
+    stq_prompt_gemm(w, act, true, y, ld, rows, sc, st, StqPromptMode::Mxfp8All);
 }
 
 // The base's products and scales, with gate, up and their SwiGLU in FP32 between them. The attention's rows (qp_, qg_ and att_, one
@@ -483,11 +490,26 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     // of a pipelined split so tmp_ can hold the previous chunk's tap sum throughout the next chunk.
     float* const out = l0 == 0 && m.has_drafter() && split_ahead(m.pack(), m.cut(), true) ? mlp_ : tmp_;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
+    const auto layer_fuses = [&](int l) -> bool {
+        if (mx8 || adapter >= 0) return false;
+        const LayerWeights& w = m.layer(l);
+        if (!w.stq_qgkv.blob || !w.stq_o.blob || !w.stq_gate.blob || !w.stq_up.blob || !w.stq_down.blob) return false;
+        return stq_prompt_fuses(dense_of(w.stq_qgkv), dense_of(w.stq_o), dense_of(w.stq_gate), dense_of(w.stq_up),
+                                dense_of(w.stq_down), rows, stq_);
+    };
     const auto attn_input = [&](int l) {
         if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
-    if (l0 == 0) attn_input(0);
+    bool prepped = false;
+    if (l0 == 0) {
+        if (layer_fuses(0)) {
+            stq_prompt_prep_in(dense_of(m.layer(0).stq_qgkv), x_, m.layer(0).attn_norm, g.rms_eps, rows, stq_, st);
+            prepped = true;
+        } else {
+            attn_input(0);
+        }
+    }
     // an 8-bit pack: the rows of this call as the one dense matrix of the block-scaled product, its plan written when
     // the rows change
     if (mx8 && rows != plan_rows_) {
@@ -590,19 +612,26 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
+        const bool fused = layer_fuses(l);
         if (mx8) {
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
             dense_or_run(w.qgkv, mxa_, qg_, QG);
-        } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
-        else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        } else if (prepped) {
+            stq_prompt_gemm_prepped(dense_of(w.stq_qgkv), reinterpret_cast<uint16_t*>(qg_), QG, rows, stq_, st);
+        } else if (w.stq_qgkv.blob) {
+            stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
+        } else {
+            fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        }
+        const bool bf16 = std::exchange(prepped, false);   // the prepped product's outputs are BF16
+        const auto outputs = [&](int64_t from) { return bf16 ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(qg_) + from) : qg_ + from; };
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
             stq_rms_norm_f32(x_, w.attn_norm, g.rms_eps, rows, E, tmp_, st);
             adapt(l, {{At::Q, qg_}, {At::Gate, qg_ + qd}, {At::K, qg_ + 2 * qd}, {At::V, qg_ + 2 * qd + kd}}, QG, tmp_);
         }
         Prep p;
-        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
-        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
-        p.q_out = qp_;
+        p.k = outputs(2 * qd), p.v = outputs(2 * qd + kd), p.ldk = p.ldv = QG, p.bf16 = bf16, p.pos = pos;
+        p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
         if (cut_last && l + 1 == l1) {
@@ -610,8 +639,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             break;
         }
         AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
-        a.out = att_;
+        a.q = outputs(0), a.ld_q = QG, a.bf16 = bf16, a.q_scale = g.q_scale / std::sqrt((float) g.hd), a.rope = w.rope, a.eps = g.rms_eps;
+        a.pos0 = pos0, a.gate = outputs(qd), a.ld_gate = QG, a.sh = s, a.kv_type = p.kv_type, a.kv = caches[(size_t) l], a.out = att_;
+        if (fused) a.next = stq_prompt_input(dense_of(w.stq_o), rows, stq_);
+        // a global layer's NVFP4 cache on the card whose values fit the two idle projection outputs
+        a.coded = a.kv_type == KvType::N4 && !s.window && !m.layer_host_vmm(l) && !m.cut().split() && pos0 + rows <= coded_end_;
         const bool stage_host = m.layer_host_vmm(l) && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {
@@ -632,7 +664,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const SplitStage stage = split_stage(m.pack(), m.cut(), l0, a.kv_type);
         // A short read can expand the prefetched cells into the same idle planes as a full chunk.
         a.prefetched = used_prefetch;
-        const bool need_stage = (stage_host && (!used_prefetch || a.kv_type == KvType::I8)) ||
+        const bool need_stage = a.coded || (stage_host && (!used_prefetch || a.kv_type == KvType::I8)) ||
                                 (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= 128 && pos0 + rows >= 4096);
         a.host_vmm = stage_host && !used_prefetch;
         if (need_stage) {
@@ -652,58 +684,88 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         attn_prompt(a, rows, st);
         if (used_prefetch) start_prefetch(next_global(l + 1));
-        if (mx8) {
-            mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
-            dense_or_run(w.o, mxa_, out, E);
-        } else if (w.stq_o.blob) {
-            stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
-        } else {
-            fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
-        }
-        if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
-        const bool mlp_adapted = has(l, {At::MlpGate, At::MlpUp, At::Down});
-        const bool nvfp4_mlp = !mx8 && !mlp_adapted && !w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob;
-        if (!nvfp4_mlp) add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
-        if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
-            stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
-            mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            // gate and up, their SwiGLU and its MXFP8 quantization in one TMA launch when the shape fits, else the two
-            if (mx::dense_swiglu_fits(E, w.gate_up.w, F, mxh_)) mx::dense_swiglu_mxfp8(w.gate_up.w, F, E, mxa_, rows, mxh_, st);
-            else {
-                mx::Product gu = one(w.gate_up, mxa_);
-                gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
-                mx::run(gu, st);
-                mx::quantize_f16(h16_, rows, F, F, mxh_, st);
+        if (fused) {
+            const StqDenseMat gate = dense_of(w.stq_gate), up = dense_of(w.stq_up), down = dense_of(w.stq_down);
+            StqPromptResidual res_o{};
+            res_o.x = x_;
+            res_o.post_w = w.post_attn;
+            res_o.post_eps = g.post_eps;
+            res_o.next_w = w.ffn_norm;
+            res_o.next_eps = g.rms_eps;
+            res_o.next_gate = &gate, res_o.next_up = &up, res_o.next_down = &down;
+            stq_prompt_gemm_residual(dense_of(w.stq_o), res_o, rows, stq_, st);
+
+            const bool next_fused = l + 1 < l1 && layer_fuses(l + 1);
+            StqPromptResidual res_mlp{};
+            StqDenseMat qgkv;
+            res_mlp.x = x_;
+            res_mlp.post_w = w.post_ffw;
+            res_mlp.post_eps = g.post_eps;
+            res_mlp.held_w = w.post_attn;
+            res_mlp.held_eps = g.post_eps;
+            if (next_fused) {
+                qgkv = dense_of(m.layer(l + 1).stq_qgkv);
+                res_mlp.next_w = m.layer(l + 1).attn_norm;
+                res_mlp.next_eps = g.rms_eps;
+                res_mlp.next_qgkv = &qgkv;
             }
-            dense_or_run(w.down, mxh_, mlp_, E);
-        } else if (mlp_adapted) {
-            adapted_mlp(l, rows, adapter, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
-                                g.rms_eps, mlp_, E, rows, stq_, st);
-        } else if (nvfp4_mlp) {   // the residual's norm and sum and the MLP's FP4 input in one launch
-            fp4d::add_norm_rms_quantize_static(x_, out, w.post_attn, g.post_eps, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up,
-                                               a4_, gs_, st);
-            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+            stq_prompt_mlp_residual(gate, up, down, res_mlp, rows, stq_, st);
+            prepped = next_fused;
+            if (l + 1 < g.n_layers && !next_fused) attn_input(l + 1);
         } else {
-            throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
-        }
-        const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
-        const bool moved = has(l, {At::Stream});
-        if (mx8 || next_stq) {
-            FfnEnd fe;
-            fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-            if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
-            ffn_end(fe, rows, E, st);
-        } else {   // with the next layer's FP4 input in the same launch
-            const float* next_w = l + 1 < g.n_layers && !moved ? m.layer(l + 1).attn_norm : nullptr;
-            fp4d::add_norm_rms_quantize(x_, mlp_, w.post_ffw, g.post_eps, next_w, g.rms_eps, rows, E, a4_, gs_, st);
-        }
-        if (moved) {   // a residual step moves x_ after its norm: the next layer's input is made from what it leaves
-            adapt(l, {{At::Stream, x_}}, E, x_);
-            if (l + 1 < g.n_layers) attn_input(l + 1);
+            if (mx8) {
+                mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
+                dense_or_run(w.o, mxa_, out, E);
+            } else if (w.stq_o.blob) {
+                stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
+            } else {
+                fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+                fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
+            }
+            if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
+            const bool mlp_adapted = has(l, {At::MlpGate, At::MlpUp, At::Down});
+            const bool nvfp4_mlp = !mx8 && !mlp_adapted && !w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob;
+            if (!nvfp4_mlp) add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
+            if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
+                stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
+                mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
+                // gate and up, their SwiGLU and its MXFP8 quantization in one TMA launch when the shape fits, else the two
+                if (mx::dense_swiglu_fits(E, w.gate_up.w, F, mxh_)) mx::dense_swiglu_mxfp8(w.gate_up.w, F, E, mxa_, rows, mxh_, st);
+                else {
+                    mx::Product gu = one(w.gate_up, mxa_);
+                    gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
+                    mx::run(gu, st);
+                    mx::quantize_f16(h16_, rows, F, F, mxh_, st);
+                }
+                dense_or_run(w.down, mxh_, mlp_, E);
+            } else if (mlp_adapted) {
+                adapted_mlp(l, rows, adapter, st);
+            } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+                stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
+                                    g.rms_eps, mlp_, E, rows, stq_, st);
+            } else if (nvfp4_mlp) {   // the residual's norm and sum and the MLP's FP4 input in one launch
+                fp4d::add_norm_rms_quantize_static(x_, out, w.post_attn, g.post_eps, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up,
+                                                   a4_, gs_, st);
+                fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+                fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+            } else {
+                throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
+            }
+            const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
+            const bool moved = has(l, {At::Stream});
+            if (mx8 || next_stq) {
+                FfnEnd fe;
+                fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+                if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+                ffn_end(fe, rows, E, st);
+            } else {   // with the next layer's FP4 input in the same launch
+                const float* next_w = l + 1 < g.n_layers && !moved ? m.layer(l + 1).attn_norm : nullptr;
+                fp4d::add_norm_rms_quantize(x_, mlp_, w.post_ffw, g.post_eps, next_w, g.rms_eps, rows, E, a4_, gs_, st);
+            }
+            if (moved) {   // a residual step moves x_ after its norm: the next layer's input is made from what it leaves
+                adapt(l, {{At::Stream, x_}}, E, x_);
+                if (l + 1 < g.n_layers) attn_input(l + 1);
+            }
         }
         for (int j = 0; taps && j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
