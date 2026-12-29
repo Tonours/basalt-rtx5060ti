@@ -266,7 +266,10 @@ void native_expert_gateless(NativeExpertLayout& L, float cap) {
     L.relu2_cap = cap;
     L.up_off = 0;
     L.down_off = (size_t) L.n_ff * L.up_row;
-    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row + cpu::native_scale_bytes(L.gu_type, L.d_type);
+    const size_t tail = cpu::stq_pair_supported(L.gu_type)
+        ? (cpu::stq_pair_supported(L.d_type) ? (size_t) (4 * (L.n_embd + L.n_ff)) : (size_t) (2 * (L.n_embd + L.n_ff)))
+        : cpu::native_scale_bytes(L.gu_type, L.d_type);
+    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row + tail;
 }
 
 uint64_t native_expert_stride(int type, uint64_t blob) {
@@ -288,6 +291,13 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 }
 
 size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
+    if (L.relu2_cap > 0.f && cpu::stq_pair_supported(L.gu_type) && L.d_type == GGML_TYPE_MXFP4) {
+        const size_t f = (size_t) cap * (size_t) L.n_ff * sizeof(float);
+        const size_t fa = (f + 255) & ~(size_t) 255;
+        const size_t up_scr = std::max(2 * fa, exl3_up_relu2_scratch_bytes(cap, L.n_embd, L.n_ff));
+        const size_t hq = (size_t) cap * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        return up_scr + fa + ((hq + 255) & ~(size_t) 255);
+    }
     if (exl3_family(L.gu_type)) return exl3_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     return native_expert_scratch_bytes(cap, L.n_ff);
 }
@@ -446,7 +456,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                   int64_t grid_groups, [[maybe_unused]] float limit) {
     constexpr bool CLAMP = ACT == Act::Clamp;
     if (cap_groups <= 0 || cap_entries <= 0) return;
-    if (exl3_family(L.gu_type)) {   // the EXL3 types have their own kernels and no clamp or softcap
+    const bool hybrid_stq_relu2 =
+        ACT == Act::Relu2 && cpu::stq_pair_supported(L.gu_type) && L.d_type == GGML_TYPE_MXFP4;
+    if (exl3_family(L.gu_type) && !hybrid_stq_relu2) {   // the EXL3 types have their own kernels and no clamp or softcap
         basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no clamped or softcap variant", L.gu_type);
         std::exit(1);
     }
@@ -454,10 +466,11 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     iq_files::load_modules();
     cudaStream_t s = (cudaStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
+    const size_t up_area = hybrid_stq_relu2 ? std::max(2 * fa, exl3_up_relu2_scratch_bytes(cap_entries, L.n_embd, L.n_ff)) : 2 * fa;
     float* gate = (float*) scratch;
     float* up = (float*) ((uint8_t*) scratch + fa);
-    float* h = (float*) ((uint8_t*) scratch + 2 * fa);
-    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    float* h = (float*) ((uint8_t*) scratch + up_area);
+    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + up_area + fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const bool v1 = g_grouped_v1;
     // Validate both planes before launching any reader of a resident expert.
@@ -504,8 +517,12 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         std::exit(1);
     }
     // a gateless MXFP4 expert of latent 768: up rows, squared ReLU and q8_1 (and the sparse down's masks) in one kernel
-    const bool fused_relu2 = ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && mxfp4_gu_relu2_halfwarp_usable(L);
-    if (fused_relu2) {
+    const bool fused_relu2 =
+        !hybrid_stq_relu2 && ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && mxfp4_gu_relu2_halfwarp_usable(L);
+    if (hybrid_stq_relu2) {
+        exl3_up_relu2_q8_1(L, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, cap_entries, (const float*) x_q8_1,
+                           scratch, hq, sparse_dn ? act_mask : nullptr, stream, gy);
+    } else if (fused_relu2) {
         const dim3 ghw((unsigned) (L.n_ff / 32), (unsigned) gy);
         if (sparse_dn)
             launch_pdl(native_gu_relu2_halfwarp_kernel<true>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
@@ -549,7 +566,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const long long nh = (long long) cap_entries * (ACT == Act::Gelu ? n_ffk : L.n_ff);
     const bool sw_v1 = v1;
     if constexpr (ACT == Act::Relu2) {
-        if (!fused_relu2) {
+        if (!fused_relu2 && !hybrid_stq_relu2) {
             const dim3 gr((unsigned) ((nh + 255) / 256));
             if (sparse_dn && chain)
                 launch_dependent(relu2_q8_1_entries_kernel<true, true>, gr, s, (const float*) gate, (const float*) up, grp_start,
@@ -634,6 +651,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
     if (exl3_family(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
+        if (L.relu2_cap > 0.0f && cpu::stq_pair_supported(L.gu_type)) {
+            if (L.d_type == GGML_TYPE_MXFP4) {
+                grouped_impl<Act::Relu2>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                         x_q8_1, scratch, out, stream, grid_groups, 0.0f);
+                return;
+            }
+            if (cpu::stq_pair_supported(L.d_type)) {
+                exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                    (const float*) x_q8_1, scratch, out, stream, grid_groups, 0.0f);
+                return;
+            }
+        }
         if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.relu2_cap > 0.0f) {
             basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, softcap or gateless form",
                                L.gu_type);

@@ -7,7 +7,10 @@
 
 #include "exl3_rows.cuh"
 
+#include "basalt/prefill/mxfp8_scale.cuh"
+
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -271,6 +274,176 @@ __device__ __forceinline__ void exl3_dequant_tile(const Codes& codes, const DqAr
 template<int K2>
 __global__ void exl3_dequant_kernel(DqArgs a) { exl3_dequant_tile(DqMul1<K2>{}, a); }
 __global__ void exl3_dequant_pair_kernel(DqArgs a, DqPair p) { exl3_dequant_tile(p, a); }
+
+// ---- PAIR1 -> MXFP8 dequantizer (single-matrix batched from device blob pointers) ----------------------------------
+// Adapted from PR #4468's exl3_dequant_pair1_mxfp8_kernel: runs the 4-pass 128 x 128 FWHT and writes standard
+// block_mxfp8 blocks (132 bytes per 128 values: 4 UE8M0 scales + 128 E4M3 codes) directly to dst + ex * dst_stride,
+// skipping experts with bounds[ex] == bounds[ex + 1] when bounds is non-null.
+struct DqMx8MatArgs {
+    const unsigned long long* blobs;
+    const int32_t* bounds;
+    uint8_t* dst;
+    size_t dst_stride;
+    uint32_t w_off, suh_off, svh_off;
+    int n, n_in, n_out;
+    int pair_n, window;
+    uint32_t mult, mask0, mask1_rot3;
+};
+
+__device__ __forceinline__ size_t band_words_dyn(int band, int kt_n, int n) {
+    return ((size_t) (band >> 1) * (size_t) kt_n * 2 + (size_t) (band & 1)) * (size_t) (n >> 1);
+}
+
+__device__ __forceinline__ void pair1_states2_dyn(const uint32_t* __restrict__ tp, int lane, int n, int window,
+                                                  int b, uint32_t& st0, uint32_t& st1) {
+    const int W_words = n >> 1;
+    const int e_hi = ((8 * lane + 4 * b + 4) * n) >> 4;
+    const int hi = (e_hi - 1) >> 5;
+    const int m1 = (hi == 0) ? (W_words - 1) : (hi - 1);
+    const int s = ((hi + 1) << 5) - e_hi;
+    const uint32_t v = __funnelshift_r(__ldg(tp + hi), __ldg(tp + m1), s);
+    const int sh1 = e_hi - (((8 * lane + 4 * b + 2) * n) >> 4);
+    const uint32_t mask = (1u << window) - 1u;
+    st0 = (v >> sh1) & mask;
+    st1 = v & mask;
+}
+
+__global__ void __launch_bounds__(kDqT, 2) exl3_dequant_pair1_mat_mxfp8_kernel(DqMx8MatArgs a) {
+    const int nkb = a.n_in / kHad, noutb = a.n_out / kHad;
+    const int B = nkb * noutb;
+    const int ex_idx = (int) blockIdx.x / B;
+    if (ex_idx >= a.n) return;
+    if (a.bounds && a.bounds[ex_idx] == a.bounds[ex_idx + 1]) return;
+    const uint8_t* blob = (const uint8_t*) a.blobs[ex_idx];
+    if (!blob) return;
+    const int tile = (int) blockIdx.x - ex_idx * B;
+    const int kb = tile % nkb, nb = tile / nkb;
+    const uint32_t* w = (const uint32_t*) (blob + a.w_off);
+    const __half* suh = (const __half*) (blob + a.suh_off);
+    const __half* svh = (const __half*) (blob + a.svh_off);
+    uint8_t* mat_dst = a.dst + (size_t) ex_idx * a.dst_stride;
+    const int n = a.pair_n, window = a.window;
+    const uint32_t mult = a.mult, mask0 = a.mask0, mask1 = a.mask1_rot3;
+
+    __shared__ __align__(16) float sm[kDqSmemF];
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int kt_n = a.n_in / 16;
+    const int n8 = warp >> 1, b = warp & 1, g = lane >> 2, p = lane & 3;
+    float v[8][2][2];
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+        const uint32_t* tp = w + band_words_dyn(8 * nb + n8, kt_n, n) + (size_t) (8 * kb + kt) * (size_t) n;
+        uint32_t st0, st1;
+        pair1_states2_dyn(tp, lane, n, window, b, st0, st1);
+#pragma unroll
+        for (int h8 = 0; h8 < 2; ++h8) {
+            const uint32_t bits = pair_bits_rot3(h8 ? st1 : st0, mult, mask0, mask1);
+            const float aa = __half2float(__ushort_as_half((unsigned short) (bits & 0xffffu)));
+            const float cc = __half2float(__ushort_as_half((unsigned short) (bits >> 16)));
+            v[kt][h8][0] = aa + cc;
+            v[kt][h8][1] = aa - cc;
+        }
+    }
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt)
+#pragma unroll
+        for (int h8 = 0; h8 < 2; ++h8)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float x = v[kt][h8][e];
+                const float o = __shfl_xor_sync(0xffffffffu, x, 1);
+                v[kt][h8][e] = (lane & 1) ? o - x : x + o;
+            }
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt)
+#pragma unroll
+        for (int h8 = 0; h8 < 2; ++h8)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float x = v[kt][h8][e];
+                const float o = __shfl_xor_sync(0xffffffffu, x, 2);
+                v[kt][h8][e] = (lane & 2) ? o - x : x + o;
+            }
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const float aa = v[kt][0][e], cc = v[kt][1][e];
+            v[kt][0][e] = aa + cc;
+            v[kt][1][e] = aa - cc;
+        }
+#pragma unroll
+    for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+        for (int m = 0; m < 8; ++m)
+            if (!(m & h)) {
+#pragma unroll
+                for (int h8 = 0; h8 < 2; ++h8)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const float aa = v[m][h8][e], cc = v[m + h][h8][e];
+                        v[m][h8][e] = aa + cc;
+                        v[m + h][h8][e] = aa - cc;
+                    }
+            }
+
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int wrow = n8 * kDqRowGrp + 8 * b + g;
+#pragma unroll
+        for (int kl = 0; kl < 4; ++kl)
+#pragma unroll
+            for (int h8 = 0; h8 < 2; ++h8)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int c = 16 * kl + 8 * h8 + 2 * p + e;
+                    sm[c * kDqColStride + wrow] = v[4 * h + kl][h8][e];
+                }
+        __syncthreads();
+        const int cr = warp * 4 + (lane >> 3), kr = lane & 7;
+        const float* cp = sm + cr * kDqColStride + kr * kDqRowGrp;
+        float x[16];
+#pragma unroll
+        for (int r = 0; r < 16; ++r) x[r] = cp[r];
+        dq_bfly<16>(x);
+#pragma unroll
+        for (int bit = 1; bit < 8; bit <<= 1)
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                const float o = __shfl_xor_sync(0xffffffffu, x[r], bit);
+                x[r] = (kr & bit) ? o - x[r] : x[r] + o;
+            }
+        const float sc = __half2float(suh[kb * kHad + 64 * h + cr]);
+        const int rbase = nb * kHad + 16 * kr;
+#pragma unroll
+        for (int r = 0; r < 16; ++r)
+            x[r] = x[r] * 0.0078125f * sc * __half2float(svh[rbase + r]);
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < 16; ++r)
+            sm[(16 * kr + r) * 64 + (cr ^ (kr << 2))] = x[r];
+        __syncthreads();
+#pragma unroll 1
+        for (int it = 0; it < 16; ++it) {
+            const int sb_i = warp + it * (kDqT / 32);
+            const int R = sb_i >> 1;
+            const int sb = sb_i & 1;
+            const int kr_r = R >> 4;
+            const int col_local = 32 * sb + lane;
+            const float val = sm[R * 64 + (col_local ^ (kr_r << 2))];
+            float amax = fabsf(val);
+#pragma unroll
+            for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+            float inv;
+            const uint8_t sc_byte = basalt::prefill::mxfp8::block_scale(amax, inv);
+            const uint8_t q_byte = (uint8_t) __nv_cvt_float_to_fp8(val * inv, __NV_SATFINITE, __NV_E4M3);
+            uint8_t* blk = mat_dst + ((size_t) (nb * kHad + R) * (size_t) nkb + (size_t) kb) * 132u;
+            blk[4 + 64 * h + col_local] = q_byte;
+            if (lane == 0) blk[2 * h + sb] = sc_byte;
+        }
+        if (h == 0) __syncthreads();
+    }
+}
 
 }  // namespace
 }  // namespace basalt::kernels

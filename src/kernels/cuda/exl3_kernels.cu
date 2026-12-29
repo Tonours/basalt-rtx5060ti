@@ -31,7 +31,7 @@ namespace basalt::kernels {
 
 bool exl3_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
     // the dequantizer's grid y is n_out / 128
-    const bool pair = cpu::stq_pair_supported(gu_type) && cpu::stq_pair_supported(d_type);
+    const bool pair = cpu::stq_pair_supported(gu_type) && (cpu::stq_pair_supported(d_type) || d_type == 39);
     return (pair || (cpu::exl3_supported(gu_type) && cpu::exl3_supported(d_type))) && n_embd > 0 && n_ff > 0 &&
            n_embd % kHad == 0 && n_ff % kHad == 0 && n_embd / kHad <= 65535 && n_ff / kHad <= 65535;
 }
@@ -44,12 +44,15 @@ NativeExpertLayout exl3_expert_layout(int gu_type, int d_type, int64_t n_embd, i
     L.n_embd = n_embd;
     L.n_ff = n_ff;
     const bool pair = cpu::stq_pair_supported(gu_type);
+    const bool hybrid_mx4 = pair && d_type == 39;
     L.gu_row = pair ? cpu::stq_pair_matrix_bytes(gu_type, n_embd, 1) : cpu::exl3_matrix_bytes(gu_type, n_embd, 1);
     L.up_row = L.gu_row;
-    L.d_row = pair ? cpu::stq_pair_matrix_bytes(d_type, n_ff, 1) : cpu::exl3_matrix_bytes(d_type, n_ff, 1);
+    L.d_row = hybrid_mx4 ? (size_t) (n_ff / 32) * 17u
+                         : (pair ? cpu::stq_pair_matrix_bytes(d_type, n_ff, 1) : cpu::exl3_matrix_bytes(d_type, n_ff, 1));
     L.up_off = (size_t) n_ff * L.gu_row;
     L.down_off = 2 * L.up_off;
-    L.bytes = L.down_off + (size_t) n_embd * L.d_row + cpu::exl3_vec_bytes(n_embd, n_ff);
+    const size_t tail = hybrid_mx4 ? (size_t) (4 * (n_embd + n_ff)) : cpu::exl3_vec_bytes(n_embd, n_ff);
+    L.bytes = L.down_off + (size_t) n_embd * L.d_row + tail;
     return L;
 }
 
@@ -59,6 +62,12 @@ size_t exl3_expert_scratch_bytes(int64_t cap, int64_t n_embd, int64_t n_ff) {
     const size_t c = (size_t) cap, f = sizeof(float), h = sizeof(__half);
     auto split = [&](size_t rows, int64_t n) { return 2 * al256(rows * (size_t) n * h) + al256(rows * (size_t) (n / kHad) * f); };
     return split(2 * c, n_embd) + al256(2 * c * (size_t) n_ff * f) + split(c, n_ff) + al256(c * (size_t) n_embd * f);
+}
+
+size_t exl3_up_relu2_scratch_bytes(int64_t cap, int64_t n_embd, int64_t n_ff) {
+    const size_t c = (size_t) cap, f = sizeof(float), h = sizeof(__half);
+    const size_t xa = 2 * al256(c * (size_t) n_embd * h) + al256(c * (size_t) (n_embd / kHad) * f);
+    return xa + al256(c * (size_t) n_ff * f);
 }
 
 void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {
@@ -104,32 +113,81 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
         p += al256(rows * (size_t) (n / kHad) * f);
         return r;
     };
-    const ActRef xa = split(2 * c, ne);
+    const bool gateless = L.relu2_cap > 0.f;
+    const size_t n_gu = gateless ? 1 : 2;
+    const ActRef xa = split(n_gu * c, ne);
     float* gu = (float*) p;
-    p += al256(2 * c * (size_t) nf * f);
+    p += al256(n_gu * c * (size_t) nf * f);
     const ActRef ha = split(c, nf);
     float* dn = (float*) p;
-    const size_t vec_off = L.bytes - cpu::exl3_vec_bytes(ne, nf);
+    const size_t vec_off = L.bytes - (gateless ? (size_t) (4 * (ne + nf)) : cpu::exl3_vec_bytes(ne, nf));
     const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
     const unsigned ce = (unsigned) cap_entries;
 
-    exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
-                                                                       nullptr, ne, nf, (long long) cap_entries);
+    exl3_in_kernel<<<dim3((unsigned) (n_gu * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
+                                                                          nullptr, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);   // the four after the first start early (the plan and the weights predate the call)
-    RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, L.up_off, (long long) cap_entries, 2, ne, nf};
+    RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, gateless ? (size_t) 0 : L.up_off, (long long) cap_entries,
+               (int) n_gu, ne, nf};
     if (cpu::stq_pair_supported(L.gu_type))
-        launch_pair_rate(cpu::stq_pair_n(L.gu_type), cpu::stq_pair_window(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
-    else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
-    launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit,
-               gate_softcap, up_softcap);
+        launch_pair_rate(cpu::stq_pair_n(L.gu_type), cpu::stq_pair_window(L.gu_type), dim3((unsigned) (n_gu * nf / 16), gy), s, a);
+    else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (n_gu * nf / 16), gy), s, a);
+    if (gateless)
+        launch_pdl(exl3_mid_relu2_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+                   (const float*) gu, ha, vec_off, ne, nf, L.relu2_cap);
+    else
+        launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+                   (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit,
+                   gate_softcap, up_softcap);
     RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
     if (cpu::stq_pair_supported(L.d_type))
         launch_pair_rate(cpu::stq_pair_n(L.d_type), cpu::stq_pair_window(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     else launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
-               (const float*) dn, out, vec_off, (const uint32_t*) nullptr, ne, nf);
+               (const float*) dn, out, vec_off, (const uint32_t*) nullptr, ne, nf, gateless);
     check("exl3_expert_grouped");
+}
+
+void exl3_up_relu2_q8_1(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                        const int32_t* n_groups, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                        const float* x, void* scratch, void* hq, uint32_t* act_mask, void* stream, int64_t grid_groups) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (!cpu::stq_pair_supported(L.gu_type) || L.relu2_cap <= 0.f || L.n_embd <= 0 || L.n_ff <= 0 ||
+        L.n_embd % kHad != 0 || L.n_ff % kHad != 0 || cap_entries > 65535 || cap_groups > 65535) {
+        basalt::log::error("basalt", "exl3_up_relu2_q8_1: bad layout type %d at %lld x %lld (cap %lld, relu2 %.2f)",
+                           L.gu_type, (long long) L.n_embd, (long long) L.n_ff, (long long) cap_entries, L.relu2_cap);
+        std::exit(1);
+    }
+    load_modules();
+    cudaStream_t s = (cudaStream_t) stream;
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    const size_t c = (size_t) cap_entries, f = sizeof(float);
+    uint8_t* p = (uint8_t*) scratch;
+    ActRef xa;
+    xa.hi = (__half*) p;
+    p += al256(c * (size_t) ne * sizeof(__half));
+    xa.lo = (__half*) p;
+    p += al256(c * (size_t) ne * sizeof(__half));
+    xa.inv = (float*) p;
+    p += al256(c * (size_t) (ne / kHad) * f);
+    float* up = (float*) p;
+    const size_t vec_off = L.bytes - (size_t) (2 * (ne + nf));
+    const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
+    const unsigned ce = (unsigned) cap_entries;
+
+    exl3_in_kernel<<<dim3((unsigned) (ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
+                                                                     vec_off, nullptr, ne, nf, (long long) cap_entries);
+    PdlScope pdl(true);
+    RowsArgs a{grp_ptr, grp_start, n_groups, xa, up, 0, (size_t) 0, (long long) cap_entries, 1, ne, nf};
+    launch_pair_rate(cpu::stq_pair_n(L.gu_type), cpu::stq_pair_window(L.gu_type), dim3((unsigned) (nf / 16), gy), s, a);
+    auto* hqb = static_cast<Exl3Q81Block*>(hq);
+    if (act_mask)
+        launch_pdl(exl3_mid_relu2_q8_1_kernel<true>, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start,
+                   n_groups, (const float*) up, hqb, act_mask, vec_off, ne, nf, L.relu2_cap);
+    else
+        launch_pdl(exl3_mid_relu2_q8_1_kernel<false>, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr,
+                   grp_start, n_groups, (const float*) up, hqb, (uint32_t*) nullptr, vec_off, ne, nf, L.relu2_cap);
+    check("exl3_up_relu2_q8_1");
 }
 
 void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long long* grp_ptr,
@@ -200,7 +258,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
         }
     }
     launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
-               (const float*) dn, out, (size_t) 0, grp_vec_off, ne, nf);
+               (const float*) dn, out, (size_t) 0, grp_vec_off, ne, nf, false);
     check("exl3_expert_grouped_v8");
 }
 
@@ -367,6 +425,44 @@ void exl3_dequant_expert_f16(const NativeExpertLayout& L, const void* blob, uint
         M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
     }
     dequant_matrices(L.gu_type, a, 3, (cudaStream_t) stream);
+}
+
+size_t exl3_mxfp8_mat_bytes(int64_t n_in, int64_t n_out) noexcept {
+    const size_t bytes = (size_t) n_out * (size_t) (n_in / kHad) * 132u;
+    return (bytes + 255u) & ~(size_t) 255u;
+}
+
+void exl3_dequant_pair1_mat_mxfp8_dev(int type, int64_t n_in, int64_t n_out, size_t w_off, size_t suh_off,
+                                      size_t svh_off, const unsigned long long* blobs, const int32_t* bounds,
+                                      uint8_t* dst, size_t dst_stride, int n, void* stream) {
+    if (n <= 0) return;
+    if (!cpu::stq_pair_supported(type) || n_in <= 0 || n_out <= 0 || n_in % kHad != 0 || n_out % kHad != 0) {
+        basalt::log::error("basalt", "exl3_dequant_pair1_mat_mxfp8_dev: bad type %d at %lld x %lld (n %d)",
+                           type, (long long) n_in, (long long) n_out, n);
+        std::exit(1);
+    }
+    load_modules();
+    const int pn = cpu::stq_pair_n(type);
+    const PairRow pr = kPairRows[(pn - cpu::kStqPairMinN) / 2];
+    DqMx8MatArgs a{};
+    a.blobs = blobs;
+    a.bounds = bounds;
+    a.dst = dst;
+    a.dst_stride = dst_stride;
+    a.w_off = (uint32_t) w_off;
+    a.suh_off = (uint32_t) suh_off;
+    a.svh_off = (uint32_t) svh_off;
+    a.n = n;
+    a.n_in = (int) n_in;
+    a.n_out = (int) n_out;
+    a.pair_n = pn;
+    a.window = cpu::stq_pair_window(type);
+    a.mult = pr.mult;
+    a.mask0 = pr.mask0;
+    a.mask1_rot3 = pair_mask1_rot3(pr);
+    const unsigned grid = (unsigned) ((int64_t) n * (n_in / kHad) * (n_out / kHad));
+    exl3_dequant_pair1_mat_mxfp8_kernel<<<grid, kDqT, 0, (cudaStream_t) stream>>>(a);
+    check("exl3_dequant_pair1_mat_mxfp8_dev");
 }
 
 }  // namespace basalt::kernels

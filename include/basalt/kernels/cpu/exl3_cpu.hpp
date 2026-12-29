@@ -200,6 +200,11 @@ void stq_down_finish_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob
                             int b1);
 void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
                           float* const* u_buf, float* const* ff);
+/// Gateless PAIR1 up projection + capped squared ReLU over the 128-row blocks starting in [r0, r1).
+void stq_up_relu2_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
+                       float* const* ff, int r0, int r1);
+/// Finishes pre-Hadamard gateless PAIR1 up rows in `u_buf` (output Hadamard * svh_u + capped squared ReLU in place).
+void stq_up_finish_relu2(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* u_buf);
 /// For an expert whose down projection is STQ too: stq_gu_finish_swiglu with ff = g_buf, then the down projection's
 /// stq_prep of ff into d_act, over the 128-row blocks [b0, b1) of the intermediate only. A block needs only its own gate
 /// and up rows, and the values are those of the whole-expert calls.
