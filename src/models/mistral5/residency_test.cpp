@@ -141,6 +141,17 @@ void test_decode_plan() {
     });
     check(p.size == layer && p.reserved == (1u << 2) && p.copies.size() == 2,
           "already resident draft, skip partly pinned layer without reserving it");
+
+    // Per-layer blob sizes: smaller STQ MTP layer (1,985,536 B) fits where MXFP4 (3,342,336 B) would not.
+    p = {};
+    constexpr uint64_t mtp_blob = 1985536;
+    std::vector<uint64_t> lb((size_t) draft + 1, blob);
+    lb[(size_t) draft] = mtp_blob;
+    const uint64_t tight_room = 2 * mtp_blob + pad;
+    p.build(lb, pad, tight_room, two_missing);
+    check(p.reserved == (1u << draft) && p.copies.size() == 2 && p.size == tight_room &&
+              p.copies[0].bytes == mtp_blob && p.copies[1].offset == mtp_blob,
+          "per-layer DecodePlan fits smaller MTP STQ layer inside tight room");
 }
 
 }  // namespace

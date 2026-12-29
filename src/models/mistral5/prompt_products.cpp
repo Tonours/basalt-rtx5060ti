@@ -7,7 +7,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
@@ -149,36 +151,113 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
-                     const float* rw) {
+                     const float* rw, int gu_type, int d_type, uint8_t* stq_mx8_buf, size_t stq_mx8_bytes) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
-    mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
-    mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
-    up.blobs = up_blobs;
-    up.w_rows = F;
-    up.w_cols = LT;
-    up.n = NE;
-    up.act = xq_lat;
-    up.act_rows = lat_rows;
-    up.bounds = b.bounds;
-    up.blk_off = b.blk;
-    up.blocks = mx::max_blocks_w4(max_pairs, NE);
-    up.ids = b.tok;
-    up.w_mxfp4 = true;
-    up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
-    up.relu2_rows = max_pairs;
-    up.relu2_cap = g.clamp;
-    mx::run(up, st);
-    mx::Product dn = up;
-    dn.relu2_act = nullptr;
-    dn.colmajor_w4 = colmajor_down;
-    dn.down_sectors = down_sectors;
+    const bool stq_up = bk::cpu::stq_pair_supported(gu_type);
+    const bool stq_dn = bk::cpu::stq_pair_supported(d_type);
+    if (stq_up) {
+        const size_t up_stride = bk::exl3_mxfp8_mat_bytes(LT, F);
+        const int batch = stq_mx8_buf && up_stride > 0 ? (int) (stq_mx8_bytes / up_stride) : 0;
+        if (batch <= 0) throw std::runtime_error("mistral5 prompt: missing STQ MXFP8 dequant buffer for W_up");
+        bk::NativeExpertLayout L = bk::native_expert_layout(gu_type, d_type, LT, F);
+        bk::native_expert_gateless(L, g.clamp);
+        const size_t vec_off = L.bytes - (stq_dn ? 4u : 2u) * (size_t) (LT + F);
+        const size_t suh_u_off = vec_off;
+        const size_t svh_u_off = vec_off + 2u * (size_t) LT;
+        for (int e0 = 0; e0 < NE; e0 += batch) {
+            const int nb = std::min(batch, NE - e0);
+            bk::exl3_dequant_pair1_mat_mxfp8_dev(gu_type, LT, F, 0, suh_u_off, svh_u_off,
+                                                 up_blobs + e0, b.bounds + e0, stq_mx8_buf, up_stride, nb, st);
+            mx::plan_blocks(b.bounds + e0, nb, b.blk, st);
+            mx::Product up;
+            up.base = stq_mx8_buf;
+            up.stride = up_stride;
+            up.w_rows = F;
+            up.w_cols = LT;
+            up.n = nb;
+            up.act = xq_lat;
+            up.act_rows = lat_rows;
+            up.bounds = b.bounds + e0;
+            up.blk_off = b.blk;
+            up.blocks = mx::max_blocks(max_pairs, nb);
+            up.ids = b.tok;
+            up.w_mxfp4 = false;
+            up.relu2_act = b.xq_h;
+            up.relu2_rows = max_pairs;
+            up.relu2_cap = g.clamp;
+            mx::run(up, st);
+        }
+    } else {
+        mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
+        mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+        up.blobs = up_blobs;
+        up.w_rows = F;
+        up.w_cols = LT;
+        up.n = NE;
+        up.act = xq_lat;
+        up.act_rows = lat_rows;
+        up.bounds = b.bounds;
+        up.blk_off = b.blk;
+        up.blocks = mx::max_blocks_w4(max_pairs, NE);
+        up.ids = b.tok;
+        up.w_mxfp4 = true;
+        up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
+        up.relu2_rows = max_pairs;
+        up.relu2_cap = g.clamp;
+        mx::run(up, st);
+    }
+    if (stq_dn) {
+        const size_t dn_stride = bk::exl3_mxfp8_mat_bytes(F, LT);
+        const int batch = stq_mx8_buf && dn_stride > 0 ? (int) (stq_mx8_bytes / dn_stride) : 0;
+        if (batch <= 0) throw std::runtime_error("mistral5 prompt: missing STQ MXFP8 dequant buffer for W_down");
+        bk::NativeExpertLayout L = bk::native_expert_layout(gu_type, d_type, LT, F);
+        bk::native_expert_gateless(L, g.clamp);
+        const size_t vec_off = L.bytes - 4u * (size_t) (LT + F);
+        const size_t suh_d_off = vec_off + 2u * (size_t) (LT + F);
+        const size_t svh_d_off = suh_d_off + 2u * (size_t) F;
+        if (rw) cudaMemsetAsync(out, 0, (size_t) rows * (size_t) LT * sizeof(float), st);
+        for (int e0 = 0; e0 < NE; e0 += batch) {
+            const int nb = std::min(batch, NE - e0);
+            bk::exl3_dequant_pair1_mat_mxfp8_dev(d_type, F, LT, L.down_off, suh_d_off, svh_d_off,
+                                                 up_blobs + e0, b.bounds + e0, stq_mx8_buf, dn_stride, nb, st);
+            mx::plan_blocks(b.bounds + e0, nb, b.blk, st);
+            mx::Product dn;
+            dn.base = stq_mx8_buf;
+            dn.stride = dn_stride;
+            dn.w_rows = LT;
+            dn.w_cols = F;
+            dn.n = nb;
+            dn.act = b.xq_h;
+            dn.act_rows = max_pairs;
+            dn.bounds = b.bounds + e0;
+            dn.blk_off = b.blk;
+            dn.blocks = mx::max_blocks(max_pairs, nb);
+            dn.dst_ids = b.dst;
+            if (rw) {
+                dn.dst_tok = b.tok;
+                dn.dst_weights = rw;
+            }
+            dn.dst = out;
+            dn.ld_dst = LT;
+            mx::run(dn, st);
+        }
+        return;
+    }
+    if (stq_up) mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
+    mx::Product dn;
     dn.blobs = dn_blobs;
     dn.w_rows = LT;
     dn.w_cols = F;
+    dn.n = NE;
     dn.act = b.xq_h;
     dn.act_rows = max_pairs;
-    dn.ids = nullptr;
+    dn.bounds = b.bounds;
+    dn.blk_off = b.blk;
+    dn.blocks = mx::max_blocks_w4(max_pairs, NE);
+    dn.w_mxfp4 = true;
+    dn.colmajor_w4 = colmajor_down;
+    dn.down_sectors = down_sectors;
     dn.dst_ids = b.dst;
     if (rw) {
         cudaMemsetAsync(out, 0, (size_t) rows * (size_t) LT * sizeof(float), st);
@@ -202,9 +281,11 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;
+    const ExpertLayer& el = m_.pack().experts[(size_t) l];
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors,
+                    nullptr, el.gu_type, el.d_type, stq_mx8_buf_, stq_mx8_bytes_);
     if (l == 0) pass_rows_ += rows;
     if (staging_ && !hold_ && l + 1 == g.n_moe && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;
     if (staging_ && !hold_) {
