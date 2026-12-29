@@ -429,7 +429,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
                             s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
                         }
-                        const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
+                        // Decode both rows' scales with one packed conversion, then
+                        // broadcast each exact BF16 half to its own code pairs.
+                        const unsigned pair = e4m3x2_bf16x2(s0 | (s1 << 8));
+                        const unsigned sc0 = __byte_perm(pair, 0, 0x1010), sc1 = __byte_perm(pair, 0, 0x3232);
                         unsigned h0[8], h1[8];
                         e2m1x8_bf16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
                         e2m1x8_bf16x2_scaled(w0.y, sc0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
