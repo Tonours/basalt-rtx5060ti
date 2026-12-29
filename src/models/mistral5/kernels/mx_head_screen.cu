@@ -437,7 +437,7 @@ __global__ void __launch_bounds__(kThreads) turn_kernel(const float* x, int n_ro
 }
 
 template <int N_IN, int kEights>
-__global__ void __launch_bounds__(kThreads, 2)
+__global__ void __launch_bounds__(kThreads, 3)
 screen_kernel(const uint4* __restrict__ codes, const float* __restrict__ scales, const uint2* frags, const RowUnits* units,
               int n_vocab, float floor, uint32_t* __restrict__ hits, int32_t* __restrict__ listed,
               uint32_t* __restrict__ bins) {
