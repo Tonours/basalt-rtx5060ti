@@ -20,14 +20,10 @@
 
 #include "basalt/ggml/ggml.h"
 
-#include <algorithm>
-#include <bit>
 #include <cmath>
+#include <algorithm>
 #include <cstring>
 #include <vector>
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
 
 namespace basalt::kernels::cpu {
 namespace {
@@ -403,41 +399,6 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
-#if defined(__AVX2__)
-        if (std::isfinite(c)) {
-            const float inv_c = 1.f / c;
-            const bool exact_inv = (c == 16.f);
-            const __m256 vz = _mm256_setzero_ps();
-            for (int t = 0; t < nt; ++t) {
-                float* row = ff[t];
-                int r = r0;
-                for (; r + 8 <= r1; r += 8) {
-                    const __m256 vx = _mm256_loadu_ps(row + r);
-                    uint32_t m = (uint32_t) _mm256_movemask_ps(_mm256_cmp_ps(vx, vz, _CMP_NLE_UQ));
-                    if (m == 0) {
-                        _mm256_storeu_ps(row + r, vz);
-                        continue;
-                    }
-                    alignas(32) float tmp[8];
-                    _mm256_store_ps(tmp, vx);
-                    _mm256_storeu_ps(row + r, vz);
-                    while (m) {
-                        const int bit = std::countr_zero(m);
-                        m &= m - 1;
-                        const float x = tmp[bit];
-                        const float v = c * std::tanh(exact_inv ? x * inv_c : x / c);
-                        row[r + bit] = v * v;
-                    }
-                }
-                for (; r < r1; ++r) {
-                    const float x = row[r];
-                    const float v = x <= 0.f ? 0.f : c * std::tanh(exact_inv ? x * inv_c : x / c);
-                    row[r] = v * v;
-                }
-            }
-            return;
-        }
-#endif
         for (int t = 0; t < nt; ++t)
             for (int r = r0; r < r1; ++r) {
                 // The positive cap preserves the sign. A nonpositive row squares to +0 after ReLU.

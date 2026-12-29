@@ -128,10 +128,6 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
         static const bool avx512 = cpu_avx512_novbmi_ok();
         if (avx512) mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
-#if defined(__x86_64__) || defined(_M_X64)
-        else if (sb.sparse_plan.nt == j.nt && sb.sparse_plan.n_ff == (int) jf.n_ff)
-            mxfp4_256_sparse_down_rows_planned(j.blob + jf.down_off, (int) jf.n_embd, ff, sb.sparse_plan, j.out, r0, r1);
-#endif
         else mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
         return;
     }
@@ -225,17 +221,7 @@ void ExpertPool::native_quantize(int e) {
         float* up[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) up[t] = sb.ff[t];
         stq_up_finish_relu2(isa, jf, mjobs_[e].blob, mjobs_[e].nt, up);
-        if (jf.sparse_down) {
-#if defined(__x86_64__) || defined(_M_X64)
-            static const bool avx512 = cpu_avx512_novbmi_ok();
-            if (!avx512 && cpu_avx2_ok()) {
-                const float* ff[MAXT];
-                for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-                mxfp4_256_sparse_down_plan(ff, mjobs_[e].nt, (int) jf.n_ff, sb.sparse_plan);
-            }
-#endif
-            return;
-        }
+        if (jf.sparse_down) return;
         if (stq_pair_supported(jf.d_type)) {
             const int ne = (int) jf.n_embd, nf = (int) jf.n_ff;
             const uint8_t* suh_d = mjobs_[e].blob + jf.bytes - jf.tail + 2 * (size_t) (ne + nf);
@@ -246,17 +232,7 @@ void ExpertPool::native_quantize(int e) {
         for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(jf, sb.ff[t], sb.hq[t]);
         return;
     }
-    if (jf.sparse_down) {
-#if defined(__x86_64__) || defined(_M_X64)
-        static const bool avx512 = cpu_avx512_novbmi_ok();
-        if (!avx512 && cpu_avx2_ok()) {
-            const float* ff[MAXT];
-            for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-            mxfp4_256_sparse_down_plan(ff, mjobs_[e].nt, (int) jf.n_ff, sb.sparse_plan);
-        }
-#endif
-        return;
-    }
+    if (jf.sparse_down) return;
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
         const Exl3Isa isa = exl3_isa();
         float* gp[MAXT];

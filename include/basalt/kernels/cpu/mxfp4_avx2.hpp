@@ -32,29 +32,6 @@ void mxfp4_256_down_rows_base(const uint8_t* w, size_t row_bytes, int n, const v
 void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                               float* const* out, int r0, int r1);
 
-/// Precomputed per-token and union non-zero column bitmasks for sparse column-major MXFP4 W_down.
-struct SparseDownPlan {
-    static constexpr int kMaxTokens = 8;
-    static constexpr int kMaxGroups = 16384 / 32;
-    uint32_t masks[kMaxTokens][kMaxGroups];
-    uint16_t active_cg[kMaxTokens][kMaxGroups];
-    uint16_t n_active[kMaxTokens];
-    // Per 4-token chunk (0: tokens 0..3, 1: tokens 4..7) union masks for correlated multi-token dispatch.
-    uint32_t u_masks[2][kMaxGroups];
-    uint16_t u_cg[2][kMaxGroups];
-    uint16_t u_active[2];
-    bool use_union[2];
-    int nt = 0;
-    int n_ff = 0;
-};
-
-/// Scan `ff[0..nt-1][0..n_ff-1]` once per expert to build per-token non-zero column bitmasks for sparse W_down.
-void mxfp4_256_sparse_down_plan(const float* const* ff, int nt, int n_ff, SparseDownPlan& plan);
-
-/// mxfp4_256_sparse_down_rows using a precomputed SparseDownPlan (avoids re-scanning `ff` per row slice).
-void mxfp4_256_sparse_down_rows_planned(const uint8_t* w_colmajor, int n_embd, const float* const* ff,
-                                        const SparseDownPlan& plan, float* const* out, int r0, int r1);
-
 /// mxfp4_512_sparse_down_rows (mxfp4_avx512.hpp) in AVX2 + FMA, bit for bit the same outputs: out[t][r] = sum_c
 /// w[r][c] * ff[t][c] in FP32 for rows [r0, r1) (multiples of 64) of a column-major W_down, reading only the columns
 /// where some token's ff[t][c] != 0. Requires mxfp4_sparse_down_fits and cpu_avx2_ok().
