@@ -16,6 +16,7 @@ struct StqDenseMat {
     const uint16_t* svh = nullptr;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
+    int window = 16;
 };
 
 /// Carved device scratch for dense STQ decode calls of up to R rows.

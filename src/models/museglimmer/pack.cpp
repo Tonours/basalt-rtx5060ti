@@ -4,6 +4,7 @@
 #include "models/museglimmer/model.hpp"
 
 #include "basalt/model/pack_json.hpp"
+#include "basalt/models/museglimmer/draft_glue.hpp"
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -74,6 +75,20 @@ bool stq_layout_header(const std::string& text, std::string& codebook, bool& cod
 }
 
 }  // namespace
+
+bool drafter_is_stq(const Pack& p) {
+    const auto stq = [&](const std::string& name) {
+        const TensorRef* t = p.find("dflash." + name + ".weight");
+        return t && t->rate_n > 0;
+    };
+    const DraftGeometry& d = p.geo.draft;
+    bool all = d.layers > 0 && draft_glue_fits(p.geo.n_embd, d.conv_group, d.hd, d.layers, draft_ring_cells(d));
+    for (int j = 0; all && j < kTaps; ++j) all = stq("fc." + std::to_string(j));
+    for (int l = 0; all && l < d.layers; ++l)
+        for (const char* m : {"attn_conv", "attn_qkv", "attn_output", "ffn_conv", "ffn_gate", "ffn_up", "ffn_down"})
+            all = all && stq("blk." + std::to_string(l) + "." + m);
+    return all;
+}
 
 bool text_table(Pack& p, std::string& err) {
     const Geometry& g = p.geo;
@@ -257,6 +272,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
+    g.draft.stq = drafter_is_stq(p);
     if (!text_table(p, err)) {
         err = path + ": " + err;
         return false;

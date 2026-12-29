@@ -32,16 +32,23 @@ void Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
-                      bool tree, int64_t remaining) {
+                      bool tree, int64_t remaining, bool vhead, bool vhead_greedy) {
+    const bool use_vhead = vhead && head > 0 && !m_.cut().split() && !m_.pack().mx8 && m_.has_head_screen() &&
+                           x_->head_scr != nullptr && vhead_x_ != nullptr;
+    const bool use_vgreedy = use_vhead && vhead_greedy;
+    if (!claim(err)) return false;
+    tree_head_ = false, head_rows_ = 0;   // the last window's head is gone
     stage(tokens, rows, pos0, positions);
     if (tree)
-        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kTreeNodes * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     int64_t min_pos = pos0;
     if (positions)
         for (int i = 0; i < rows; ++i) min_pos = std::min<int64_t>(min_pos, positions[i]);
     const int64_t dma_prefix = m_.kv_host_vmm() ? host_dma_prefix(min_pos) : 0;
-    const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) (dma_prefix >> 14) << 40) |
+    const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) use_vhead << 61) |
+                         ((uint64_t) use_vgreedy << 60) | ((uint64_t) (dma_prefix >> 14) << 40) |
                          ((uint64_t) head << 8) | (uint64_t) rows;
+    head_exact_ = head == 0 || !use_vhead;
     if (m_.cut().split()) {
         // A rejection can rewind the next window. Only trust the prefix before its first write.
         mirrored_ = std::min(mirrored_, min_pos);
@@ -59,7 +66,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
-        body(rows, head, logits_, tree, dma_prefix);
+        body(rows, head, logits_, tree, dma_prefix, use_vhead, use_vgreedy);
         return check(err);
     }
     auto sync_before_eviction = [&] {
@@ -82,7 +89,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     core::CapturedGraph gr;
     bool ok = gr.begin(stream_, err);
     if (ok) {
-        body(rows, head, logits_, tree, dma_prefix);
+        body(rows, head, logits_, tree, dma_prefix, use_vhead, use_vgreedy);
         ok = gr.end(stream_, err) && gr.launch(stream_, err);
     }
     if (ok) {
@@ -97,7 +104,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         graphs_.clear();
         direct_.clear();
         nocapture_.insert(key);
-        body(rows, head, logits_, tree, dma_prefix);
+        body(rows, head, logits_, tree, dma_prefix, use_vhead, use_vgreedy);
         return check(err);
     }
     return false;
@@ -110,6 +117,20 @@ bool Session::check(std::string& err) {
         return false;
     }
     return true;
+}
+
+bool Session::claim(std::string& err) {
+    if (!sh_->draft_done || cudaStreamWaitEvent(stream_, sh_->draft_done, 0) == cudaSuccess) return true;
+    if (check(err)) err = "the shared scratch cannot be waited for";
+    return false;
+}
+
+bool Session::leave(std::string& err) {
+    const bool told = !sh_->draft_done || cudaEventRecord(sh_->draft_done, stream_) == cudaSuccess;
+    if (check(err) && told) return true;
+    if (err.empty()) err = "the shared scratch cannot be left running";
+    cudaStreamSynchronize(stream_);
+    return false;
 }
 
 // The caches of layer l for the rows of the call: the batch window's segments, or this session's own.
@@ -134,7 +155,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.pos = a.pos + r0;
         g.gate = a.gate + (size_t) r0 * a.ld_gate;
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
-        if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
+        g.stq_r0 = a.stq_r0 + r0;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
@@ -190,7 +211,7 @@ void Session::adapt(const Shared& x, int l, std::initializer_list<std::pair<At, 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
-void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_prefix) {
+void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_prefix, bool vhead, bool vhead_greedy) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
@@ -209,8 +230,30 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
+    if (vhead && !m_.pack().mx8 && m_.has_head_screen() && x.head_scr && vhead_x_) {
+        cudaMemcpyAsync(vhead_x_, x.act, (size_t) head * (size_t) E * 2, cudaMemcpyDeviceToDevice, stream_);
+        nvfp4_head_screen_verify(m_.head_screen(), hm.w, hm.scale, x.act, head, (int) g_.n_vocab, g_.out_mult,
+                                 g_.softcap, cand_, x.head_scr, x.hraw, stream_, vhead_greedy ? pick_ : nullptr);
+        return;
+    }
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+}
+
+bool Session::ensure_exact_logits(std::string& err) {
+    if (head_exact_ || head_rows_ <= 0) return true;
+    if (!vhead_x_) {
+        err = "the window's states are gone";
+        return false;
+    }
+    const Mat& hm = m_.head();
+    const int rows = tree_head_ ? kept_[head_rows_ - 1] + 1 : head_rows_;
+    if (!claim(err)) return false;
+    product(*x_, hm, x_->hraw, hm.rows, rows, vhead_x_, stream_);
+    softcap_rows(x_->hraw, hm.rows, rows, g_.n_vocab, g_.out_mult, g_.softcap, logits_, stream_);
+    head_exact_ = check(err) && cudaStreamSynchronize(stream_) == cudaSuccess;
+    if (!head_exact_ && err.empty()) err = "the head failed";
+    return head_exact_;
 }
 
 // Stage `[0..prefix-1]` via DMA (Prefix), `[prefix..last]` via SM kernel (Tail), or `[0..last]` (Full) into `x.kv_k[buf]`.
@@ -308,22 +351,31 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             cudaEventRecord(x.kv_copy_done[0], x.kv_copy);
         }
     }
-    for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
+    bool qgkv_prepped = false;
+    for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act (or x.stq when qgkv_prepped)
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
-        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        const bool paired = share && heads_->mirror[(size_t) l].k;
+        const bool fuse_qgkv = !adapted_ && !paired && w.stq_qgkv.blob;
+        if (w.stq_qgkv.blob) {
+            float* y = fuse_qgkv ? nullptr : x.qg;
+            if (qgkv_prepped) stq_dense_gemm_prepped(dense_of(w.stq_qgkv), y, QG, rows, x.stq, st);
+            else stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, y, QG, rows, x.stq, st);
+        } else {
+            product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        }
+        qgkv_prepped = false;
         adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+        if (fuse_qgkv) p.qgkv = stq_inner(dense_of(w.stq_qgkv), rows, x.stq);
         p.pos = pos;
         p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
         p.sh = s;
         p.kv_type = m_.layer_kv_type(l);
-        p.q_out = x.qp;
+        p.q_out = x.qp, p.decode = !paired;
         p.kv = kv_segs(l);
         p.tree = tree_pos;
-        const bool paired = share && heads_->mirror[(size_t) l].k;
         p.warm_keys = paired || (m_.layer_host_vmm(l) && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
         int used_buf = -1;
@@ -349,7 +401,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             }
         }
         Attn a;
-        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
+        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.qgkv = p.qgkv, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
         // chunk_bound already reaches its 64-block limit at 1024 keys. The grid can cover the whole context
         // on every replay. Each row still selects its own chunks from its staged position on the device.
@@ -369,55 +421,83 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         if (paired) capture_heads(*share, a, l, rows, st);
         else attn_rows(a, qd, rows, st);
         if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
-        if (o_fused) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        const bool fuse_o = o_fused && !adapted_ && !m_.pack().mx8 && w.stq_gate.blob && w.stq_up.blob;
+        if (o_fused) stq_dense_gemm_prepped(dense_of(w.stq_o), fuse_o ? nullptr : x.tmp, E, rows, x.stq, st);
         else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.act, true, x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
-        adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
-        // the post-attention norm and residual, then the MLP's input
-        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
-        // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
-        if (m_.pack().mx8) {
-            mx8_mlp(x, w, rows, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob &&
-                   (touched(l, At::MlpGate) || touched(l, At::MlpUp) || touched(l, At::Down))) {
-            float* up = x.gu + (size_t) x.R * g_.n_ff;
-            stq_dense_gemm(dense_of(w.stq_gate), x.act, true, x.gu, g_.n_ff, rows, x.stq, st);
-            stq_dense_gemm(dense_of(w.stq_up), x.act, true, up, g_.n_ff, rows, x.stq, st);
-            adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
-            bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
-            stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
-                          x.stq, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob) {
-            stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
-                             nullptr, rows, x.stq, st);
-            product(x, w.down, x.mlp, E, rows, x.act_h, st);
-        } else if (touched(l, At::MlpGate) || touched(l, At::MlpUp)) {   // the fused call shows neither product
-            float* up = x.gu + (size_t) x.R * g_.n_ff;
-            product(x, w.gate, x.gu, g_.n_ff, rows, x.act, st);
-            product(x, w.up, up, g_.n_ff, rows, x.act, st);
-            adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
-            bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
+        if (!fuse_o) adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
+        const bool next_stq_qgkv = !adapted_ && (l + 1 < g_.n_layers && l + 1 < l1 && m_.layer(l + 1).stq_qgkv.blob);
+        bool fused_down = false;
+        // the post-attention norm and residual, then the MLP's input (fused into STQ Hadamard+scale when STQ MLP)
+        if (!adapted_ && !m_.pack().mx8 && w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+            add_norm_stq(x.x, fuse_o ? x.stq.inner_u : x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps,
+                         w.stq_gate.suh(), w.stq_up.suh(), x.stq.act_hi, x.stq.act_inv, rows, E, st,
+                         fuse_o ? w.stq_o.svh() : nullptr, fuse_o ? stq_dense_parts(dense_of(w.stq_o), rows) : 1);
+            fused_down = next_stq_qgkv;
+            stq_dense_mlp_prepped(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down),
+                                  fused_down ? nullptr : x.mlp, E, rows, x.stq, st);
+        } else if (!adapted_ && !m_.pack().mx8 && w.stq_gate.blob && w.stq_up.blob) {
+            add_norm_stq(x.x, fuse_o ? x.stq.inner_u : x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps,
+                         w.stq_gate.suh(), w.stq_up.suh(), x.stq.act_hi, x.stq.act_inv, rows, E, st,
+                         fuse_o ? w.stq_o.svh() : nullptr, fuse_o ? stq_dense_parts(dense_of(w.stq_o), rows) : 1);
+            stq_dense_swiglu_prepped(dense_of(w.stq_gate), dense_of(w.stq_up), static_cast<uint16_t*>(x.act_h),
+                                     nullptr, rows, x.stq, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else {
-            wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
-            c.K = E;
-            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
-            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
-            c.n = 2;
-            c.epi = wg::Epilogue::SwiGLU;
-            c.act_out = x.act_h;
-            wg::gemm(c, x.act, rows, x.ws, st);
-            if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
-            else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+            if (m_.pack().mx8) {
+                mx8_mlp(x, w, rows, st);
+            } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob &&
+                       (touched(l, At::MlpGate) || touched(l, At::MlpUp) || touched(l, At::Down))) {
+                float* up = x.gu + (size_t) x.R * g_.n_ff;
+                stq_dense_gemm(dense_of(w.stq_gate), x.act, true, x.gu, g_.n_ff, rows, x.stq, st);
+                stq_dense_gemm(dense_of(w.stq_up), x.act, true, up, g_.n_ff, rows, x.stq, st);
+                adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
+                bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
+                stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
+            } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+                stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
+                              x.stq, st);
+            } else if (w.stq_gate.blob && w.stq_up.blob) {
+                stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
+                                 nullptr, rows, x.stq, st);
+                product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            } else if (touched(l, At::MlpGate) || touched(l, At::MlpUp)) {   // the fused call shows neither product
+                float* up = x.gu + (size_t) x.R * g_.n_ff;
+                product(x, w.gate, x.gu, g_.n_ff, rows, x.act, st);
+                product(x, w.up, up, g_.n_ff, rows, x.act, st);
+                adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
+                bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
+                product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            } else {
+                wg::Call c;
+                c.fmt = wg::Format::Nvfp4;
+                c.K = E;
+                c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
+                c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
+                c.n = 2;
+                c.epi = wg::Epilogue::SwiGLU;
+                c.act_out = x.act_h;
+                wg::gemm(c, x.act, rows, x.ws, st);
+                if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
+                else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            }
         }
         adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
         FfnEnd fe;
-        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+        fe.x = x.x, fe.mlp = fused_down ? x.stq.inner_u : x.mlp, fe.mlp_svh = fused_down ? w.stq_down.svh() : nullptr;
+        if (fused_down) fe.mlp_parts = stq_dense_parts(dense_of(w.stq_down), rows);
+        fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            fe.next_w = m_.layer(l + 1).attn_norm;
+            if (next_stq_qgkv) {
+                fe.stq_suh = m_.layer(l + 1).stq_qgkv.suh();
+                fe.stq_hi = x.stq.act_hi;
+                fe.stq_inv = x.stq.act_inv;
+                qgkv_prepped = true;
+            } else {
+                fe.act = x.act;
+            }
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
@@ -442,7 +522,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
-                             const int32_t* offsets) {
+                             const int32_t* offsets, bool pre_picked) {
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;
@@ -465,8 +545,13 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
     }
     sampling_ = sp;
-    sp.row_offsets = offsets;
-    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    if (!pre_picked) {
+        sp.row_offsets = offsets;
+        if (head_exact_)
+            bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+        else
+            bk::sample_lists(cand_.ids, cand_.logits, cand_.n, kHeadCandidates, rows, g_.n_vocab, sp, pick_, st);
+    }
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;

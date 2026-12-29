@@ -25,8 +25,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::museglimmer {
@@ -102,9 +104,9 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     const DraftGeometry& d = g.draft;
     if (d.layers == 0) return;
     // the drafter's products (drafter.cpp): a tap's block of fc, q k v, o, gate and up, down, k v of the context, the
-    // convolutions' kernel projections and the selector's (BF16)
+    // convolutions' kernel projections and the selector's (BF16), the head's basis
     const int64_t dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
-    wg::Call dc[7];
+    wg::Call dc[8];
     for (wg::Call& x : dc) x.fmt = wg::Format::Nvfp4;
     dc[0].K = E, dc[0].m[0].rows = E;
     dc[1].K = E, dc[1].m[0].rows = dq, dc[1].m[1].rows = dc[1].m[2].rows = dk, dc[1].n = 3;
@@ -113,6 +115,7 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     dc[4].K = d.n_ff, dc[4].m[0].rows = E;
     dc[5].fmt = wg::Format::Bf16, dc[5].K = E, dc[5].m[0].rows = 4 * E / d.conv_group;
     dc[6].fmt = wg::Format::Bf16, dc[6].K = E, dc[6].m[0].rows = d.rank;
+    dc[7].K = E, dc[7].m[0].rows = kDraftHeadBasisRows;
     for (const wg::Call& x : dc) {
         wg::workspace_need(x, p, t);
         partial = std::max(partial, p);
@@ -745,6 +748,32 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
+    if (!pack_.mx8 && !cut_.split() && head_.w && head_.scale &&
+        nvfp4_head_screen_supported(head_.K, head_.rows) && !std::getenv("BASALT_NO_HEAD_SCREEN")) {
+        const size_t sb = nvfp4_head_screen_bytes(head_.rows);
+        const core::OnDevice on(device_);
+        const uint64_t floor_graphs =
+            kv_floor_ != 0 && sessions.size() > 1 ? (uint64_t) (sessions.size() - 1) * kSessionGraphs : 0;
+        const uint64_t need_pool =
+            std::max<uint64_t>(one_conv(0) + floor_extras_[0] + floor_graphs,
+                               (uint64_t) sessions.size() * (least_ + kSessionGraphs + 16 * kMiB));
+        if (pool_room(0) >= need_pool + sb + 64 * kMiB) {
+            load_dev_ = device_;
+            if (void* buf = device_buf(sb)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                nvfp4_head_screen_pack(head_.w, head_.rows, buf, head_screen_, clear_streams_[0]);
+                if (cudaStreamSynchronize(clear_streams_[0]) == cudaSuccess) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    basalt::log::info("basalt museglimmer",
+                                      "head screen: one bit a weight, draft and verify (%.1f MiB, packed in %.0f ms)",
+                                      (double) sb / (double) kMiB, ms);
+                } else {
+                    cudaGetLastError();
+                    head_screen_ = Nvfp4HeadScreen{};
+                }
+            }
+        }
+    }
     std::vector<core::KvFloorCheck> floors;
     uint64_t all = 0;
     const uint64_t active_slots = std::max<uint64_t>((uint64_t) sessions.size(), 1);

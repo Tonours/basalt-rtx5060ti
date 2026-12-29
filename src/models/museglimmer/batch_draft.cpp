@@ -15,42 +15,66 @@ void Session::draft_layers(const int32_t* tok, const int32_t* bpos, const spec::
                            cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
     const DraftScratch& d = sh_->draft;
-    embed_tokens(m_, tok, R, d.x, s, false);
+    embed_tokens(m_, tok, R, d.x, s, false, {w.g.mask_id, d.mask});
+    if (w.g.stq) {
+        stq_block_layers(w, g_, d, sh_->stq, bpos, seg, S, r0, R, s);
+        return;
+    }
     spec::dflash2::Scratch<float> sc;
     sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
     sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = bpos;
-    DraftOps ops{w, g_, d.act, d.xn, sh_->ws, s, d.act_h};
+    DraftOps ops{w, g_, d.act, d.xn, sh_->ws, sh_->stq, s, d.act_h};
     spec::dflash2::block_layers(ops, w.g.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
 }
 
-// The normed rows `packed` through the model's head and the selector's projection.
-void Session::draft_head(const void* packed, int rows, cudaStream_t s) {
+// The normed rows `packed` through the selector's projection and the model's head (factored, 1-bit screened, or exact).
+// Returns true when `sh_->draft.lp` already holds the top-k logprobs for all `rows`.
+bool Session::draft_head(const void* packed, int rows, cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
+    const DraftGeometry& dg = w.g;
     const Shared& sh = *sh_;
+    const DraftScratch& d = sh.draft;
     const Mat& hm = m_.head();
-    product(sh, hm, sh.hraw, hm.rows, rows, packed, s);
-    // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
-    // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
-    // the selector's walk weighs the logprobs' spread: more drafts from the plain rows are kept); the logprobs
-    // read them in place, their first n_vocab of each row
     wg::Call cs;
     cs.fmt = wg::Format::Bf16;
     cs.K = g_.n_embd;
-    cs.m[0] = {(const uint8_t*) w.sel_h, w.g.rank, nullptr, sh.draft.sel, w.g.rank};
+    cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
     wg::gemm(cs, packed, rows, sh.ws, s);
+    const bool factored = w.head.factor != nullptr && rows <= d.lp_rows;
+    const bool screened = !factored && m_.has_head_screen() && d.head_scr != nullptr && rows <= d.lp_rows;
+    if (factored) {
+        wg::Call cb;
+        cb.fmt = wg::Format::Nvfp4;
+        cb.K = g_.n_embd;
+        cb.m[0] = {w.head.basis, kDraftHeadBasisRows, w.head.basis_scale, d.z, kDraftHeadBasisRows};
+        wg::gemm(cb, packed, rows, sh.ws, s);
+        const uint8_t* exact_scales = m_.has_head_screen() ? m_.head_screen().exact : nullptr;
+        const int64_t exact_rows = exact_scales ? std::min<int64_t>(m_.head_screen().V_pad, kHeadScreenExactRows) : 0;
+        draft_head_logprobs(w.head, d.z, kDraftHeadBasisRows, hm.w, hm.scale, static_cast<const uint16_t*>(packed),
+                            g_.n_embd, rows, (int) g_.n_vocab, dg.top_k, d.lp, d.head_scr, s, exact_scales, exact_rows);
+        return true;
+    }
+    if (screened) {
+        nvfp4_head_screen_logprobs(m_.head_screen(), hm.w, hm.scale, static_cast<const uint16_t*>(packed), rows,
+                                   (int) g_.n_vocab, dg.top_k, d.lp, d.head_scr, sh.hraw, s);
+        return true;
+    }
+    product(sh, hm, sh.hraw, hm.rows, rows, packed, s);
+    return false;
 }
 
 // A single block's best-first tree over the head's rows 0 .. B - 2 (`tok`: the block's tokens, `anchor`: its first).
-void Session::draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s) {
+void Session::draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, bool have_lp, cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
     const DraftScratch& d = sh_->draft;
-    bk::row_logprobs(sh_->hraw, B - 1, (int) g_.n_vocab, tok + 1, w.g.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+    if (!have_lp)
+        bk::row_logprobs(sh_->hraw, B - 1, (int) g_.n_vocab, tok + 1, w.g.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
     bk::candidate_tree(d.lp, bk::kLogprobStride, w.g.top_k, d.sel, w.pred, w.succ, w.g.rank, anchor, B - 1,
                        std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
 }
 
-// A lone session's block. Its tokens and positions go to the card in one copy and its kernels read them there, so while the
-// rings hold the block's whole window the pass replays from a graph; else their lowest position is an argument of a direct one.
+// A lone session's block. Its tokens, positions and clamped min_pos go to the card in one copy and its kernels read them
+// there, so the pass replays from a graph even when the rings start past 0.
 void Session::draft_solo(int32_t anchor, int64_t pos, int B) {
     const DraftWeights& w = m_.drafter();
     const DraftScratch& d = sh_->draft;
@@ -58,22 +82,22 @@ void Session::draft_solo(int32_t anchor, int64_t pos, int B) {
     ds.blk_h[0] = anchor;
     std::fill(ds.blk_h + 1, ds.blk_h + B, w.g.mask_id);
     fill_positions(ds.blk_h + B, B, pos);
-    cudaMemcpyAsync(ds.blk, ds.blk_h, (size_t) B * 4 * 4, cudaMemcpyHostToDevice, stream_);
-    const int32_t *tok = ds.blk, *bpos = ds.blk + B;
-    const bool dev = can_graph_draft(ds.from, pos, w.g.window);
+    ds.blk_h[4 * B] = (int32_t) std::clamp<int64_t>(ds.from, 0, pos);
+    cudaMemcpyAsync(ds.blk, ds.blk_h, (size_t) (4 * B + 1) * 4, cudaMemcpyHostToDevice, stream_);
+    const int32_t *tok = ds.blk, *bpos = ds.blk + B, *min_pos_dev = ds.blk + 4 * B;
     const auto pass = [&] {
-        const spec::dflash2::Seg seg{ds.dk.data(), ds.dv.data(), pos, B, ds.cells, dev ? 0 : ds.from, dev ? bpos : nullptr};
+        spec::dflash2::Seg seg{ds.dk.data(), ds.dv.data(), pos, B, ds.cells, 0, bpos, min_pos_dev};
         const int r0[2] = {0, B};
+        bool have_lp = false;
         {
             bk::PdlScope pdl(true, true);
             draft_layers(tok, bpos, &seg, 1, r0, B, stream_);
             wg::norm_pack(d.x + g_.n_embd, w.norm, w.g.eps, g_.n_embd, B - 1, d.act, nullptr, stream_);
-            draft_head(d.act, B - 1, stream_);
+            have_lp = draft_head(d.act, B - 1, stream_);
         }
-        draft_tree(ds, tok, tok, B, stream_);
+        draft_tree(ds, tok, tok, B, have_lp, stream_);
     };
-    if (dev) run_solo(block_graph_, d, B, B - 1, pass);
-    else pass();
+    run_solo(block_graph_, d, B, B - 1, pass);
 }
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
@@ -160,6 +184,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         const int limit = end == act.size() ? total : act[end].row;
         const int base = combine ? 0 : start;
         const int Rh = limit - base;
+        bool have_lp = false;
         {
             bk::PdlScope pdl(true, true);
             draft_layers(d.tok, d.bpos, seg, S, r0, R, s);
@@ -176,20 +201,22 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             auto* packed = static_cast<uint16_t*>(combine ? d.dact : d.act);
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             if (combine && end < act.size()) continue;
-            draft_head(packed, Rh, s);
+            have_lp = draft_head(packed, Rh, s);
         }
         for (size_t a = combine ? 0 : a0; a < end; ++a) {
             const Block& b = act[a];
             DraftState& ds = *ss[b.slot]->ds_;
             if (tree) {   // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
-                draft_tree(ds, d.tok, ds.anchor, B, s);
+                draft_tree(ds, d.tok, ds.anchor, B, have_lp, s);
                 continue;
             }
             const int row = b.row - base;
+            const float* lp_row = have_lp ? (d.lp + (size_t) row * bk::kLogprobStride) : d.lp;
             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
-                             d.lp_scratch, s, m_.head().rows);
-            bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
+            if (!have_lp)
+                bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
+                                 d.lp_scratch, s, m_.head().rows);
+            bk::candidate_path(lp_row, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
                                ds.anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
@@ -228,8 +255,20 @@ void Session::batch_commit(const model::BatchView& v, float* dacc_o, void* dact_
     const wg::Workspace& ws = ws_o ? *ws_o : sh_->ws;
     const cudaStream_t s = v.stream;
     const int R = v.w.rows, E = g_.n_embd;
+    if (dg.stq && !dacc_o) {
+        DraftRings to;
+        const DraftState* ds[kernels::kWindowSegsMax];
+        to.segs.n = v.n, to.segs.row0[v.n] = R, to.cap = ds_->cells;
+        for (int i = 0; i < v.n; ++i) {
+            to.segs.row0[i] = v.w.segs[(size_t) i].row0;
+            to.cell0_dev[i] = io + x_->R + to.segs.row0[i];   // the segment's first position (stage)
+            ds[i] = static_cast<Session*>(v.ss[i])->ds_.get();
+        }
+        stq_context_layers(w, g_, d, sh_->stq, dacc, to, ds, R, s);
+        return;
+    }
     wg::norm_pack(dacc, w.hidden_norm, dg.eps, E, R, dact, nullptr, s);
-    DraftOps ops{w, g_, dact, nullptr, ws, s};
+    DraftOps ops{w, g_, dact, nullptr, ws, sh_->stq, s};
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps{};
     ps.n = v.n;
