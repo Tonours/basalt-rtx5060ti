@@ -96,7 +96,24 @@ struct Seg {
     int64_t cap = 0;
     int64_t min_pos = 0;
     const int32_t* pos_dev = nullptr;   ///< a captured pass's position on the device (pos at capture), else null
+    const int32_t* min_pos_dev = nullptr;   ///< optional device min_pos for captured passes
 };
+
+/// What layer l's attention reads for a block (kernels::gqa_window_attn_segs).
+inline kernels::GqaWindowSeg attn_seg(const Seg& g, int l, int window) {
+    kernels::GqaWindowSeg a;
+    a.k_cache = g.dk[l];
+    a.v_cache = g.dv[l];
+    a.pos0 = g.pos;
+    a.T = g.B;
+    a.hi = g.pos + g.B;
+    a.window = window;
+    a.cap = g.cap;
+    a.min_pos = g.min_pos_dev ? 0 : std::clamp<int64_t>(g.min_pos, 0, g.pos);   // context below min_pos is gone
+    a.pos_dev = g.pos_dev;
+    a.min_pos_dev = g.min_pos_dev;
+    return a;
+}
 
 /// Whether `Ops` runs the glue fused (see the top) for a residual of X.
 template <class Ops, class X>
@@ -152,15 +169,7 @@ void block_layers(Ops& ops, int n_layers, const Shape& sh, const Scratch<X>& b, 
             kernels::attn_qk_prepare(b.bq + q0 * AQ, b.bk + q0 * sh.n_kv * sh.head_dim, b.bv + q0 * sh.n_kv * sh.head_dim,
                                      D.q_norm, D.k_norm, sh.eps, sh.rope, b.bpos + q0 * 3, g.B, sh.n_head, sh.n_kv,
                                      b.bqo + q0 * AQ, g.dk[l], g.dv[l], g.pos, s, sh.head_dim, false, g.cap, g.pos_dev);
-            gs[k].k_cache = g.dk[l];
-            gs[k].v_cache = g.dv[l];
-            gs[k].pos0 = g.pos;
-            gs[k].T = g.B;
-            gs[k].hi = g.pos + g.B;
-            gs[k].window = sh.window;
-            gs[k].cap = g.cap;
-            gs[k].min_pos = std::clamp<int64_t>(g.min_pos, 0, g.pos);   // context below min_pos is gone
-            gs[k].pos_dev = g.pos_dev;
+            gs[k] = attn_seg(g, l, sh.window);
         }
         // every block's attention in one launch (a drafter's rows: the launch shape may differ from a lone block's)
         if constexpr (fused) {
