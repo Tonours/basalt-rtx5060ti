@@ -273,10 +273,39 @@ void gu_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float*
         for (int r = r0; r < r1; ++r) ff[t][r] = swiglu(glu, s.v[0][t][r], s.v[1][t][r]);
 }
 
+inline float capped_relu2(float x, float c) noexcept {
+    const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
+    return v * v;
+}
+
+inline size_t stq_down_vec_off(const NativeFmt& f) noexcept {
+    return (f.relu2_cap > 0.f ? 2u : 4u) * (size_t) (f.n_embd + f.n_ff);
+}
+
+void up_relu2_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
+                    float* const* ff, int r0, int r1) {
+    const int ne = (int) f.n_embd;
+    const uint8_t* vec = blob + f.bytes - f.tail;
+    const uint8_t* suh = vec;
+    const uint8_t* svh = vec + 2 * (size_t) ne;
+    Scratch& s = scratch();
+    const Exl3Act* ap[kExl3MaxTokens];
+    for (int t = 0; t < nt; ++t) {
+        stq_prep(isa, x[t], suh, ne, s.a[t]);
+        ap[t] = &s.a[t];
+    }
+    stq_rows(isa, f.gu_type, blob + f.up_off, ne, ap, nt, ff, r0, r1);
+    const float c = f.relu2_cap;
+    for (int t = 0; t < nt; ++t) {
+        exl3_finish(isa, ff[t], svh, r0, r1);
+        for (int r = r0; r < r1; ++r) ff[t][r] = capped_relu2(ff[t][r], c);
+    }
+}
+
 void down_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
                 float* const* out, int r0, int r1) {
-    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
-    const uint8_t* vec = blob + f.bytes - f.tail + 4 * (ne + nf);   // suh_d, then svh_d
+    const int nf = (int) f.n_ff;
+    const uint8_t* vec = blob + f.bytes - f.tail + stq_down_vec_off(f);   // suh_d, then svh_d
     Scratch& s = scratch();
     const Exl3Act* ap[kExl3MaxTokens];
     for (int t = 0; t < nt; ++t) {
@@ -356,8 +385,8 @@ void stq_down_rows_prepped_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* b
 
 void stq_down_finish_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* out, int b0,
                             int b1) {
-    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
-    const uint8_t* svh_d = blob + f.bytes - f.tail + 4 * (ne + nf) + 2 * nf;
+    const int nf = (int) f.n_ff;
+    const uint8_t* svh_d = blob + f.bytes - f.tail + stq_down_vec_off(f) + 2 * (size_t) nf;
     for (int t = 0; t < nt; ++t) exl3_finish(isa, out[t], svh_d, b0 * kExl3Had, b1 * kExl3Had);
 }
 
@@ -368,6 +397,25 @@ void stq_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob,
     if (r0 >= r1) return;
     stq_down_rows_prepped_raw(isa, f, blob, d_act, nt, out, r0, r1);
     stq_down_finish_blocks(isa, f, blob, nt, out, r0 / kExl3Had, r1 / kExl3Had);
+}
+
+void stq_up_relu2_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
+                       float* const* ff, int r0, int r1) {
+    r0 = up128(r0);
+    r1 = up128(r1);
+    if (r0 >= r1) return;
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens)
+        up_relu2_group(isa, f, blob, x + t0, std::min(nt - t0, kExl3MaxTokens), ff + t0, r0, r1);
+}
+
+void stq_up_finish_relu2(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* u_buf) {
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* svh_u = blob + f.bytes - f.tail + 2 * (size_t) ne;
+    const float c = f.relu2_cap;
+    for (int t = 0; t < nt; ++t) {
+        exl3_finish(isa, u_buf[t], svh_u, 0, nf);
+        for (int r = 0; r < nf; ++r) u_buf[t][r] = capped_relu2(u_buf[t][r], c);
+    }
 }
 
 void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,

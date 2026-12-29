@@ -24,6 +24,20 @@ bool exl3_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff
 NativeExpertLayout exl3_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// Bytes of scratch `exl3_expert_grouped` needs for `cap_entries` entries.
 size_t exl3_expert_scratch_bytes(int64_t cap_entries, int64_t n_embd, int64_t n_ff);
+/// Bytes of scratch `exl3_up_relu2_q8_1` needs for gateless PAIR1 `W_up` (input split + raw up outputs).
+size_t exl3_up_relu2_scratch_bytes(int64_t cap_entries, int64_t n_embd, int64_t n_ff);
+/// Gateless PAIR1 `W_up` + capped ReLU^2 -> q8_1 blocks (and optional nonzero-code mask for sparse MXFP4 `W_down`).
+void exl3_up_relu2_q8_1(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                        const int32_t* n_groups, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                        const float* x, void* scratch, void* hq, uint32_t* act_mask, void* stream,
+                        int64_t grid_groups = 0);
+/// Bytes of one `n_out x n_in` matrix in standard block_mxfp8 blocks (132 bytes per 128 values), 256-byte aligned.
+size_t exl3_mxfp8_mat_bytes(int64_t n_in, int64_t n_out) noexcept;
+/// Dequantizes up to `n` PAIR1 matrices from device blob pointers `blobs[0..n)` directly into block_mxfp8 at
+/// `dst + i * dst_stride`, skipping experts with `bounds[i] == bounds[i + 1]` when `bounds` is non-null.
+void exl3_dequant_pair1_mat_mxfp8_dev(int type, int64_t n_in, int64_t n_out, size_t w_off, size_t suh_off,
+                                      size_t svh_off, const unsigned long long* blobs, const int32_t* bounds,
+                                      uint8_t* dst, size_t dst_stride, int n, void* stream);
 /// y = x for `n` floats: a token's activation kept for the grouped call.
 void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream);
 
