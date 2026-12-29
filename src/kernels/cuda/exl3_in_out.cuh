@@ -124,6 +124,37 @@ __global__ void __launch_bounds__(kHad) exl3_mid_v8_dev_kernel(const unsigned lo
                    0, nullptr, n_embd, n_ff, cap, swiglu_limit, 0.f, 0.f, descs, ent_expert_ids, ent_dst);
 }
 
+__global__ void __launch_bounds__(kHad) exl3_mid_relu2_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                              const int32_t* __restrict__ grp_start,
+                                                              const int32_t* __restrict__ n_groups,
+                                                              const float* __restrict__ up, ActRef ha, size_t vec_off,
+                                                              int n_embd, int n_ff, float relu2_cap) {
+    __shared__ float sm[kHad];
+    __shared__ float smax[4];
+    pdl_launch_dependents();
+    pdl_wait();
+    const int e = (int) blockIdx.y, g = group_of(grp_start, *n_groups, e);
+    if (g < 0) return;
+    exl3_mid_relu2_item(grp_ptr, up, ha, vec_off, n_embd, n_ff, relu2_cap, e, g, (int) blockIdx.x, threadIdx.x, sm, smax);
+}
+
+template<bool MASK>
+__global__ void __launch_bounds__(kHad) exl3_mid_relu2_q8_1_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                   const int32_t* __restrict__ grp_start,
+                                                                   const int32_t* __restrict__ n_groups,
+                                                                   const float* __restrict__ up,
+                                                                   Exl3Q81Block* __restrict__ hq,
+                                                                   uint32_t* __restrict__ act_mask, size_t vec_off,
+                                                                   int n_embd, int n_ff, float relu2_cap) {
+    __shared__ float sm[kHad];
+    pdl_launch_dependents();
+    pdl_wait();
+    const int e = (int) blockIdx.y, g = group_of(grp_start, *n_groups, e);
+    if (g < 0) return;
+    exl3_mid_relu2_q8_1_item<MASK>(grp_ptr, up, hq, act_mask, vec_off, n_embd, n_ff, relu2_cap, e, g, (int) blockIdx.x,
+                                   threadIdx.x, sm);
+}
+
 // out[dst[e]] = H (down inner) * svh_d.  Grid (n_embd / 128, cap).
 __device__ __forceinline__ void exl3_out_stage(unsigned bx, unsigned by, unsigned tx, float* sm,
                                                const unsigned long long* __restrict__ grp_ptr,
@@ -133,12 +164,13 @@ __device__ __forceinline__ void exl3_out_stage(unsigned bx, unsigned by, unsigne
                                                float* __restrict__ out, size_t vec_off,
                                                const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff,
                                                const Exl3ExpertDesc* __restrict__ descs = nullptr,
-                                               const int32_t* __restrict__ ent_expert_ids = nullptr) {
+                                               const int32_t* __restrict__ ent_expert_ids = nullptr,
+                                               bool gateless = false) {
     pdl_wait();
     const int e = by, g = group_of(grp_start, *n_groups, e);
     if (g < 0) return;
     exl3_out_item(grp_ptr, ent_dst, dn, out, vec_off, grp_vec_off, n_embd, n_ff, e, g, bx, tx, sm, true, descs,
-                  ent_expert_ids);
+                  ent_expert_ids, gateless);
 }
 
 __global__ void __launch_bounds__(kHad) exl3_out_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -146,10 +178,11 @@ __global__ void __launch_bounds__(kHad) exl3_out_kernel(const unsigned long long
                                                         const int32_t* __restrict__ n_groups,
                                                         const int32_t* __restrict__ ent_dst, const float* __restrict__ dn,
                                                         float* __restrict__ out, size_t vec_off,
-                                                        const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff) {
+                                                        const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff,
+                                                        bool gateless = false) {
     __shared__ float sm[kHad];
     exl3_out_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, grp_ptr, grp_start, n_groups, ent_dst, dn, out,
-                   vec_off, grp_vec_off, n_embd, n_ff);
+                   vec_off, grp_vec_off, n_embd, n_ff, nullptr, nullptr, gateless);
 }
 
 __global__ void __launch_bounds__(kHad) exl3_out_v8_dev_kernel(const unsigned long long* __restrict__ grp_ptr,

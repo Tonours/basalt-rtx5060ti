@@ -56,6 +56,7 @@
 #include "sampler_tail.cuh"
 #include "sampler_split.cuh"
 #include "sampler_sort.cuh"
+#include "sampler_lists.cuh"
 #include "sampler_wide.cuh"
 #include "sampler_compact.cuh"
 
@@ -327,6 +328,32 @@ void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int*
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "sample_rows_sorted launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void sample_lists(const int* ids, const float* logits, const int* n, int stride, int n_tokens, int n_vocab,
+                  const SamplerParams& p, int* out, void* stream) {
+    if (n_tokens <= 0 || n_vocab <= 0) return;
+    SamplerParams q = p;
+    int k = sampled_k(p.top_k, n_vocab);
+    if (p.greedy || p.temperature <= 0.0f) {   // a list of one leaves the chain nothing to choose
+        k = 1;
+        q.n_drawn = 0;
+        q.top_ids = nullptr;
+    }
+    const bool penalties = p.penalty_last_n > 0 &&
+                           (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
+    if (stride < 1 || stride > kSamplerListMax || k > kSelMax || penalties || p.logit_bias != nullptr ||
+        p.allow_mask != nullptr || p.row_seeds != nullptr || p.row_counters != nullptr) {
+        basalt::log::error("basalt", "sample_lists: %d entries a row, top_k %d: not a draw from lists", stride, p.top_k);
+        std::exit(1);
+    }
+    sampler_lists_kernel<<<(unsigned) n_tokens, kListWarps * 32, 0, (cudaStream_t) stream>>>(ids, logits, n, stride, n_vocab,
+                                                                                             q, k, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "sample_lists launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }

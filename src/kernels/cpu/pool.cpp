@@ -686,13 +686,19 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_d_parts_ = (std::max)(1, (int) f.n_embd / fused_d_gran_);
     }
     if (any_exl3) {
-        fused_gu_gran_ = (any_stq && f.n_ff % 32 == 0) ? 32 : 16;
-        fused_d_gran_ = kExl3Had;
-        const int gu_blks = (std::max)(1, (int) f.n_ff / fused_gu_gran_);
-        const int d_blks = (std::max)(1, (int) f.n_embd / fused_d_gran_);
-        fused_gu_parts_ = (std::min)(fused_gu_parts_, gu_blks);
-        // Keep down-proj at 128-row Hadamard block granularity (<=40 blocks) so E-core stragglers never hold 256-512 rows.
-        fused_d_parts_ = d_blks;
+        const bool gu_exl3 = exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type);
+        const bool d_exl3 = exl3_supported(f.d_type) || stq_pair_supported(f.d_type);
+        if (gu_exl3) {
+            fused_gu_gran_ = (any_stq && f.n_ff % 32 == 0) ? 32 : 16;
+            const int gu_blks = (std::max)(1, (int) f.n_ff / fused_gu_gran_);
+            fused_gu_parts_ = (std::min)(fused_gu_parts_, gu_blks);
+        }
+        if (d_exl3) {
+            fused_d_gran_ = kExl3Had;
+            const int d_blks = (std::max)(1, (int) f.n_embd / fused_d_gran_);
+            // Keep down-proj at 128-row Hadamard block granularity (<=40 blocks) so E-core stragglers never hold 256-512 rows.
+            fused_d_parts_ = d_blks;
+        }
     }
     if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
         const int cap = (std::max)(2, 0xffff / nb);
@@ -718,12 +724,12 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
     }
     // the split_by_groups lists cut rows their own way and keep the whole-expert quantize
-    fused_stq_ = nb > 0 && n_groups_ == 0 && f.n_ff % kExl3Had == 0 && f.n_ff <= kNativeMaxFF &&
+    fused_stq_ = nb > 0 && n_groups_ == 0 && f.relu2_cap <= 0.f && f.n_ff % kExl3Had == 0 && f.n_ff <= kNativeMaxFF &&
                  f.n_embd % kExl3Had == 0 && f.n_embd <= kExl3MaxN;
     for (int e = 0; fused_stq_ && e < nb; ++e) {
         const NativeFmt& jf = jobs[e].fmt ? *jobs[e].fmt : f;
-        fused_stq_ = stq_pair_supported(jf.gu_type) && stq_pair_supported(jf.d_type) && jf.n_ff == f.n_ff &&
-                     jf.n_embd == f.n_embd;
+        fused_stq_ = jf.relu2_cap <= 0.f && stq_pair_supported(jf.gu_type) && stq_pair_supported(jf.d_type) &&
+                     jf.n_ff == f.n_ff && jf.n_embd == f.n_embd;
     }
     if (fused_stq_) {
         // gate and up apart doubles the gate/up tasks; the down rows in parts of about kStqDownRows rows, cut at 32

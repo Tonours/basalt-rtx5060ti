@@ -617,12 +617,14 @@ add_executable(sampler_parity
     tests/kernels/sampler_parity_ref.cpp
     tests/kernels/sampler_parity_selftest_a.cpp
     tests/kernels/sampler_parity_selftest_b.cpp
-    tests/kernels/sampler_parity_split.cpp)
+    tests/kernels/sampler_parity_split.cpp
+    tests/kernels/sampler_parity_lists.cpp)
 target_include_directories(sampler_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(sampler_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME sampler_parity COMMAND sampler_parity --selftest)
 basalt_gpu_test(NAME sampler_split_parity COMMAND sampler_parity --split)
 basalt_gpu_test(NAME sampler_drawn_parity COMMAND sampler_parity --drawn)
+basalt_gpu_test(NAME sampler_lists_parity COMMAND sampler_parity --lists)
 # a greedy batch slot beside one with a thinking temperature
 if(BASALT_MODEL_QWEN4EXP)
   add_executable(slot_thinking_parity tests/models/qwen4exp/kernels/slot_thinking_parity.cpp)
