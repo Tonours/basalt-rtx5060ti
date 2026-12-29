@@ -161,21 +161,32 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             }
             continue;
         }
-        // With no top_k and top_p at 1, min_p alone ends the list: every row it can keep is within -log(min_p) of the best.
-        const bool to_depth = want && !(last && r.logits) && no_modifiers && r.sampling != nullptr && r.sampling->top_k <= 0 &&
-                              r.sampling->top_p == 1.0f && r.sampling->min_keep <= 1 && r.sampling->min_p <= 1.0f &&
-                              r.sampling->min_p >= std::exp(-kVheadDepth) && r.sampling->tfs_z <= 0.0f &&
-                              (r.sampling->typical_p <= 0.0f || r.sampling->typical_p >= 1.0f) && r.sampling->top_a <= 0.0f &&
-                              r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
-                              r.sampling->dyna_low == r.sampling->dyna_high;
-        const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
+        // 1-bit Hadamard verify head: vhead=2 fuses greedy argmax directly into pick_, vhead=1 leaves exact rescored
+        // candidate lists in cand_ for sample_lists (top_k <= 64, no modifiers/masks/penalties).
+        const bool screen_ok = m_.has_vhead_screen() && w_.R >= 16 && head > 0 && head <= w_.R;
+        const int vhead = !screen_ok ? 0 : want_greedy_only ? 2 : vhead_safe ? 1 : 0;
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
         bool compact = false;
         err.clear();
-        const int32_t* p = draw(r, t0, head, stream_, err, &compact);
+        const int32_t* p = nullptr;
+        if (vhead == 2) {
+            bk::SamplerParams sp;
+            if (r.sampling) sp = *r.sampling;
+            else { sp.greedy = true; sp.temperature = 0.f; }
+            sp.counter += (uint64_t) t0;
+            sp.logit_bias = draws_.bias();
+            sampling_ = sp;
+            history_len_ = 0;
+            if (const cudaError_t ce = cudaMemcpyAsync(pick_h_, pick_, (size_t) head * 4, cudaMemcpyDeviceToHost, stream_);
+                ce != cudaSuccess)
+                return {model::Status::Error, model::pick_failure_message("mistral5", "pick copy", {}, cudaGetErrorString(ce))};
+            p = pick_h_;
+        } else {
+            p = draw(r, t0, head, stream_, err, &compact);
+        }
         if (!p) return {model::Status::Error, model::pick_failure_message("mistral5", nullptr, err)};
         if (const cudaError_t se = core::window_sync::host_sync(stream_); se != cudaSuccess)
             return {model::Status::Error, model::pick_failure_message("mistral5", "host sync", {}, cudaGetErrorString(se))};

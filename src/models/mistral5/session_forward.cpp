@@ -793,8 +793,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         return;
     }
     bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
-    bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_,
-                 nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
+    mx_head_screen_verify(m_.vhead_screen(), m_.head().w, x, w.xq, head, (int) m_.head().rows, cand_, m_.vhead_scratch(),
+                          logits_, stream_, vhead > 1 ? pick_ : nullptr);
 }
 
 bool Session::ensure_exact_logits(std::string& err) {
@@ -839,13 +839,18 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
                         st);
     }
     sampling_ = sp;
-    if (compact) {
-        *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
-                   bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
-                                          (size_t) w_.R * g_.n_embd * sizeof(float), st);
+    if (!m_.tp2() && !head_exact_) {
+        if (compact) *compact = false;
+        bk::sample_lists(cand_.ids, cand_.logits, cand_.n, kHeadCandidates, rows, g_.n_vocab, sp, pick_, st);
+    } else {
+        if (compact) {
+            *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
+                       bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
+                                              (size_t) w_.R * g_.n_embd * sizeof(float), st);
+        }
+        if (!compact || !*compact)
+            bk::sample_tokens(active_logits(), rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     }
-    if (!compact || !*compact)
-        bk::sample_tokens(active_logits(), rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (const cudaError_t ce = cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st);
         ce != cudaSuccess) {
         err = std::string("pick copy: ") + cudaGetErrorString(ce);
