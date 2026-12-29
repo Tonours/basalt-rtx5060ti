@@ -262,61 +262,92 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #endif
     stamp(a, 2);
 
-    // ---- every load of the previous kernels' outputs, issued together
-    float xq[MAXT], xk[MAXT], xv[MAXT];
-    [[maybe_unused]] float zz[MAXT];
-#pragma unroll
-    for (int t = 0; t < MAXT; ++t) {
-        xq[t] = t < T ? a.qkv[(size_t) t * CL + lcq] : 0.0f;
-        xk[t] = t < T ? a.qkv[(size_t) t * CL + lck] : 0.0f;
-        xv[t] = t < T && rg == 1 ? a.qkv[(size_t) t * CL + lcv] : 0.0f;
-        if constexpr (!SPLIT && !PAIR) zz[t] = t < T && rg == 0 ? a.z[(size_t) t * value_dim + head * S + col] : 0.0f;
-    }
-    stamp(a, 3);
-    if (a.qkv_out != nullptr) {   // the raw channels at the full layout, for the commit
-        const bool own_qk = rank == 0 && head < hm.nkl;
-#pragma unroll
-        for (int t = 0; t < MAXT; ++t) {
-            if (t >= T) break;
-            if (own_qk) { a.qkv_out[(size_t) t * C + cq] = xq[t]; a.qkv_out[(size_t) t * C + ck] = xk[t]; }
-            if (rg == 1) a.qkv_out[(size_t) t * C + cv] = xv[t];
-        }
-    }
-
     // ---- conv + SiLU of the head's q and k channels (L2-normalized) and of the block's v columns
-    float yq[MAXT], yk[MAXT];
+    // Avoid MAXT-sized per-thread local arrays (xq/xk/xv/yq/yk/zz) so the compiler never spills to local memory:
+    // linear mode streams a 3-element shift window in registers, tree mode reads parent rows from L1-cached a.qkv,
+    // and pre-norm q/k land directly in sm.qn/sm.kn before in-place L2 normalization.
     const bool is_tree = PAIR || SUB ? TREE : a.tree_parent != nullptr;   // SUB, the peer mixer, runs no tree windows
-#pragma unroll
-    for (int t = 0; t < MAXT; ++t) {
-        if (t >= T) break;
-        yq[t] = is_tree ? conv_silu_tree<MAXT>(hq, wq, xq, t, a.tree_parent) : conv_silu<MAXT>(hq, wq, xq, t);
-        yk[t] = is_tree ? conv_silu_tree<MAXT>(hk, wk, xk, t, a.tree_parent) : conv_silu<MAXT>(hk, wk, xk, t);
-        float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
-        for (int o = 16; o > 0; o >>= 1) {
-            sq += __shfl_xor_sync(0xffffffffu, sq, o);
-            sk += __shfl_xor_sync(0xffffffffu, sk, o);
+    const bool own_qk = rank == 0 && head < hm.nkl;
+    stamp(a, 3);
+    if (is_tree) {
+        auto conv_tree_ch = [&](const float (&h)[3], const float (&w)[4], int lch, float xt, int p1, int p2, int p3) {
+            const float v2 = p1 >= 0 ? a.qkv[(size_t) p1 * CL + lch] : h[2];
+            const float v1 = p2 >= 0 ? a.qkv[(size_t) p2 * CL + lch] : (p1 >= 0 ? h[2] : h[1]);
+            const float v0 = p3 >= 0 ? a.qkv[(size_t) p3 * CL + lch] : (p2 >= 0 ? h[2] : (p1 >= 0 ? h[1] : h[0]));
+            const float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xt * w[3];
+            return sum / (1.0f + __expf(-sum));
+        };
+        for (int t = 0; t < T; ++t) {
+            const float xqt = a.qkv[(size_t) t * CL + lcq];
+            const float xkt = a.qkv[(size_t) t * CL + lck];
+            const float xvt = rg == 1 ? a.qkv[(size_t) t * CL + lcv] : 0.0f;
+            if (a.qkv_out != nullptr) {
+                if (own_qk) { a.qkv_out[(size_t) t * C + cq] = xqt; a.qkv_out[(size_t) t * C + ck] = xkt; }
+                if (rg == 1) a.qkv_out[(size_t) t * C + cv] = xvt;
+            }
+            const int p1 = a.tree_parent[t];
+            const int p2 = p1 >= 0 ? a.tree_parent[p1] : -1;
+            const int p3 = p2 >= 0 ? a.tree_parent[p2] : -1;
+            const float yqt = conv_tree_ch(hq, wq, lcq, xqt, p1, p2, p3);
+            const float ykt = conv_tree_ch(hk, wk, lck, xkt, p1, p2, p3);
+            sm.qn[t][tid] = yqt;
+            sm.kn[t][tid] = ykt;
+            float sq = yqt * yqt, sk = ykt * ykt;
+            for (int o = 16; o > 0; o >>= 1) {
+                sq += __shfl_xor_sync(0xffffffffu, sq, o);
+                sk += __shfl_xor_sync(0xffffffffu, sk, o);
+            }
+            if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
+            if (rg == 1) {
+                const float yvt = conv_tree_ch(hv, wv, lcv, xvt, p1, p2, p3);
+                sm.v[t][lane] = yvt;
+                a.h[(size_t) t * C + cv] = yvt;
+            }
         }
-        if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
-        if (rg == 1) {
-            const float yv = is_tree ? conv_silu_tree<MAXT>(hv, wv, xv, t, a.tree_parent) : conv_silu<MAXT>(hv, wv, xv, t);
-            sm.v[t][lane] = yv;
-            a.h[(size_t) t * C + cv] = yv;
+    } else {
+        for (int t = 0; t < T; ++t) {
+            const float xqt = a.qkv[(size_t) t * CL + lcq];
+            const float xkt = a.qkv[(size_t) t * CL + lck];
+            const float xvt = rg == 1 ? a.qkv[(size_t) t * CL + lcv] : 0.0f;
+            if (a.qkv_out != nullptr) {
+                if (own_qk) { a.qkv_out[(size_t) t * C + cq] = xqt; a.qkv_out[(size_t) t * C + ck] = xkt; }
+                if (rg == 1) a.qkv_out[(size_t) t * C + cv] = xvt;
+            }
+            const float sumq = hq[0] * wq[0] + hq[1] * wq[1] + hq[2] * wq[2] + xqt * wq[3];
+            const float sumk = hk[0] * wk[0] + hk[1] * wk[1] + hk[2] * wk[2] + xkt * wk[3];
+            hq[0] = hq[1]; hq[1] = hq[2]; hq[2] = xqt;
+            hk[0] = hk[1]; hk[1] = hk[2]; hk[2] = xkt;
+            const float yqt = sumq / (1.0f + __expf(-sumq));
+            const float ykt = sumk / (1.0f + __expf(-sumk));
+            sm.qn[t][tid] = yqt;
+            sm.kn[t][tid] = ykt;
+            float sq = yqt * yqt, sk = ykt * ykt;
+            for (int o = 16; o > 0; o >>= 1) {
+                sq += __shfl_xor_sync(0xffffffffu, sq, o);
+                sk += __shfl_xor_sync(0xffffffffu, sk, o);
+            }
+            if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
+            if (rg == 1) {
+                const float sumv = hv[0] * wv[0] + hv[1] * wv[1] + hv[2] * wv[2] + xvt * wv[3];
+                hv[0] = hv[1]; hv[1] = hv[2]; hv[2] = xvt;
+                const float yvt = sumv / (1.0f + __expf(-sumv));
+                sm.v[t][lane] = yvt;
+                a.h[(size_t) t * C + cv] = yvt;
+            }
         }
     }
     rec_sync<SUB>();
     const bool write_qk = rank == 0 && head < hm.nkl;
-#pragma unroll
-    for (int t = 0; t < MAXT; ++t) {
-        if (t >= T) break;
+    for (int t = 0; t < T; ++t) {
         const float ssq = sm.part[0][t][0] + sm.part[0][t][1] + sm.part[0][t][2] + sm.part[0][t][3];
         const float ssk = sm.part[1][t][0] + sm.part[1][t][1] + sm.part[1][t][2] + sm.part[1][t][3];
-        yq[t] *= rsqrtf(ssq + a.eps);
-        yk[t] *= rsqrtf(ssk + a.eps);
-        sm.qn[t][tid] = yq[t];
-        sm.kn[t][tid] = yk[t];
+        const float qn = sm.qn[t][tid] * rsqrtf(ssq + a.eps);
+        const float kn = sm.kn[t][tid] * rsqrtf(ssk + a.eps);
+        sm.qn[t][tid] = qn;
+        sm.kn[t][tid] = kn;
         if (write_qk) {
-            a.h[(size_t) t * C + cq] = yq[t];
-            a.h[(size_t) t * C + ck] = yk[t];
+            a.h[(size_t) t * C + cq] = qn;
+            a.h[(size_t) t * C + ck] = kn;
         }
     }
     if (tid < T) {   // the gates, for the commit
@@ -428,21 +459,18 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #pragma unroll
             for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
             float* oh = a.state_out + (size_t) S * a.h_v * S;
-            const auto last3 = [&](const float (&h)[3], const float (&x)[MAXT], int j) {   // of [h | x_0 .. x_{T-1}]
+            const auto last3_tree = [&](const float (&h)[3], int lch, int j) {
                 const int src = T + j;
-                float v = src < 3 ? h[src < 3 ? src : 0] : 0.0f;
-#pragma unroll
-                for (int t = 0; t < MAXT; ++t)
-                    if (src >= 3 && t == src - 3) v = x[t];
-                return v;
+                if (src >= 3) return a.qkv[(size_t) (src - 3) * CL + lch];
+                return src == 0 ? h[0] : (src == 1 ? h[1] : h[2]);
             };
 #pragma unroll
             for (int j = 0; j < 3; ++j) {
                 if (rank == 0 && head < hm.nkl) {
-                    oh[cq * 3 + j] = last3(hq, xq, j);
-                    oh[ck * 3 + j] = last3(hk, xk, j);
+                    oh[cq * 3 + j] = is_tree ? last3_tree(hq, lcq, j) : hq[j];
+                    oh[ck * 3 + j] = is_tree ? last3_tree(hk, lck, j) : hk[j];
                 }
-                if (rg == 1) oh[cv * 3 + j] = last3(hv, xv, j);
+                if (rg == 1) oh[cv * 3 + j] = is_tree ? last3_tree(hv, lcv, j) : hv[j];
             }
         }
 #if !DM_REC_NO_CLUSTERS
@@ -461,12 +489,9 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 
         // ---- the gated RMS norm and the q8_1 of the output: one warp, one q8_1 block per token
         if (rg == 0) {
-#pragma unroll
-            for (int t = 0; t < MAXT; ++t) {
-                if (t >= T) break;
+            for (int t = 0; t < T; ++t) {
                 const float ss = sm.wsum[t][0] + sm.wsum[t][1] + sm.wsum[t][2] + sm.wsum[t][3];
-                // Defer the paired z load to keep the state in registers.
-                const float z = PAIR ? a.z[(size_t) t * value_dim + head * S + col] : zz[t];
+                const float z = a.z[(size_t) t * value_dim + head * S + col];
                 norm_q8(a, t, head, hm.nvl, rank, lane, sm.oc[t][lane], ss, gam, z);
             }
         }
@@ -481,20 +506,20 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 // run the same token count and take the same barriers. Read gate weights directly
 // to leave the two heads' state within one block's static shared-memory budget.
 template<int MAXT, int NJ, bool TREE>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(2 * S, 2) rec_pair_kernel(const DecRecArgs a, int T) {
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(2 * S, 2) rec_pair_kernel(const __grid_constant__ DecRecArgs a, int T) {
     __shared__ RecResultSmem<rec_rows(MAXT)> sm[2];
     cg::cluster_group cl = cg::this_cluster();
     const int slot = threadIdx.x / S;
     rec_block<MAXT, NJ, false, false, true, TREE>(a, T, 2 * (blockIdx.x / 4) + slot, blockIdx.x % 4, sm[slot], &cl);
 }
 template<int MAXT, int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const __grid_constant__ DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
 template<int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const __grid_constant__ DecRecArgs a, int T) {
     extern __shared__ __align__(16) unsigned char dyn_smem[];
     auto& sm = *reinterpret_cast<RecSmem<NJ, 32>*>(dyn_smem);
     cg::cluster_group cl = cg::this_cluster();
@@ -503,7 +528,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel
 #endif  // !DM_REC_NO_CLUSTERS
 
 template<int MAXT, int NJ>
-__global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
+__global__ void __launch_bounds__(S) rec_split_kernel(const __grid_constant__ DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
@@ -537,7 +562,7 @@ __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRo
 // segment's rows and state
 #if !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(const DecRecArgs a0, const SegRow* rows,
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(const __grid_constant__ DecRecArgs a0, const SegRow* rows,
                                                                               size_t state_off, const SegDst* dst,
                                                                               size_t off_c, size_t off_hv) {
     const SegRow r = rows[blockIdx.y];
