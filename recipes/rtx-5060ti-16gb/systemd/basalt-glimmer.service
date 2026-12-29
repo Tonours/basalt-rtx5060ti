@@ -1,18 +1,18 @@
 [Unit]
-Description=Basalt Muse Glimmer 1.5 30B Stock STQ-3.00bpw v16 (262Kx2 nvfp4, DFlash2 STQ-2.50, port 8097)
+Description=Basalt Muse Glimmer 1.5 30B Stock STQ-3.00bpw v17 (262Kx2 nvfp4, DFlash2 STQ-2.50, port 8097)
 After=network-online.target
 Wants=network-online.target
-Conflicts=basalt-nano.service
+Conflicts=basalt-nano.service basalt-qwen4.service
 
 [Service]
 LimitMEMLOCK=infinity
 CPUWeight=300
 IOWeight=300
-WorkingDirectory=%h/basalt/glimmer-stq-v16
+WorkingDirectory=%h/basalt/glimmer-stq-v17
 Environment=LD_LIBRARY_PATH=%h/basalt/src/.venv/lib/python3.12/site-packages/nvidia/cu13/lib
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=GLIBC_TUNABLES=glibc.malloc.hugetlb=1
-ExecStart=%h/basalt/glimmer-stq-v16/bin/basalt serve --config %h/basalt/basalt_glimmer_config.json --api-key-file %h/basalt/api-key.txt
+ExecStart=%h/basalt/glimmer-stq-v17/bin/basalt serve --config %h/basalt/basalt_glimmer_config.json --api-key-file %h/basalt/api-key.txt
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15

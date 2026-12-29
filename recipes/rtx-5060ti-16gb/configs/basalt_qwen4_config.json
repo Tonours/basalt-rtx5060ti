@@ -1,0 +1,35 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+      "gpu": "0",
+      "max-context": 262144,
+      "kv": "nvfp4",
+      "ple-io": "ram",
+      "prefill": "auto:16384",
+      "vram-reserve-mib": 384,
+      "adapt-swaps": 96,
+      "adapt-every": 4,
+      "reasoning-budget-tokens": 4096,
+      "conversation-cache-disk-mib": 32768,
+      "vision": "dynamic",
+      "max-running": 2,
+      "fit-max-tokens": true,
+      "conversation-cache-mib": 16384,
+      "conversation-cache-slots": 12,
+      "conversation-cache-eviction": "value",
+      "conversation-cache-prefault-mib": 2048,
+      "spec": 16,
+      "exp": "df2_draw_temp=0"
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8097,
+    "allowed-host": [
+      "127.0.0.1",
+      "localhost"
+    ]
+  }
+}

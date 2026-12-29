@@ -1,0 +1,22 @@
+[Unit]
+Description=Basalt Qwen4-35B-A3B NVFP4 opt10 (262Kx2 nvfp4, DFlash2 spec=16, 6602 GPU experts, port 8097)
+After=network-online.target
+Wants=network-online.target
+Conflicts=basalt-glimmer.service basalt-nano.service
+
+[Service]
+LimitMEMLOCK=infinity
+CPUWeight=300
+IOWeight=300
+WorkingDirectory=%h/basalt/qwen4-opt10
+Environment=LD_LIBRARY_PATH=%h/basalt/src/.venv/lib/python3.12/site-packages/nvidia/cu13/lib
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Do NOT enable GLIBC_TUNABLES=glibc.malloc.hugetlb=1 on 40+ GiB RAM hybrid models (triggers kernel THP compaction + systemd-oomd pressure).
+UnsetEnvironment=GLIBC_TUNABLES
+ExecStart=%h/basalt/qwen4-opt10/bin/basalt serve --config %h/basalt/basalt_qwen4_config.json --api-key-file %h/basalt/api-key.txt
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
