@@ -2,11 +2,14 @@
 //  - the format: a cache cell's bytes written by attn_prep (the values' exactly, the keys' within a code step after their
 //    norm), against a quantizer written from the format's definition (an E4M3 scale per 16 channels = amax / 6 to nearest,
 //    E2M1 codes to nearest with ties to the even code, no tensor scale);
-//  - the decode attention over an NVFP4 cache gives the bits of the same cache held as fp16 (the decoded values are exact in
-//    fp16), a window's rows together or alone;
-//  - the prompt attention over an NVFP4 cache against a double reference over the decoded values.
+//  - the decode attention over an NVFP4 cache against the same cache held as fp16 (the decoded values are exact in fp16), whose
+//    scores take the fp32 queries where the NVFP4 cache's take their terms; a window's rows together or alone, bit for bit;
+//  - the prompt attention over an NVFP4 cache against a double reference over the decoded values: through fp16, and on the codes
+//    as they are stored (AttnPrompt::coded), whose rows keep their bits in any cut of the chunk and any layout of the cells.
 // Exits 77 without a GPU.
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "next_input.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -20,9 +23,11 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
+namespace bk = basalt::kernels;
 
 namespace {
 
@@ -100,6 +105,13 @@ void dequantize_cell(const uint8_t* cell, float* x) {
         }
 }
 
+// The BF16 bits of `x`, which keeps their values.
+std::vector<uint16_t> to_bf16(std::vector<float>& x) {
+    std::vector<uint16_t> bits(x.size());
+    for (size_t i = 0; i < x.size(); ++i) x[i] = basalt::kernels::f32_from_bf16(bits[i] = basalt::kernels::bf16_from_f32(x[i]));
+    return bits;
+}
+
 // ---- the written cells
 void write_format(int rows) {
     std::mt19937 g(11);
@@ -161,13 +173,29 @@ void write_format(int rows) {
     check(k_close, "NVFP4 keys written within a code step of their normed values");
     for (int r = rows; r < rows + 1 && r < cap; ++r) pad_kept &= kc[(size_t) r * cb] == 0xEE;
     check(pad_kept, "a cell not written is left as it was");
+    for (uint8_t* c : {ck_, cv_}) ck(cudaMemset(c, 0xEE, zero.size()));
+    p.q_out = nullptr;
+    mg::attn_prep(p, rows, nullptr);
+    check(down(ck_, zero.size()) == kc && down(cv_, zero.size()) == vc, "the same cells with no queries to prepare");
+    const auto prep = [&](const void* x, const void* y, const void* z, bool bf16) {
+        const size_t bytes = bf16 ? 2 : 4;
+        ck(cudaMemcpy(dq, x, q.size() * bytes, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dk, y, k.size() * bytes, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dv, z, v.size() * bytes, cudaMemcpyHostToDevice));
+        p.q_out = dout, p.bf16 = bf16;
+        mg::attn_prep(p, rows, nullptr);
+        return std::make_tuple(down(dout, q.size()), down(ck_, zero.size()), down(cv_, zero.size()));
+    };
+    const auto qb = to_bf16(q), kb = to_bf16(k), vb = to_bf16(v);
+    check(prep(qb.data(), kb.data(), vb.data(), true) == prep(q.data(), k.data(), v.data(), false),
+          "BF16 projections: the bits of their fp32 values");
     for (void* x : {(void*) dq, (void*) dk, (void*) dv, (void*) dout, (void*) dp, (void*) ck_, (void*) cv_, (void*) dlo, (void*) dhi}) cudaFree(x);
 }
 
 // ---- the decode attention over a random NVFP4 cache against the same values held as fp16
-void decode(int rows, int window, int pos0) {
+void decode(int rows, int pos0) {
     constexpr int cap = 8192;
-    std::mt19937 g(5 + rows + window + pos0);
+    std::mt19937 g(5 + rows + pos0);
     std::normal_distribution<float> nd(0.f, 1.f);
     const int64_t cb = mg::kv_cell_bytes(mg::KvType::N4, KV, HD);
     std::vector<uint8_t> k4((size_t) cap * cb), v4(k4.size());
@@ -182,55 +210,84 @@ void decode(int rows, int window, int pos0) {
         dequantize_cell(&v4[(size_t) c * cb], y.data());
         for (int i = 0; i < KV * HD; ++i) k16[(size_t) c * KV * HD + i] = __float2half(x[(size_t) i]), v16[(size_t) c * KV * HD + i] = __float2half(y[(size_t) i]);
     }
-    std::vector<float> q((size_t) rows * H * HD), gate(q.size());
+    std::vector<float> q((size_t) rows * H * HD), gate(q.size()), kv((size_t) rows * KV * HD, 1.f);
     for (float& t : q) t = nd(g);
     for (float& t : gate) t = nd(g) * 2.f;
-    std::vector<int32_t> pos(rows);
-    for (int r = 0; r < rows; ++r) pos[r] = pos0 + r;
-    float *dq = up(q), *dg = up(gate), *scr = nullptr;
-    int32_t* dp = up(pos);
+    std::vector<int32_t> pos(rows), row(rows);
+    for (int r = 0; r < rows; ++r) pos[r] = pos0 + r, row[r] = r;
+    std::vector<float> lo(mg::rope_lo_floats(HD)), hi(mg::rope_hi_floats(HD, 256));
+    mg::rope_tables(HD, 0, 5e5, 256, lo.data(), hi.data());
+    float *dq = up(q), *dg = up(gate), *dkv = up(kv), *dlo = up(lo), *dhi = up(hi), *scr = nullptr;
+    int32_t *dp = up(pos), *drow = up(row);
     uint8_t *d4k = up(k4), *d4v = up(v4);
     __half *d16k = up(k16), *d16v = up(v16);
     ck(cudaMalloc(&scr, mg::attn_scratch_floats(rows, H, HD) * 4));
     uint16_t *a4 = nullptr, *a16 = nullptr, *one = nullptr;
     const size_t on = (size_t) rows * H * HD;
     ck(cudaMalloc(&a4, on * 2)), ck(cudaMalloc(&a16, on * 2)), ck(cudaMalloc(&one, on * 2));
+    // the queries both ways, their keys and values to cells the attention does not read
+    float *q32 = nullptr, *q4 = nullptr;
+    uint8_t* cells = nullptr;
+    ck(cudaMalloc(&q32, on * 4)), ck(cudaMalloc(&q4, on * 4)), ck(cudaMalloc(&cells, (size_t) rows * cb));
+    mg::Prep p;
+    p.q = dq, p.k = p.v = dkv, p.ldq = H * HD, p.ldk = p.ldv = KV * HD, p.pos = drow, p.rope = {dlo, dhi};
+    p.sh.n_head = H, p.sh.n_kv = KV, p.kv_type = mg::KvType::N4;
+    p.kv.c[0] = {cells, cells, rows, cb, cb};
+    p.q_out = q32;
+    mg::attn_prep(p, rows, nullptr);
+    p.q_out = q4, p.decode = true;
+    mg::attn_prep(p, rows, nullptr);
     mg::Attn a;
-    a.q = dq, a.pos = dp, a.gate = dg, a.ld_gate = H * HD;
-    a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = window > 0 ? 64 : 0, a.sh.window = window;
-    a.max_keys = window > 0 ? window : cap;
+    a.q = q4, a.pos = dp, a.gate = dg, a.ld_gate = H * HD;
+    a.sh.n_head = H, a.sh.n_kv = KV;
+    a.max_keys = cap;
     a.scratch = scr;
     a.kv_type = mg::KvType::N4;
-    a.kv.c[0].k = d4k, a.kv.c[0].v = d4v, a.kv.c[0].cap = cap, a.kv.c[0].cs = a.kv.c[0].vcs = cb;
+    a.kv.c[0] = {d4k, d4v, cap, cb, cb};
     a.act = a4;
     mg::attn_decode(a, rows, nullptr);
-    a.kv_type = mg::KvType::F16;
-    a.kv.c[0].k = d16k, a.kv.c[0].v = d16v, a.kv.c[0].cs = a.kv.c[0].vcs = 0;
-    a.act = a16;
-    mg::attn_decode(a, rows, nullptr);
-    // each row alone over the NVFP4 cache
-    a.kv_type = mg::KvType::N4;
-    a.kv.c[0].k = d4k, a.kv.c[0].v = d4v, a.kv.c[0].cs = a.kv.c[0].vcs = cb;
-    for (int r = 0; r < rows; ++r) {
+    for (int r = 0; r < rows; ++r) {   // each row alone
         mg::Attn o = a;
-        o.q = dq + (size_t) r * H * HD, o.pos = dp + r, o.gate = dg + (size_t) r * H * HD, o.act = one + (size_t) r * H * HD;
+        o.q = q4 + (size_t) r * H * HD, o.pos = dp + r, o.gate = dg + (size_t) r * H * HD, o.act = one + (size_t) r * H * HD;
         mg::attn_decode(o, 1, nullptr);
     }
+    a.kv_type = mg::KvType::F16;
+    a.q = q32, a.kv.c[0] = {d16k, d16v, cap, 0, 0};
+    a.act = a16;
+    mg::attn_decode(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
     const auto h4 = down(a4, on), h16 = down(a16, on), h1 = down(one, on);
+    double worst = 0, e2 = 0, r2 = 0;
+    for (size_t i = 0; i < on; ++i) {
+        const double u = bk::f32_from_bf16(h4[i]), v = bk::f32_from_bf16(h16[i]);
+        worst = std::max(worst, std::fabs(u - v)), e2 += (u - v) * (u - v), r2 += v * v;
+    }
+    const double rel = std::sqrt(e2 / std::max(r2, 1e-300));
+    std::printf("  decode rows %d pos %d: against fp16 cells max abs %.3g, relative rms %.3g\n", rows, pos0, worst, rel);
     char what[96];
-    std::snprintf(what, sizeof what, "decode NVFP4 == fp16 of the decoded values: rows %d window %d pos %d", rows, window, pos0);
-    check(h4 == h16, what);
-    std::snprintf(what, sizeof what, "decode NVFP4 rows alone == together: rows %d window %d pos %d", rows, window, pos0);
+    std::snprintf(what, sizeof what, "decode NVFP4 against fp16 of the decoded values: rows %d pos %d", rows, pos0);
+    check(rel < 5e-3 && worst < 3e-2, what);
+    std::snprintf(what, sizeof what, "decode NVFP4 rows alone == together: rows %d pos %d", rows, pos0);
     check(h4 == h1, what);
-    for (void* t : {(void*) dq, (void*) dg, (void*) scr, (void*) dp, (void*) d4k, (void*) d4v, (void*) d16k, (void*) d16v, (void*) a4,
-                    (void*) a16, (void*) one})
+    for (void* t : {(void*) dq, (void*) dg, (void*) dkv, (void*) dlo, (void*) dhi, (void*) scr, (void*) dp, (void*) drow, (void*) d4k, (void*) d4v,
+                    (void*) d16k, (void*) d16v, (void*) a4, (void*) a16, (void*) one, (void*) q32, (void*) q4, (void*) cells})
         cudaFree(t);
 }
 
-// The prompt attention against a double reference over the decoded values.
+// What attn_prompt makes of a projection's queries in a layer without rotation: a head over its rms, times `scale`.
+std::vector<float> prepared(std::vector<float> x, float scale, float eps) {
+    for (size_t h = 0; h < x.size(); h += HD) {
+        double sum = 0;
+        for (int i = 0; i < HD; ++i) sum += (double) x[h + i] * x[h + i];
+        for (int i = 0; i < HD; ++i) x[h + i] = (float) (x[h + i] / std::sqrt(sum / HD + eps) * scale);
+    }
+    return x;
+}
+
+// The prompt attention over prepared queries `q` against a double reference over the decoded values.
 void prompt_reference(int64_t pos0, int rows, const std::vector<float>& q, const std::vector<float>& gate,
-                      const std::vector<float>& kd, const std::vector<float>& vd, const std::vector<float>& out, const char* label) {
+                      const std::vector<float>& kd, const std::vector<float>& vd, const std::vector<float>& out, const char* label,
+                      double rel_most = 2e-3, double max_most = 2e-2) {
     double max_err = 0, max_rel = 0, ref_at_max_rel = 0, sum_sq = 0, ref_sq = 0;
     std::vector<double> s;
     for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
@@ -264,7 +321,7 @@ void prompt_reference(int64_t pos0, int rows, const std::vector<float>& q, const
     const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
     std::printf("  prompt pos0 %lld rows %d: max abs error %.3g, max rel %.3g (ref %.3g), relative rms %.3g\n",
                 (long long) pos0, rows, max_err, max_rel, ref_at_max_rel, rel);
-    check(rel < 2e-3 && max_err < 2e-2, label);
+    check(rel < rel_most && max_err < max_most, label);
 }
 
 void prompt(int64_t pos0, int rows) {
@@ -282,63 +339,129 @@ void prompt(int64_t pos0, int rows) {
         dequantize_cell(&v4[(size_t) c * cb], &vd[(size_t) c * KV * HD]);
     }
     std::vector<float> q((size_t) rows * H * HD), gate(q.size());
-    for (float& t : q) t = nd(g) * 0.25f;
+    for (float& t : q) t = nd(g);
     for (float& t : gate) t = nd(g);
     float *dq = up(q), *dg = up(gate), *dout = nullptr;
     uint8_t *d4k = up(k4), *d4v = up(v4);
     ck(cudaMalloc(&dout, q.size() * 4));
     mg::AttnPrompt a;
-    a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout;
+    a.q = dq, a.ld_q = H * HD, a.q_scale = 0.25f, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout;
     a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = 0;
     a.kv_type = mg::KvType::N4;
     a.kv.k = d4k, a.kv.v = d4v, a.kv.cap = keys, a.kv.cs = a.kv.vcs = cb;
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
     const std::vector<float> out = down(dout, q.size());
-    prompt_reference(pos0, rows, q, gate, kd, vd, out, "prompt NVFP4 against the double reference");
+    prompt_reference(pos0, rows, prepared(q, a.q_scale, a.eps), gate, kd, vd, out, "prompt NVFP4 against the double reference");
     for (void* t : {(void*) dq, (void*) dg, (void*) dout, (void*) d4k, (void*) d4v}) cudaFree(t);
 }
 
-
-// ---- prompt attention matches inline conversion bit for bit, including short prompts and strided caches
-enum class Stage { Expanded, Pipelined, Inline, HostRaw, HostStrided, DevicePacked };
-
-// Both staged paths write the same planes. Inspect the actual launch to distinguish them.
-void check_prefetch_wave(const mg::AttnPrompt& a, int rows, bool pipeline) {
-    cudaStream_t st;
-    cudaGraph_t graph;
-    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    mg::attn_prompt(a, rows, st);
-    ck(cudaStreamEndCapture(st, &graph));
-    size_t count = 0;
-    ck(cudaGraphGetNodes(graph, nullptr, &count));
-    std::vector<cudaGraphNode_t> nodes(count);
-    ck(cudaGraphGetNodes(graph, nodes.data(), &count));
-    int dev = 0, sms = 0, pipes = 0;
-    ck(cudaGetDevice(&dev));
-    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    for (auto node : nodes) {
-        cudaGraphNodeType type;
-        ck(cudaGraphNodeGetType(node, &type));
-        if (type != cudaGraphNodeTypeKernel) continue;
-        cudaKernelNodeParams params{};
-        ck(cudaGraphKernelNodeGetParams(node, &params));
-        if (params.blockDim.x != (1 + 2 * 3) * 32) continue;  // producer and two three-warp groups
-        ++pipes;
-        check(params.gridDim.x <= (unsigned) sms, "prefetched pipeline fits one wave");
+// The prompt attention on the stored codes: attn_prep's keys and values after cells of the format, in fp16 and coded, both against
+// the double reference over the cells and attn_prep's fp32 queries, rotated; then the coded rows' bits with the chunk cut in
+// two, and over cells side by side in place of a layer's among others.
+void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
+    const int64_t keys = pos0 + rows, cb = mg::kv_cell_bytes(mg::KvType::N4, KV, HD), stride = cb * 26;
+    std::mt19937 g(501 + (unsigned) pos0);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint8_t> k4((size_t) (keys * stride), 0xA5), v4(k4.size(), 0x5A);
+    std::vector<float> x((size_t) KV * HD);
+    const auto fill = [&](std::vector<uint8_t>& cells, int64_t c, bool even) {   // values of uneven size
+        for (size_t i = 0; i < x.size(); ++i) x[i] = nd(g) * (even || i % 48 >= 16 ? 1.f : 0.05f);
+        quantize_cell(x.data(), &cells[(size_t) (c * stride)]);
+    };
+    for (int64_t c = 0; c < pos0; ++c) fill(k4, c, true), fill(v4, c, false);
+    std::vector<float> q((size_t) rows * H * HD), k((size_t) rows * KV * HD), v(k.size()), gate(q.size());
+    for (std::vector<float>* t : {&q, &k, &v, &gate})
+        for (float& y : *t) y = nd(g);
+    std::vector<int32_t> pos(rows);
+    for (int r = 0; r < rows; ++r) pos[r] = (int32_t) (pos0 + r);
+    float *dq = up(q), *dk = up(k), *dv = up(v), *dg = up(gate), *q32 = nullptr, *out = nullptr;
+    int32_t* dp = up(pos);
+    uint8_t *ck4 = up(k4), *cv4 = up(v4);
+    for (float** t : {&q32, &out}) ck(cudaMalloc(t, q.size() * 4));
+    std::vector<float> lo(mg::rope_lo_floats(HD)), hi(mg::rope_hi_floats(HD, keys));
+    mg::rope_tables(HD, HD / 2, 5e5, keys, lo.data(), hi.data());
+    float *dlo = up(lo), *dhi = up(hi);
+    mg::Prep p;
+    p.q = dq, p.k = dk, p.v = dv, p.ldq = H * HD, p.ldk = p.ldv = KV * HD, p.pos = dp, p.rope = {dlo, dhi};
+    p.q_scale = 3.87f / std::sqrt((float) HD);
+    p.sh.n_head = H, p.sh.n_kv = KV, p.sh.rot = HD / 2, p.sh.window = 0, p.kv_type = mg::KvType::N4;
+    p.kv.c[0].k = ck4, p.kv.c[0].v = cv4, p.kv.c[0].cap = keys, p.kv.c[0].cs = p.kv.c[0].vcs = stride;
+    p.q_out = q32;
+    mg::attn_prep(p, rows, nullptr);
+    ck(cudaDeviceSynchronize());
+    k4 = down(ck4, k4.size()), v4 = down(cv4, v4.size());
+    std::vector<float> kd((size_t) (keys * KV * HD)), vd(kd.size());
+    std::vector<uint8_t> kp((size_t) (keys * cb)), vp(kp.size());
+    for (int64_t c = 0; c < keys; ++c) {
+        std::copy_n(&k4[(size_t) (c * stride)], cb, &kp[(size_t) (c * cb)]), std::copy_n(&v4[(size_t) (c * stride)], cb, &vp[(size_t) (c * cb)]);
+        dequantize_cell(&kp[(size_t) (c * cb)], &kd[(size_t) (c * KV * HD)]), dequantize_cell(&vp[(size_t) (c * cb)], &vd[(size_t) (c * KV * HD)]);
     }
-    ck(cudaGraphDestroy(graph));
-    ck(cudaStreamDestroy(st));
-    check(count > 0 && pipes == (pipeline ? 1 : 0), "prefetched prompt selects the expected launch");
+    mg::AttnPrompt a;
+    a.q = dq, a.ld_q = p.ldq, a.q_scale = p.q_scale, a.rope = p.rope, a.eps = p.eps;
+    a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = out, a.sh = p.sh, a.kv_type = p.kv_type, a.kv = p.kv.c[0];
+    const std::vector<float> ref = down(q32, q.size());
+    char what[128];
+    const auto run = [&](const mg::AttnPrompt& at, int from, int n) {
+        mg::AttnPrompt b = at;
+        const size_t row = (size_t) from * H * HD;
+        b.q += row, b.gate += row, b.out += row, b.pos0 += from;
+        mg::attn_prompt(b, n, nullptr);
+    };
+    run(a, 0, rows);
+    std::snprintf(what, sizeof what, "prompt NVFP4 through fp16 against the double reference: %d rows at %lld", rows, (long long) pos0);
+    prompt_reference(pos0, rows, ref, gate, kd, vd, down(out, q.size()), what);
+    a.coded = true, a.stage_bytes = mg::prompt_value_bytes(keys, HD);
+    ck(cudaMalloc(&a.stage_k, a.stage_bytes)), ck(cudaMalloc(&a.stage_v, a.stage_bytes));
+    run(a, 0, rows);
+    const std::vector<float> whole = down(out, q.size());
+    std::snprintf(what, sizeof what, "prompt NVFP4 on its codes against the double reference: %d rows at %lld", rows, (long long) pos0);
+    prompt_reference(pos0, rows, ref, gate, kd, vd, whole, what, 4e-2, 0.25);
+    const auto same = [&] {
+        const std::vector<float> now = down(out, q.size());
+        return std::memcmp(now.data(), whole.data(), whole.size() * sizeof(float)) == 0;
+    };
+    bool cut_ok = true;
+    for (const int cut : cuts) {
+        ck(cudaMemset(out, 0, q.size() * 4));
+        run(a, 0, cut), run(a, cut, rows - cut);
+        cut_ok &= same();
+    }
+    check(cut_ok, "prompt NVFP4 on its codes: a row's bits in any cut of the chunk");
+    uint8_t *pk = up(kp), *pv = up(vp);
+    a.kv.k = pk, a.kv.v = pv, a.kv.cs = a.kv.vcs = 0;
+    ck(cudaMemset(out, 0, q.size() * 4));
+    run(a, 0, rows);
+    check(same(), "prompt NVFP4 on its codes: the same bits over cells side by side");
+    const auto qb = to_bf16(q), gb = to_bf16(gate);
+    const auto attend = [&](const void* x, const void* y, bool bf16) {
+        const size_t bytes = q.size() * (bf16 ? 2 : 4);
+        ck(cudaMemcpy(dq, x, bytes, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dg, y, bytes, cudaMemcpyHostToDevice));
+        a.bf16 = bf16;
+        mg::attn_prompt(a, rows, nullptr);
+        return down(out, q.size());
+    };
+    for (const bool coded : {true, false}) {
+        a.coded = coded;
+        check(attend(qb.data(), gb.data(), true) == attend(q.data(), gate.data(), false),
+              coded ? "prompt NVFP4 on its codes, BF16 queries and gates: the bits of their fp32 values"
+                    : "prompt NVFP4 through fp16, BF16 queries and gates: the bits of their fp32 values");
+        check(next_input_holds(a, rows, down(out, q.size())),
+              coded ? "prompt NVFP4 on its codes: the rows as the next product's input" : "prompt NVFP4 through fp16: the rows as the next product's input");
+    }
+    for (void* t : {(void*) dq, (void*) dk, (void*) dv, (void*) dg, (void*) q32, (void*) out, (void*) dp, (void*) ck4, (void*) cv4,
+                    (void*) dlo, (void*) dhi, a.stage_k, a.stage_v, (void*) pk, (void*) pv})
+        cudaFree(t);
 }
 
+// ---- prompt attention matches inline conversion bit for bit, including short prompts and strided caches
+enum class Stage { Expanded, Inline, HostRaw, HostStrided };
 void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t cap, int64_t pos0, int64_t rows,
-                           const char* kind, Stage stage, int64_t stage_cells = 0, bool prefetched = false) {
+                           const char* kind, Stage stage, int64_t stage_cells = 0) {
     const int64_t cb = mg::kv_cell_bytes(kt, KV, HD);
     const bool raw = stage == Stage::HostRaw;
-    const bool packed = raw || prefetched || stage == Stage::DevicePacked;
-    const int64_t stride = packed ? cb : cb * 26;   // contiguous or interleaved K+V across 13 global layers
+    const int64_t stride = raw ? cb : cb * 26;   // contiguous or interleaved K+V across 13 global layers
     std::mt19937 g(313 + (unsigned) kt + (unsigned) window + (unsigned) pos0);
     std::normal_distribution<float> nd(0.f, 0.25f);
     std::uniform_int_distribution<int> bd(1, 254);
@@ -375,14 +498,13 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     ck(cudaMalloc(&dout_s, q.size() * 4));
     ck(cudaMalloc(&dout_i, q.size() * 4));
     mg::AttnPrompt a;
-    a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout_s;
+    a.q = dq, a.ld_q = H * HD, a.q_scale = 0.25f, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout_s;
     a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = window;
     a.kv_type = kt;
     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap, a.kv.cs = a.kv.vcs = stride;
     const int64_t cells = std::min<int64_t>(cap, pos0 + rows);
     // Exercise the host dispatch on device allocations. A strided cache cannot take the packed copy.
     a.host_vmm = raw || stage == Stage::HostStrided;
-    a.prefetched = prefetched;
     const size_t stage_bytes = raw ? (size_t) cells * cb : (size_t) (stage_cells ? stage_cells : cells) * KV * HD * sizeof(__half);
     const size_t state_bytes = (size_t) rows * H * 4 * 2 * sizeof(float);
     void *sk = nullptr, *sv = nullptr, *state = nullptr;
@@ -423,7 +545,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     state_fallback_ok = state_fallback_ok &&
                         (state_fallback.empty() || std::memcmp(state_fallback.data(), oi.data(), q.size() * sizeof(float)) == 0);
     bool planes_ok = k_used != 0x7f7f7f7fu && v_used != 0x7f7f7f7fu;
-    if (stage == Stage::Inline || stage == Stage::DevicePacked) planes_ok = untouched(sk) && untouched(sv);
+    if (stage == Stage::Inline) planes_ok = untouched(sk) && untouched(sv);
     if (raw) {
         const auto copied = [&](const void* plane, const std::vector<uint8_t>& cache) {
             const auto bytes = down(static_cast<const uint8_t*>(plane), stage_bytes);
@@ -435,8 +557,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     std::snprintf(what, sizeof what, "prompt bits, staging and fallback (%s, %s)", label, kind);
     const bool finite = std::all_of(os.begin(), os.end(), [](float x) { return std::isfinite(x); });
     check(eq && fallback_ok && state_fallback_ok && planes_ok && finite, what);
-    if (prefetched) check_prefetch_wave(a, (int) rows, stage == Stage::Pipelined);
-    if ((stage_cells || prefetched) && cells <= 4096) {
+    if (stage_cells && cells <= 4096) {
         const auto decoded = [&](const std::vector<uint8_t>& cache) {
             std::vector<float> values((size_t) cells * KV * HD);
             for (int64_t c = 0; c < cells; ++c) {
@@ -459,9 +580,11 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
             }
             return values;
         };
-        std::snprintf(what, sizeof what, "%s, %s against the double reference", label, kind);
-        prompt_reference(pos0, (int) rows, q, gate, decoded(kc), decoded(vc), os, what);
+        std::snprintf(what, sizeof what, "multi-stage %s against the double reference", label);
+        prompt_reference(pos0, (int) rows, prepared(q, a.q_scale, a.eps), gate, decoded(kc), decoded(vc), os, what);
     }
+    std::snprintf(what, sizeof what, "the rows as the next product's input (%s, %s)", label, kind);
+    check(next_input_holds(a, (int) rows, oi), what);
     if (window == 0) {   // the chunk in two parts
         const int64_t cut = rows * 3 / 8, row_f = H * HD;
         a.stage_bytes = stage_bytes;
@@ -508,7 +631,7 @@ void bench(mg::KvType kt, const char* label, int64_t keys, int64_t stage_cells =
         for (void** t : {&sk, &sv}) ck(cudaMalloc(t, stage_bytes));
     if (stage_cells > 0) ck(cudaMalloc(&state, state_bytes));
     mg::AttnPrompt a;
-    a.q = dq, a.pos0 = keys - rows, a.gate = dg, a.ld_gate = H * HD, a.out = out;
+    a.q = dq, a.ld_q = H * HD, a.q_scale = 0.1f, a.pos0 = keys - rows, a.gate = dg, a.ld_gate = H * HD, a.out = out;
     a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = 0;
     a.kv_type = kt;
     a.kv.k = k, a.kv.v = v, a.kv.cap = keys, a.kv.cs = a.kv.vcs = stride;
@@ -546,12 +669,15 @@ int main(int argc, char** argv) {
         return 77;
     }
     for (int rows : {1, 7, 40}) write_format(rows);
-    for (int rows : {1, 3, 4, 16})
-        for (int window : {2048, 0})
-            for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, window, pos0);
+    for (int rows : {1, 3, 8, 9, 16})
+        for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, pos0);
     prompt(0, 200);
     prompt(2048, 300);
     prompt(3000, 777);
+    prompt_coded(0, 200, {1, 63, 64, 65, 199});
+    prompt_coded(37, 5, {1, 3});
+    prompt_coded(2048, 300, {27, 64, 150});
+    prompt_coded(4001, 777, {1, 95, 640, 776});
     struct Case { mg::KvType kt; const char* label; };
     for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
         prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided", Stage::Expanded);
@@ -561,8 +687,6 @@ int main(int argc, char** argv) {
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 4093, 128, "expanded ring wrap", Stage::Expanded);
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 3971, 128, "expanded ring partial tile", Stage::Expanded);
         prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short global", Stage::Inline);
-        if (c.kt != mg::KvType::I8)
-            prompt_staged_bitwise(c.kt, c.label, 0, 4155, 4096, 59, "other prefetched format", Stage::Inline, 0, true);
         prompt_staged_bitwise(c.kt, c.label, 0, 161, 97, 64, "short packed host", Stage::HostRaw);
         prompt_staged_bitwise(c.kt, c.label, 0, 4096, 3968, 128, "global, small planes", Stage::Expanded, 256);
         prompt_staged_bitwise(c.kt, c.label, 0, 106496, 106367, 129, "global, exact fit", Stage::Expanded);
@@ -576,28 +700,13 @@ int main(int argc, char** argv) {
             }
         }
     }
-    // Prefix and tail together on device. Exercise one and two positions per block and both sides of a wave.
-    int dev = 0, sms = 0;
-    ck(cudaGetDevice(&dev));
-    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    const auto short_stage = [sms](int rows) {
-        if (KV * ((rows + 1) / 2) <= sms) return Stage::Pipelined;
-        return rows >= 128 ? Stage::Expanded : Stage::Inline;
-    };
-    const auto i8 = mg::KvType::I8;
-    prompt_staged_bitwise(i8, "int8", 0, 4095, 4036, 59, "prefetched, below threshold", Stage::Inline, 0, true);
-    prompt_staged_bitwise(i8, "int8", 0, 4096, 4037, 59, "prefetched, exact threshold", short_stage(59), 0, true);
-    const int wave = 2 * (sms / KV);
-    std::vector<int> widths{1, 47, 65, 127, 128, 129, wave / 2, wave / 2 + 1, wave - 1, wave, wave + 1};
-    std::sort(widths.begin(), widths.end());
-    widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
-    for (int rows : widths)
-        if (rows > 0)
-            prompt_staged_bitwise(i8, "int8", 0, 8193 + rows, 8193, rows, "prefetched, partial tile",
-                                   short_stage(rows), 0, true);
-    prompt_staged_bitwise(i8, "int8", 0, 8192, 4096, 65, "partial cache", Stage::Inline, 0, true);
-    prompt_staged_bitwise(i8, "int8", 2048, 4128, 4063, 65, "ring", Stage::Inline, 0, true);
-    prompt_staged_bitwise(i8, "int8", 0, 4155, 4096, 59, "packed device cache", Stage::DevicePacked);
+    prompt_staged_bitwise(mg::KvType::N4, "nvfp4", 0, 20480, 18432, 2048, "global, 16K L2 slabs", Stage::Expanded, 16384);
+    if (argc > 1 && std::string(argv[1]) == "--bench-slabs") {
+        for (const int64_t keys : {65536, 98304, 131072}) {
+            bench(mg::KvType::N4, "nvfp4 inline", keys, -1);
+            bench(mg::KvType::N4, "nvfp4 16K slabs", keys, 16384);
+        }
+    }
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 161, 97, 64, "strided host, 32-cell slabs", Stage::HostStrided, 32);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 1071, 944, 127, "strided host, partial block", Stage::HostStrided, 256);
     prompt_staged_bitwise(mg::KvType::I8, "int8", 0, 106513, 104465, 2048, "global, partial last stage", Stage::Expanded, 106496);

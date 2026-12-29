@@ -56,6 +56,9 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.attn_scr = f(attn);
         s.hraw = hraw > 0 ? f(hraw) : nullptr;
     }
+    s.head_scr = main && !mx8 && nvfp4_head_screen_supported(g.n_embd, g.vocab_rows())
+                     ? a(nvfp4_head_screen_scratch_bytes())
+                     : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);
     if (g.adapter_rank > 0) {
@@ -74,10 +77,9 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
     }
     if (has_stq) {
-        const int64_t max_k = std::max<int64_t>(2 * std::max(E, qd), g.n_ff);
-        const int64_t max_out = std::max<int64_t>(g.n_ff, QG);
-        void* p = a(stq_decode_scratch_bytes((int) R, max_k, max_out));
-        stq_decode_scratch_init(s.stq, p, (int) R, max_k, max_out);
+        const StqWidths w = stq_widths(g, main && drafter);
+        void* p = a(stq_decode_scratch_bytes((int) R, w.in, w.out));
+        stq_decode_scratch_init(s.stq, p, (int) R, w.in, w.out);
     }
     if (kv_stage_bytes > 0 && kv_stage_slots > 0) {
         // Ping-pong alternates layers. Each plane must hold every segment of the batch.
@@ -91,17 +93,20 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     }
 }
 
-// A session's own buffers beside the pool: the picks and the logprobs' rows; with a drafter, its drafts (its rings are in
-// the session's fixed region of the pool).
+// A session's own buffers beside the pool: the picks, logprobs' rows, a screened head's candidates and its packed BF16
+// states; with a drafter, its drafts (its rings are in the session's fixed region of the pool).
 template <class A>
-void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int rows, A&& a) {
+void lay_own(int32_t*& pick, float*& lp, HeadCandidates& cand, uint16_t*& vhead_x, DraftState* ds, const Geometry& g, int rows, A&& a) {
     pick = (int32_t*) a(4 * kBatchRows);   // the leader can draw the whole batch
     lp = (float*) a((bk::row_logprobs_scratch_floats(rows, g.n_vocab) + (size_t) rows * bk::kLogprobStride) * 4);
+    const int head = std::max(rows, kTreeNodes);
+    cand = nvfp4_head_candidates(a(nvfp4_head_candidates_bytes(head)), head);
+    vhead_x = (uint16_t*) a((size_t) head * (size_t) g.n_embd * 2);
     const DraftGeometry& d = g.draft;
     if (!ds || d.layers == 0) return;
     ds->cells = draft_ring_cells(d);
     ds->anchor = (int32_t*) a(4);
-    ds->blk = (int32_t*) a(4 * kRows * 4);
+    ds->blk = (int32_t*) a((4 * kRows + 1) * 4);
     ds->ids = (int32_t*) a(kRows * 4);
     ds->conf = (float*) a(kRows * 4);
     ds->tree = (bk::DraftTree*) a(sizeof(bk::DraftTree));
@@ -133,8 +138,10 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes, split));
     int32_t* pick = nullptr;
     float* lp = nullptr;
+    HeadCandidates cand;
+    uint16_t* vhead_x = nullptr;
     DraftState ds;
-    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, use_draft ? &ds : nullptr, g, rows, count);
+    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, cand, vhead_x, use_draft ? &ds : nullptr, g, rows, count);
     return sum;
 }
 
@@ -197,6 +204,15 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
         return false;
     }
     if (!main) return true;
+    if (draft.mask) {
+        const int32_t mask_id = m.geo().draft.mask_id;
+        cudaMemcpy(draft.tok, &mask_id, 4, cudaMemcpyHostToDevice);
+        embed_tokens(m, draft.tok, 1, draft.mask, nullptr, false);
+        if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            err = "the drafter's mask row failed";
+            return false;
+        }
+    }
     if (!prompt.init(m, err)) return false;
     if (!hraw) {
         if (!prompt.stage_v() || prompt.stage_bytes() < (size_t) R * m.geo().vocab_rows() * sizeof(float)) {
@@ -220,6 +236,7 @@ Session::~Session() {
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
+    if (copied_) cudaEventDestroy(copied_);
     if (pipe_ev_) cudaEventDestroy(pipe_ev_);
     if (stream_) cudaStreamDestroy(stream_);
 }
@@ -309,7 +326,7 @@ bool Session::init(std::string& err) {
     logits_ = (float*) fixed;
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
-    lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
+    lay_own(pick_, lp_, cand_, vhead_x_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
     if (ds_ && ok) {
         float sc[2 * kTreeNodes];
         std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
@@ -319,7 +336,7 @@ bool Session::init(std::string& err) {
         pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
-                            {(void**) &ds_->blk_h, 4 * kRows * 4}, {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
+                            {(void**) &ds_->blk_h, (4 * kRows + 1) * 4}, {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
             if (ok && cudaMallocHost(p, n) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(*p);
         }
@@ -338,6 +355,7 @@ bool Session::init(std::string& err) {
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && cudaEventCreateWithFlags(&copied_, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
         cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
         ok = false;

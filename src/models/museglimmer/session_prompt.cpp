@@ -82,7 +82,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / grid + 1) * grid - at);
+        const int64_t lim = std::min<int64_t>(r.pos + r.n_tokens, (at / grid + 1) * grid);
+        const int n = sh_->prompt.chunk_rows(at, lim);
         pics.clear();
         for (int i = 0; i < r.n_images; ++i) {
             const model::PrefillImageSpan& s = r.images[i];
@@ -94,7 +95,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
             const int next = pipeline && (!drafted || taps_wait) && !stop && left > kRows ? std::min(grid, left) : 0;
             const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
-            const bool kv_only = at + n < end;
+            const bool kv_only = true;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics);

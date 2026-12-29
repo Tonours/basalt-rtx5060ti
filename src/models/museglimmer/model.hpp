@@ -11,8 +11,9 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
-#include "basalt/kernels/stq_dense.hpp"
+#include "basalt/models/museglimmer/head_screen.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
@@ -29,22 +30,23 @@ namespace basalt::models::museglimmer {
 constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
 
 constexpr int64_t kDefaultContext = 8192;
-constexpr int kCheckpointGrid = 2048;
+constexpr int kCheckpointGrid = kChunk;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
 constexpr int prompt_grid(int64_t interval, int chunk) {
     return interval % chunk ? kCheckpointGrid : chunk;
 }
 
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
-/// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.
+/// on an NVFP4 pack, two blocks on an STQ pack (up to 2 sessions on one card), whose products and decode scratch grow with the rows.
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
-    const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
-    if (!lone || pack.mx8 || (pack.has_stq && split)) return kRows;   // an 8-bit pack or a split STQ keeps the block width
-    return pack.has_stq ? 2 * kRows : kLookupRows;
+    if (!(req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.mx8))
+        return kRows;
+    if (pack.has_stq) return !split && req.sessions <= 2 ? 2 * kRows : kRows;
+    return req.sessions <= 1 ? kLookupRows : kRows;
 }
 
 /// The next neural block already needs its pages. Before reserving them, take the widest proposal within
@@ -121,24 +123,6 @@ struct LayerWeights {
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
-
-// The dense STQ-Trellis kernels are a shared library (basalt::kernels); these declarations keep the model's
-// call sites unqualified.
-using basalt::kernels::StqDenseMat;
-using basalt::kernels::StqDecodeScratch;
-using basalt::kernels::StqPromptScratch;
-using basalt::kernels::stq_decode_scratch_bytes;
-using basalt::kernels::stq_decode_scratch_init;
-using basalt::kernels::stq_dense_gemm;
-using basalt::kernels::stq_dense_gemm_prepped;
-using basalt::kernels::stq_dense_mlp;
-using basalt::kernels::stq_dense_prepare_device;
-using basalt::kernels::stq_dense_swiglu;
-using basalt::kernels::stq_prompt_gemm;
-using basalt::kernels::stq_prompt_norm_mlp;
-using basalt::kernels::stq_prompt_scratch_bytes;
-using basalt::kernels::stq_prompt_scratch_init;
-using basalt::kernels::stq_rms_norm_f32;
 
 inline StqDenseMat dense_of(const StqMat& m) {
     return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n, m.window};
@@ -276,6 +260,8 @@ public:
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
     bool has_drafter() const { return draft_ != nullptr; }
     const DraftWeights& drafter() const { return *draft_; }
+    bool has_head_screen() const { return head_screen_.codes != nullptr; }
+    const Nvfp4HeadScreen& head_screen() const { return head_screen_; }
     /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     /// Each layer's projection bytes on the card (the server's weight map).
@@ -324,6 +310,7 @@ private:
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    bool load_draft_head(DraftWeights& w, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
     void release_dev_from(size_t mark);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
@@ -348,6 +335,7 @@ private:
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
+    Nvfp4HeadScreen head_screen_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
     RopeTab rope_full_;
@@ -379,11 +367,12 @@ private:
 
 /// The embedding's rows of `tokens` (device) into `out` [rows][n_embd], normed without a weight unless `norm` is false
 /// (the drafter's anchor and mask rows): embed_rows, or embed_rows_mx8 over an 8-bit pack's table.
-inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
+inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true,
+                         HeldRow held = {}) {
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
-    if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
-    else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm, held);
+    else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm, held);
 }
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or

@@ -1,9 +1,10 @@
 // tests/models/museglimmer/attn_decode_parity.cpp - decode attention parity across F16, F8, I8 and N4 caches: plain
 // windows, branching draft trees (aligned and unaligned boundaries, ring wrap, w0 = 0, and 64K global context), and
 // multi-segment batched windows (including strided pooled cells). Verifies exact bit-for-bit equality against running
-// each row alone (rows = 1), emits deterministic per-case 64-bit FNV-1a output hashes for cross-revision checks, and
-// checks numerical accuracy (max abs, relative RMS, and max pointwise relative error with a 1e-2 denominator floor)
-// against a double-precision CPU reference. Exits 77 without a GPU.
+// each row alone (rows = 1) and of a tree's row against a plain window over the row's own path, emits deterministic
+// per-case 64-bit FNV-1a output hashes for cross-revision checks, and checks numerical accuracy (max abs, relative RMS, and
+// max pointwise relative error with a 1e-2 denominator floor, 1e-1 over N4 cells, whose queries are rounded to a sum of
+// NVFP4 terms) against a double-precision CPU reference. Exits 77 without a GPU.
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -186,6 +187,42 @@ void cpu_ref_row(const CacheHost& ch, int window, const float* q_row, const floa
     }
 }
 
+// The rows' queries as attn_prep leaves them: fp32 in `ref`, and on the device in the form attn_decode reads over a cache of
+// `type` and `window`.
+float* prepared_queries(const std::vector<float>& raw, mg::KvType type, int window, int rows, std::vector<float>& ref) {
+    constexpr int H = 32, KV = 2, HD = mg::kHeadDim;
+    std::vector<float> lo(mg::rope_lo_floats(HD)), hi(mg::rope_hi_floats(HD, 256)), kv((size_t) rows * KV * HD, 1.f);
+    std::vector<int32_t> pos((size_t) rows);
+    for (int r = 0; r < rows; ++r) pos[(size_t) r] = r;
+    mg::rope_tables(HD, 0, 5e5, 256, lo.data(), hi.data());
+    const auto up = [](const auto& v) {
+        void* d = nullptr;
+        ck(cudaMalloc(&d, v.size() * sizeof(v[0])));
+        ck(cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice));
+        return d;
+    };
+    void *dr = up(raw), *dkv = up(kv), *dp = up(pos), *dlo = up(lo), *dhi = up(hi), *cells = nullptr;
+    float *f32 = nullptr, *out = nullptr;
+    const int64_t cb = mg::kv_cell_bytes(type, KV, HD);
+    ck(cudaMalloc(&cells, (size_t) (rows * cb)));
+    ck(cudaMalloc(&f32, raw.size() * 4));
+    ck(cudaMalloc(&out, raw.size() * 4));
+    mg::Prep p;
+    p.q = static_cast<float*>(dr), p.k = p.v = static_cast<float*>(dkv);
+    p.ldq = H * HD, p.ldk = p.ldv = KV * HD, p.pos = static_cast<int32_t*>(dp);
+    p.q_scale = 0.25f, p.rope = {static_cast<float*>(dlo), static_cast<float*>(dhi)};
+    p.sh.n_head = H, p.sh.n_kv = KV, p.sh.window = window, p.kv_type = type;
+    p.kv.c[0] = {cells, cells, rows, cb, cb};
+    p.q_out = f32;
+    mg::attn_prep(p, rows, nullptr);
+    p.q_out = out, p.decode = true;
+    mg::attn_prep(p, rows, nullptr);
+    ref.resize(raw.size());
+    ck(cudaMemcpy(ref.data(), f32, ref.size() * 4, cudaMemcpyDeviceToHost));
+    for (void* d : {dr, dkv, dp, dlo, dhi, cells, (void*) f32}) cudaFree(d);
+    return out;
+}
+
 struct CaseSpec {
     const char* name;
     mg::KvType kv_type;
@@ -198,6 +235,7 @@ struct CaseSpec {
     int64_t tree_w0;
     std::vector<int> tree_parent;
     bool check_cpu;
+    bool reversed = false;   // the tree's nodes in the window's cells last to first
 };
 
 void run_case(const CaseSpec& cs, uint32_t seed) {
@@ -229,13 +267,14 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
         for (int t = 0; t < rows; ++t) {
             int32_t* row = &tree_h[(size_t) t * mg::kTreeSlots];
             row[0] = (int32_t) cs.tree_w0;
-            for (int u = t; u >= 0; u = cs.tree_parent[(size_t) u]) row[1 + dep[(size_t) u]] = (int32_t) (cs.tree_w0 + u);
+            for (int u = t; u >= 0; u = cs.tree_parent[(size_t) u]) row[1 + dep[(size_t) u]] = (int32_t) (cs.tree_w0 + (cs.reversed ? rows - 1 - u : u));
         }
         ck(cudaMalloc(&d_tree, tree_h.size() * 4));
         ck(cudaMemcpy(d_tree, tree_h.data(), tree_h.size() * 4, cudaMemcpyHostToDevice));
     }
 
-    float *dq = nullptr, *dg = nullptr, *dscr = nullptr;
+    std::vector<float> raw = q;
+    float *dq = prepared_queries(raw, cs.kv_type, cs.window, rows, q), *dg = nullptr, *dscr = nullptr;
     int32_t* dpos = nullptr;
     uint16_t* dact = nullptr;
     const size_t scr_bytes = mg::attn_scratch_floats(rows, H, HD) * 4;
@@ -315,7 +354,33 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
         if (!std::isfinite(bf16_to_f32(got[i])) || !std::isfinite(bf16_to_f32(solo[i]))) ++nonfinite;
     }
 
-    constexpr double kRelFloor = 1e-2;
+    // A tree's row against a plain window's: the cells of its path copied to their own positions, no key table.
+    int path_diffs = 0;
+    for (int r = 0; cs.is_tree && r < rows; ++r) {
+        const CacheHost& ch = hosts[0];
+        const size_t cb = (size_t) mg::kv_cell_bytes(cs.kv_type, KV, HD);
+        const int depth = (int) (cs.pos[(size_t) r] - cs.tree_w0);
+        const auto put = [&](bool path) {
+            for (int j = 0; j <= depth; ++j) {
+                const size_t to = (size_t) ((cs.tree_w0 + j) % ch.cap) * (size_t) ch.stride;
+                const size_t from = path ? (size_t) (tree_h[(size_t) r * mg::kTreeSlots + 1 + (size_t) j] % ch.cap) * (size_t) ch.stride : to;
+                ck(cudaMemcpy(static_cast<uint8_t*>(d_k[0]) + to, ch.k.data() + from, cb, cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(static_cast<uint8_t*>(d_v[0]) + to, ch.v.data() + from, cb, cudaMemcpyHostToDevice));
+            }
+        };
+        put(true);
+        mg::Attn one = a;
+        one.q = dq + (size_t) r * H * HD, one.pos = dpos + r, one.gate = dg + (size_t) r * H * HD, one.tree = nullptr;
+        mg::attn_decode(one, 1, nullptr);
+        ck(cudaDeviceSynchronize());
+        std::vector<uint16_t> path((size_t) H * HD);
+        ck(cudaMemcpy(path.data(), dact, path.size() * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < path.size(); ++i)
+            if (path[i] != got[(size_t) r * H * HD + i]) ++path_diffs;
+        put(false);
+    }
+
+    const double kRelFloor = cs.kv_type == mg::KvType::N4 ? 1e-1 : 1e-2;
     double max_abs = 0.0, max_rel = 0.0, sum_sq = 0.0, ref_sq = 0.0;
     if (cs.check_cpu) {
         std::vector<float> ref_row;
@@ -339,13 +404,13 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
         }
     }
     const double rms_rel = cs.check_cpu ? std::sqrt(sum_sq / std::max(ref_sq, 1e-300)) : 0.0;
-    const bool ok = bit_diffs == 0 && nonfinite == 0 && (!cs.check_cpu || (rms_rel < 5e-3 && max_abs < 3e-2 && max_rel < 2e-2));
+    const bool ok = bit_diffs == 0 && nonfinite == 0 && path_diffs == 0 && (!cs.check_cpu || (rms_rel < 5e-3 && max_abs < 3e-2 && max_rel < 2e-2));
     if (cs.check_cpu) {
-        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d nonfinite=%d | cpu_max=%.3g cpu_rms_rel=%.3g cpu_max_rel=%.3g (floor=1e-2)\n",
-                    ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs, nonfinite, max_abs, rms_rel, max_rel);
+        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d nonfinite=%d path_diffs=%d | cpu_max=%.3g cpu_rms_rel=%.3g cpu_max_rel=%.3g (floor=%g)\n",
+                    ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs, nonfinite, path_diffs, max_abs, rms_rel, max_rel, kRelFloor);
     } else {
-        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d nonfinite=%d | cpu=skipped\n",
-                    ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs, nonfinite);
+        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d nonfinite=%d path_diffs=%d | cpu=skipped\n",
+                    ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs, nonfinite, path_diffs);
     }
     if (!ok) ++g_failures;
 
@@ -464,8 +529,9 @@ int main(int argc, char** argv) {
     uint32_t seed = 1000;
     for (mg::KvType kt : {mg::KvType::F16, mg::KvType::F8, mg::KvType::I8, mg::KvType::N4}) {
         const char* kn = mg::kv_name(kt);
+        const bool window_layers = mg::layer_kv(kt, true) == kt;   // this format is held by the window layers too
         // 1. Plain chain windows: rows = 3 (RG=4 partial), 4 (RG=4), 16 (RG=4 SWA and RG=8 global)
-        {
+        if (window_layers) {
             CaseSpec c{"", kt, 2048, 4128, 0, {16}, {}, false, 0, {}, true};
             std::string nm = std::string("chain SWA 16r ") + kn;
             c.name = nm.c_str();
@@ -508,11 +574,21 @@ int main(int argc, char** argv) {
             fill_tree(c, 8, 16);
             run_case(c, seed++);
         }
-        {
+        if (window_layers) {
             CaseSpec c{"", kt, 2048, 4128, 0, {}, {}, true, 0, {}, true};
             std::string nm = std::string("tree SWA ring-wrap w0=4120 16r ") + kn;
             c.name = nm.c_str();
             fill_tree(c, 16, 4120);
+            run_case(c, seed++);
+            nm = std::string("tree SWA ring-wrap w0=4120 16r reversed cells ") + kn;
+            c.name = nm.c_str(), c.reversed = true;
+            run_case(c, seed++);
+        }
+        if (window_layers) {   // a last chunk of one key: a block's keys all in the ring's next turn, a cell of its tree in this one
+            CaseSpec c{"", kt, 1025, 1056, 0, {}, {}, true, 0, {}, true};
+            std::string nm = std::string("tree SWA 1025 ring-wrap w0=2111 16r reversed cells ") + kn;
+            c.name = nm.c_str(), c.reversed = true;
+            fill_tree(c, 16, 2111);
             run_case(c, seed++);
         }
         {
@@ -520,6 +596,17 @@ int main(int argc, char** argv) {
             std::string nm = std::string("tree GLB unaligned w0=4900 16r (RG=8) ") + kn;
             c.name = nm.c_str();
             fill_tree(c, 16, 4900);
+            run_case(c, seed++);
+        }
+        for (const int64_t w0 : {63, 64, 120, 1151, 4863}) {   // the window's tiles against a tile's and a chunk's ends
+            CaseSpec c{"", kt, 0, 5000, 0, {}, {}, true, 0, {}, true};
+            std::string nm = "tree GLB w0=" + std::to_string(w0) + " 16r " + kn;
+            c.name = nm.c_str();
+            fill_tree(c, 16, w0);
+            run_case(c, seed++);
+            if (w0 != 120) continue;
+            nm += " reversed cells";
+            c.name = nm.c_str(), c.reversed = true;
             run_case(c, seed++);
         }
         // 3. Multi-segment batched windows (unaligned segs 5+7+4, multi-group split 10+6, 1-row-per-seg, strided pooled cs)
@@ -541,7 +628,7 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 6; ++r) c.pos.push_back(3100 + r);
             run_case(c, seed++);
         }
-        {
+        if (window_layers) {
             CaseSpec c{"", kt, 2048, 4128, 0, {10, 6}, {}, false, 0, {}, true};
             std::string nm = std::string("batch 2-seg 10+6 SWA split (RG=4) ") + kn;
             c.name = nm.c_str();
@@ -549,7 +636,7 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 6; ++r) c.pos.push_back(2500 + r);
             run_case(c, seed++);
         }
-        {
+        if (window_layers) {
             CaseSpec c{"", kt, 2048, 4128, 0, {1, 1, 1, 1, 1, 1, 1, 1}, {10, 500, 2050, 3000, 4127, 77, 1500, 2500}, false, 0, {}, true};
             std::string nm = std::string("batch 8-seg 1r-each SWA (RG=1) ") + kn;
             c.name = nm.c_str();
@@ -584,6 +671,58 @@ int main(int argc, char** argv) {
         run_case(c4, seed++);
     }
 
+    // 5. Extreme FP16 V magnitude regression test: 64 equal-score keys with V=8192 must stay finite (4096 after sigmoid(0)).
+    for (const int window : {0, 2048}) {
+        constexpr int H = 32, KV = 2, HD = mg::kHeadDim, kRows = 16, kCap = 64;
+        const int64_t cb = mg::kv_cell_bytes(mg::KvType::F16, KV, HD);
+        std::vector<float> q((size_t) kRows * H * HD, 0.f), gate((size_t) kRows * H * HD, 0.f);
+        std::vector<uint16_t> k_h((size_t) kCap * KV * HD, 0u);
+        const uint16_t v8192 = __half_as_ushort(__float2half(8192.f));
+        std::vector<uint16_t> v_h((size_t) kCap * KV * HD, v8192);
+        std::vector<int32_t> pos(kRows);
+        for (int r = 0; r < kRows; ++r) pos[(size_t) r] = 48 + r;
+        float *dq = nullptr, *dg = nullptr, *dscr = nullptr;
+        void *dk = nullptr, *dv = nullptr;
+        int32_t* dpos = nullptr;
+        uint16_t* dact = nullptr;
+        ck(cudaMalloc(&dq, q.size() * 4));
+        ck(cudaMalloc(&dg, gate.size() * 4));
+        ck(cudaMalloc(&dk, k_h.size() * 2));
+        ck(cudaMalloc(&dv, v_h.size() * 2));
+        ck(cudaMalloc(&dpos, pos.size() * 4));
+        ck(cudaMalloc(&dscr, mg::attn_scratch_floats(kRows, H, HD) * 4));
+        ck(cudaMalloc(&dact, (size_t) kRows * H * HD * 2));
+        ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dk, k_h.data(), k_h.size() * 2, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dv, v_h.data(), v_h.size() * 2, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dpos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice));
+        mg::Attn d{};
+        d.q = dq, d.gate = dg, d.ld_gate = H * HD, d.pos = dpos;
+        d.sh.n_head = H, d.sh.n_kv = KV, d.sh.hd = HD, d.sh.rot = 0, d.sh.window = window;
+        d.kv_type = mg::KvType::F16;
+        d.kv.at.n = 0;
+        d.kv.c[0] = {dk, dv, kCap, cb, cb};
+        d.max_keys = kCap;
+        d.scratch = dscr;
+        d.act = dact;
+        mg::attn_decode(d, kRows, nullptr);
+        ck(cudaDeviceSynchronize());
+        std::vector<uint16_t> out((size_t) kRows * H * HD);
+        ck(cudaMemcpy(out.data(), dact, out.size() * 2, cudaMemcpyDeviceToHost));
+        bool ok = true;
+        double max_err = 0.0;
+        for (uint16_t bits : out) {
+            const float val = bf16_to_f32(bits);
+            if (!std::isfinite(val)) ok = false;
+            else max_err = std::max(max_err, std::fabs((double) val - 4096.0));
+        }
+        if (max_err > 32.0) ok = false;
+        std::printf("%s %-48s | max_err=%.2f\n", ok ? "ok  " : "FAIL",
+                    window ? "fp16 window extreme V=8192 equal scores" : "fp16 extreme V=8192 equal scores (no PV overflow)", max_err);
+        if (!ok) ++g_failures;
+        for (void* p : {(void*) dq, (void*) dg, dk, dv, (void*) dpos, (void*) dscr, (void*) dact}) cudaFree(p);
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

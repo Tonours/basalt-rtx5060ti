@@ -19,10 +19,13 @@ struct DraftGeometry {
     int conv_kernel = 0, conv_group = 0, rank = 0, top_k = 0;
     float eps = 1e-5f, rope_base = 0.f;
     std::vector<int> targets;   ///< the target layers whose outputs it reads, in its fc's order
+    bool stq = false;           ///< it runs the fused steps of draft_stq.cpp (drafter_is_stq)
 };
+/// The cells of a drafter's rings: a full target window past its context, so rejected rows cannot overwrite live keys.
+inline int64_t draft_ring_cells(const DraftGeometry& d) { return (int64_t) d.window + kBatchRows; }
 
 /// Rows of a prompt chunk (prompt.hpp) at most, and of one where the larger chunk's buffers would push KV off the card.
-constexpr int kChunk = 4096, kSmallChunk = 2048;
+constexpr int kChunk = 2304, kSmallChunk = 2048;
 
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
@@ -114,6 +117,11 @@ inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (u
 /// stacked as ffn_gate_up) and none of an NVFP4 pack's tensor scales, input scales, separate gate or up, or STQ
 /// tensors: false with the first offender in `err`. Any other pack is left to the loader.
 bool text_table(Pack& p, std::string& err);
+
+/// Whether the pack's drafter runs the fused steps (`p.geo` and `p.tensors` read): the matrices of all its products are STQ_PAIR1,
+/// a layer's q, k and v rows as one (attn_qkv), and the fused kernels hold its shapes (draft_glue_fits). Any other drafter runs
+/// its products one by one, each by its tensor's type.
+bool drafter_is_stq(const Pack& p);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this
 /// engine does not run.
