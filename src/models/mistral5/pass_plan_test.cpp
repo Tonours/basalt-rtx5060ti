@@ -122,6 +122,8 @@ int main() {
     expect(pass_chunks(2 * R + 3000, R, 1, 0, W), 1, "one slot, more rows: the next pass takes the rest");
     expect(pass_chunks(2 * R, R, 3, 0, W), 2, "three slots, two chunks");
     expect(pass_chunks(3 * R, R, 3, 0, W), 3, "three slots, three chunks");
+    expect(pass_chunks(4 * R, R, 4, 0, W), 4, "four slots, four chunks");
+    expect(pass_chunks(3 * R + 10179, R, 4, 0, W), 4, "four slots, 59331-row 64k prompt in one pass");
     expect(pass_chunks(3 * R + 5, R, 3, 0, W), 3, "three slots, more rows than slots hold: all three slots");
     expect(pass_chunks(3 * R + 2847, R, 2, 0, W), 2, "two slots of three chunks and a piece: both slots (a card that can lend one extra stream)");
     expect(pass_chunks(R + W, R, 2, 0, W), 1, "a window-sized last chunk goes to the window kernels");
