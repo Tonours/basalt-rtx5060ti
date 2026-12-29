@@ -13,7 +13,9 @@
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
@@ -35,6 +37,8 @@ namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
 
 namespace {
+
+constexpr int kStqPrefillBatch = 16;   // PAIR1 experts dequantized to MXFP8 per prefill batch (~49.5 MiB)
 
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
@@ -193,7 +197,24 @@ uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
     return buffer_bytes(g, context, kHomeChunk) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+bool PromptPath::has_stq_prefill() const {
+    const int nl = std::min(m_.geo().n_moe, (int) m_.pack().experts.size());
+    for (int l = 0; l < nl; ++l) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        if (bk::cpu::stq_pair_supported(el.gu_type) || bk::cpu::stq_pair_supported(el.d_type)) return true;
+    }
+    return false;
+}
+
+size_t PromptPath::stq_mx8_need() const {
+    if (!has_stq_prefill()) return 0;
+    const Geometry& g = m_.geo();
+    const size_t mat = std::max(bk::exl3_mxfp8_mat_bytes(g.n_latent, g.n_ff_exp),
+                                bk::exl3_mxfp8_mat_bytes(g.n_ff_exp, g.n_latent));
+    return (size_t) std::min(kStqPrefillBatch, std::max(1, g.n_expert)) * mat;
+}
+
+uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows) + stq_mx8_need(); }
 
 uint64_t PromptPath::layout_savings(int rows) const {
     const Geometry& g = m_.geo();
@@ -270,6 +291,15 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
+    stq_mx8_buf_ = nullptr;
+    stq_mx8_bytes_ = 0;
+    if (ok) {
+        const size_t need_stq = stq_mx8_need();
+        if (need_stq > 0) {
+            stq_mx8_buf_ = (uint8_t*) a(need_stq);
+            stq_mx8_bytes_ = stq_mx8_buf_ ? need_stq : 0;
+        }
+    }
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -307,6 +337,8 @@ void PromptPath::free_all() {
     pass_io_.clear();
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
     log_gdp_tc_summary(); gdp_tc_scr_ = nullptr, gdp_tc_bytes_ = 0;
+    stq_mx8_buf_ = nullptr;
+    stq_mx8_bytes_ = 0;
     hold_ = false;
     inp_alias_ = false;
     own_scan_bufs_ = false;
@@ -635,8 +667,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(L, g.clamp);
     // A direct host KV read can stall an entire pass. Give one layer priority over the optional
     // scan buffers, before lent_copy assigns the remaining prefix to displaced experts.
     if (m_.kv_host_vmm() && !protect && boundary_ < 0 && bufs_.base && bufs_.left && m_.context() > 0) {
@@ -665,6 +695,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        bk::NativeExpertLayout Ll = bk::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        bk::native_expert_gateless(Ll, g.clamp);
         int k = 0, nb = 0, tail = stage_n_;
         const int occupied = l < banks_ ? 0 : (int) ram_[(size_t) l - banks_].size();
         for (int e = 0; e < NE; ++e) {
@@ -718,7 +751,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 ram_[(size_t) l].push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
-            dn[(size_t) l * NE + e] = dev + L.down_off;
+            dn[(size_t) l * NE + e] = dev + Ll.down_off;
         }
     }
     if (ready) {

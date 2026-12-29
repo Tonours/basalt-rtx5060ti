@@ -27,13 +27,15 @@ struct DecodeCopiesConfig {
     int n_expert = 0;
     uint64_t blob_bytes = 0;
     bool uniform_blobs = false;
+    bool per_layer_blobs = false;
 };
 
 /// Whether optional decode copies may borrow spare VRAM above the tier floor.
 inline bool decode_copies_eligible(const DecodeCopiesConfig& c) {
     return c.automatic && c.slots >= 1 && c.mtp && !c.has_peer && !c.has_file_spill && !c.integrated &&
            c.n_layers == DecodePlan::kDraft + 1 && c.n_moe == DecodePlan::kDraft &&
-           c.n_expert == DecodePlan::kExperts && c.blob_bytes > 0 && c.blob_bytes % 256 == 0 && c.uniform_blobs;
+           c.n_expert == DecodePlan::kExperts && c.blob_bytes > 0 && c.blob_bytes % 256 == 0 &&
+           (c.uniform_blobs || c.per_layer_blobs);
 }
 
 /// Borrowable VRAM above `free_floor + kDecodeCopiesGuard`; 0 when the tier failed or still has closed slots.
@@ -61,6 +63,7 @@ class DecodeCopiesState {
     DecodePlan plan_;
     std::vector<const uint8_t*> table_;
     uint8_t* data_ = nullptr;
+    std::vector<uint64_t> layer_bytes_;
     uint64_t bytes_ = 0;
     uint64_t pad_ = 0;
     size_t sent_ = 0;
@@ -79,7 +82,10 @@ class DecodeCopiesState {
         const uint64_t room = decode_copies_room(free, ops.free_floor(), false, 0);
         if (!room) return true;
         DecodePlan next;
-        next.build(bytes_, pad_, room, [&](int layer, int expert) { return ops.locate(layer, expert); });
+        if (!layer_bytes_.empty())
+            next.build(layer_bytes_, pad_, room, [&](int layer, int expert) { return ops.locate(layer, expert); });
+        else
+            next.build(bytes_, pad_, room, [&](int layer, int expert) { return ops.locate(layer, expert); });
         if (!next.size) return true;
         if (!ops.ensure_stream(err)) return false;
         const CopyAlloc rc = ops.alloc_buffer(next.size, data_);
@@ -102,7 +108,15 @@ public:
     static constexpr int kBatch = 48;
 
     void enable(uint64_t bytes, uint64_t pad) {
+        layer_bytes_.clear();
         bytes_ = bytes;
+        pad_ = pad;
+    }
+    void enable(std::vector<uint64_t> layer_bytes, uint64_t pad) {
+        layer_bytes_ = std::move(layer_bytes);
+        bytes_ = 0;
+        for (uint64_t b : layer_bytes_)
+            if (b > bytes_) bytes_ = b;
         pad_ = pad;
     }
     bool enabled() const { return bytes_ != 0; }
@@ -159,13 +173,14 @@ public:
         for (int i = 0; i < kBatch; ++i) {
             const auto& c = plan_.copies[sent_++];
             uint8_t* dst = data_ + c.offset;
-            if (!ops.copy_expert_async(dst, c.src, bytes_)) {
+            const uint64_t cb = c.bytes ? c.bytes : bytes_;
+            if (!ops.copy_expert_async(dst, c.src, cb)) {
                 err = "cannot stage a decode expert";
                 return false;
             }
             table_[(size_t) c.layer * DecodePlan::kExperts + c.expert] = dst;
             if (plan_.end_layer(sent_)) {
-                if (!ops.zero_pad_async(dst + bytes_, pad_)) {
+                if (!ops.zero_pad_async(dst + cb, pad_)) {
                     err = "cannot pad decode copies";
                     return false;
                 }

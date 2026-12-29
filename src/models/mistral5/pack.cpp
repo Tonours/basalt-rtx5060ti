@@ -1,5 +1,6 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 
 #include "basalt/model/pack_json.hpp"
 
@@ -152,10 +153,17 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
-        long long l, gu, dt;
-        unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        long long l = -1, gu = 0, dt = 0;
+        unsigned long long off = 0, by = 0;
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l]) {
+            err = "experts.layout: bad line '" + line + "'";
+            return false;
+        }
+        const bool ok_types =
+            (gu == kTypeMxfp4 && dt == kTypeMxfp4) ||
+            (kernels::cpu::stq_pair_supported((int) gu) &&
+             (dt == kTypeMxfp4 || kernels::cpu::stq_pair_supported((int) dt)));
+        if (!ok_types) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
