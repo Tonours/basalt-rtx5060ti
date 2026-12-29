@@ -38,7 +38,8 @@ constexpr int kMaxHalfBlks = kMaxT * kMaxN / (2 * QK_MXFP4);
 constexpr int kMaxFused2RowT = BASALT_MXFP4_VNNI ? 3 : 2;
 
 // The pool streams the rows from DRAM, so each row asks for its bytes this far ahead of the decode (in bytes).
-constexpr int kPrefetchAhead = 2048;
+// Throttled to every 2 pairs (68 B ~= 1 cache line) so we issue ~1 prefetch per cache line without thrashing L1/L2.
+constexpr int kPrefetchAhead = 1024;
 inline void row_ahead(const block_mxfp4* p) { _mm_prefetch((const char*) p + kPrefetchAhead, _MM_HINT_T0); }
 
 // Pre-unpacked Q8_0 block (32 values) per token: quantized bytes and -12 * four-wise byte sums.
@@ -130,7 +131,8 @@ inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf*
         const __m256i y0 = tke[ip].y;
         const __m256i seed0 = tke[ip].seed;
         const __m256 dv0 = _mm256_broadcast_ss(tde + ip);
-        for (int k = 0; k < R; ++k) row_ahead(wp[k]);
+        if ((ip & 1) == 0)
+            for (int k = 0; k < R; ++k) row_ahead(wp[k]);
         for (int k = 0; k < R; ++k) {
             const __m256i wu = decode_blk(wp[k], values, m4b, nibble);
             const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[wp[k]->e]);
@@ -171,7 +173,7 @@ inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, c
     for (int t = 0; t < NT; ++t) a0[t] = _mm256_setzero_ps();
 
     for (int ip = 0; ip < npairs; ++ip) {
-        row_ahead(p0);
+        if ((ip & 1) == 0) row_ahead(p0);
         const __m256i wu = decode_blk(p0, values, m4b, nibble);
         const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
         for (int t = 0; t < NT; ++t) {
@@ -204,8 +206,10 @@ inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npai
     for (int t = 0; t < NT; ++t) a0[t] = a1[t] = _mm256_setzero_ps();
 
     for (int ip = 0; ip < npairs; ++ip) {
-        row_ahead(p0);
-        row_ahead(p1);
+        if ((ip & 1) == 0) {
+            row_ahead(p0);
+            row_ahead(p1);
+        }
         const __m256i wu0 = decode_blk(p0, values, m4b, nibble);
         const __m256i wu1 = decode_blk(p1, values, m4b, nibble);
         const __m256 sv0 = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
