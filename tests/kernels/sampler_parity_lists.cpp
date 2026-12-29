@@ -1,6 +1,7 @@
 #include "sampler_parity.hpp"
 
 #include <numeric>
+#include <random>
 
 namespace sampler_parity_test {
 
