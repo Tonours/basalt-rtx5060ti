@@ -12,6 +12,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/spec/draft_ctx.hpp"
+#include "basalt/models/mistral5/head_screen.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/tp_experts.hpp"
@@ -135,9 +136,12 @@ public:
     const Mx8& draft_head(int rank = 0) const { return dmap_[rank] ? dhead_[rank] : head_[rank]; }
     const int32_t* draft_map(int rank = 0) const { return dmap_[rank]; }
     const uint8_t* head_screen(int rank = 0) const { return head_screen_[rank]; }
-    /// The main head's 2-bit verify proxy (mx_vhead; null: none).
+    /// The main head's 2-bit verify proxy (mx_vhead, tensor mode; null: none).
     const uint8_t* vproxy(int rank = 0) const { return vproxy_[rank]; }
-    /// mx_vhead's scratch on one card, which the slots' windows share (the tensor pair's sessions hold their own).
+    /// The main head's 1-bit Hadamard verify screen on one card (null: none).
+    const MxHeadScreen& vhead_screen() const { return vhead_screen_; }
+    bool has_vhead_screen() const { return vhead_screen_.codes != nullptr; }
+    /// The verify head's scratch on one card, which the slots' windows share (the tensor pair's sessions hold their own).
     void* vhead_scratch() const { return vhead_scr_; }
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (their head rows, their 2-bit copy and their
@@ -307,7 +311,8 @@ private:
     Mx8 dhead_[2];
     int32_t* dmap_[2] = {};
     uint8_t* head_screen_[2] = {};       // the draft head's 2-bit copy (mx_screen)
-    uint8_t* vproxy_[2] = {};            // the main head's 2-bit verify proxy (mx_vhead)
+    uint8_t* vproxy_[2] = {};            // the main head's verify copy (1-bit Hadamard on one card, 2-bit mx_vhead in tp2)
+    MxHeadScreen vhead_screen_;          // the 1-bit Hadamard verify screen descriptor on one card
     void* vhead_scr_ = nullptr;          // its scratch on one card
     spec::DraftCtx dctx_;                // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
