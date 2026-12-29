@@ -62,7 +62,8 @@ struct ExpertBufs {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false, bool down_sectors = false,
-                     const float* rw = nullptr);
+                     const float* rw = nullptr, int gu_type = 39, int d_type = 39, uint8_t* stq_mx8_buf = nullptr,
+                     size_t stq_mx8_bytes = 0);
 
 class PromptPath {
 public:
@@ -318,6 +319,10 @@ private:
     void* gdp_tc_scr_ = nullptr;
     size_t gdp_tc_bytes_ = 0;
     uint64_t gdp_tc_calls_ = 0, gdp_tc_fallbacks_ = 0;
+    uint8_t* stq_mx8_buf_ = nullptr;
+    size_t stq_mx8_bytes_ = 0;
+    bool has_stq_prefill() const;
+    size_t stq_mx8_need() const;
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
     // ---- a routed read (routed_pays())
     /// Why no read of this start can be a routed one; null when one can.

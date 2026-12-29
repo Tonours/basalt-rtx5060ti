@@ -100,6 +100,7 @@ public:
     }
 
     void enable(uint64_t bytes) { state_.enable(bytes, kPad); }
+    void enable(std::vector<uint64_t> layer_bytes) { state_.enable(std::move(layer_bytes), kPad); }
     bool active() const { return state_.active(); }
     uint64_t size() const { return state_.size(); }
     uint64_t epoch() const { return state_.epoch(); }
