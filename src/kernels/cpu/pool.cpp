@@ -168,8 +168,14 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
         const int hcpu = basalt::platform::current_cpu();
         const auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core,
                                                 basalt::platform::cpu_l3_groups(), allowed);
-        for (size_t i = 0; i < plan.size(); ++i)
-            (void) basalt::platform::pin_thread_to_cpus(threads_[i], plan[i]);
+        if (!plan.empty()) {
+            for (size_t i = 0; i < plan.size(); ++i)
+                (void) basalt::platform::pin_thread_to_cpus(threads_[i], plan[i]);
+        } else if (!allowed.empty() && (int) allowed.size() < topo_.cpus && n_ <= (int) allowed.size()) {
+            // Single-L3 SMT host: keep workers on distinct physical cores (no SMT sibling contention).
+            for (int i = 0; i < n_; ++i)
+                (void) basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], allowed);
+        }
     }
 }
 
