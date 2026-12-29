@@ -21,6 +21,13 @@
 
 ## Pick Your Model
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-rtx5060ti-dark.svg">
+    <img src="assets/benchmarks-rtx5060ti-light.svg" alt="Basalt v0.12.0 RTX 5060 Ti 16 GB Benchmarks: Qwen4-35B, Muse Glimmer 1.5, Mistral 5 Nano" width="100%">
+  </picture>
+</p>
+
 All three models run on the same 16 GB GPU (180 W, zero SSD spill). Pick the branch that matches your workload:
 
 | Model | Memory Split | Prod Branch | Prefill (`pp16K-64K`) | Decode (`conv` / `struct`) | Pick this for |
