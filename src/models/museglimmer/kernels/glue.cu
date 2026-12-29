@@ -1,15 +1,17 @@
 // src/models/museglimmer/kernels/glue.cu - the glue between the products (basalt/models/museglimmer/kernels.hpp): a block
 // per row, its sums in a fixed order, so a row's bits do not depend on the rows beside it.
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "stq_pair_common.cuh"
 
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/throw.hpp"
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <stdexcept>
+#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -21,7 +23,7 @@ constexpr int kEndThreads = 1024;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
+        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
 // The block's sum of v (every thread gets it), in a fixed order.
@@ -44,47 +46,46 @@ __device__ float block_sum(float v) {
     return total;
 }
 
-// 1 / rms of a row of `width` values.
-template <int T = kThreads>
-__device__ float inv_rms(const float* __restrict__ x, int width, float eps) {
-    float ss = 0.f;
-    for (int i = threadIdx.x; i < width; i += T) ss += x[i] * x[i];
-    return 1.0f / sqrtf(block_sum<T>(ss) / (float) width + eps);
-}
-
 __device__ __forceinline__ float e2m1(int c) {
     constexpr float v[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
     return c & 8 ? -v[c & 7] : v[c & 7];
 }
 
-// One row: its NVFP4 values (code x group scale x tensor scale) into shared memory, then the weightless norm.
-constexpr int kEmbHeld = 16;   // code bytes a thread holds: rows up to 2 * 16 * kThreads values
-__global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restrict__ table, const float* __restrict__ scale,
-                                                          int64_t n_rows, const int32_t* __restrict__ tokens, int width, float eps,
-                                                          bool norm, float* __restrict__ out) {
-    bk::pdl_wait();
-    bk::pdl_launch_dependents();
-    extern __shared__ float row[];
-    const int r = blockIdx.x;
-    const int64_t tok = tokens[r];
-    const uint8_t* codes = table + tok * (width / 2);
-    const uint8_t* scales = table + bk::nvfp4p::scale_offset(n_rows, width);
-    const float s2 = *scale;
-    // the thread's codes and their scales all loaded first (the row is cold: one wait, not one a step), then the values
-    // and the sum in the loop's order
-    uint8_t cv[kEmbHeld], sv[kEmbHeld];
-#pragma unroll
-    for (int j = 0; j < kEmbHeld; ++j) {
-        const int b = threadIdx.x + j * kThreads;
-        if (b < width / 2) cv[j] = codes[b], sv[j] = scales[bk::nvfp4p::scale_index(tok, b / 8, width)];
+// The row of a token the caller holds; false: the table has to be read.
+__device__ __forceinline__ bool held_row(const HeldRow& held, int32_t tok, int width, float* __restrict__ out) {
+    if (tok != held.token) return false;
+    for (int i = threadIdx.x; i < width / 4; i += kThreads)
+        reinterpret_cast<float4*>(out)[i] = reinterpret_cast<const float4*>(held.row)[i];
+    return true;
+}
+
+// A table row's bytes into `raw`: its codes [width / 2], then its group scales [width / 16] in the groups' order. A thread
+// makes one load of each, as wide as the planes keep a row together: every load of a table in the host's memory is a request.
+__device__ __forceinline__ void embed_load(const uint8_t* __restrict__ table, int64_t n_rows, int64_t tok, int width,
+                                           uint8_t* raw) {
+    const int t = threadIdx.x;
+    if (t < width / 32) reinterpret_cast<uint4*>(raw)[t] = reinterpret_cast<const uint4*>(table + tok * (width / 2))[t];
+    if (t < width / 64) {
+        const uint8_t* scales = table + bk::nvfp4p::scale_offset(n_rows, width);
+        reinterpret_cast<uint32_t*>(raw + width / 2)[t] =
+            *reinterpret_cast<const uint32_t*>(scales + bk::nvfp4p::scale_index(tok, 4 * t, width));
     }
+}
+
+// One row: its NVFP4 values (code x group scale x tensor scale) into shared memory, then the weightless norm.
+constexpr int kEmbHeld = 16;   // code bytes a thread decodes: rows up to 2 * 16 * kThreads values
+__device__ __forceinline__ void embed_row(const uint8_t* __restrict__ table, float scale, int64_t n_rows, int64_t tok, int width,
+                                          float eps, bool norm, float* row, float* __restrict__ out) {
+    uint8_t* raw = reinterpret_cast<uint8_t*>(row + width);
+    embed_load(table, n_rows, tok, width, raw);
+    __syncthreads();
     float ss = 0.f;
 #pragma unroll
     for (int j = 0; j < kEmbHeld; ++j) {
         const int b = threadIdx.x + j * kThreads;
         if (b >= width / 2) break;
-        const uint8_t c = cv[j];
-        const float gs = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&sv[j])) * s2;
+        const uint8_t c = raw[b];
+        const float gs = float(*reinterpret_cast<const __nv_fp8_e4m3*>(raw + width / 2 + b / 8)) * scale;
         const float lo = e2m1(c & 15) * gs, hi = e2m1(c >> 4) * gs;
         row[2 * b] = lo;
         row[2 * b + 1] = hi;
@@ -92,18 +93,30 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restri
     }
     const float total = block_sum(ss);
     const float inv = norm ? 1.0f / sqrtf(total / (float) width + eps) : 1.0f;
-    for (int i = threadIdx.x; i < width; i += kThreads) out[(size_t) r * width + i] = row[i] * inv;
+    for (int i = threadIdx.x; i < width; i += kThreads) out[i] = row[i] * inv;
+}
+__global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restrict__ table, const float* __restrict__ scale,
+                                                          int64_t n_rows, const int32_t* __restrict__ tokens, int width, float eps,
+                                                          bool norm, HeldRow held, float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    extern __shared__ float row[];
+    const int32_t tok = tokens[blockIdx.x];
+    out += (size_t) blockIdx.x * width;
+    if (held_row(held, tok, width, out)) return;
+    embed_row(table, *scale, n_rows, tok, width, eps, norm, row, out);
 }
 
 // embed_kernel over an MXFP8 table: a row's values (E4M3 code x the UE8M0 scale of its 32) into shared memory, then the
 // weightless norm. Thread t holds values t, t + kThreads, ...
 constexpr int kEmbHeld8 = 32;   // values a thread holds: rows up to 32 * kThreads values
 __global__ void __launch_bounds__(kThreads) embed_mx8_kernel(const uint8_t* __restrict__ table, const int32_t* __restrict__ tokens,
-                                                              int width, float eps, bool norm, float* __restrict__ out) {
+                                                              int width, float eps, bool norm, HeldRow held, float* __restrict__ out) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     extern __shared__ float row[];
     const int r = blockIdx.x;
+    if (held_row(held, tokens[r], width, out + (size_t) r * width)) return;
     const uint8_t* src = table + (int64_t) tokens[r] * (width / 128 * 132);
     uint8_t cv[kEmbHeld8], sv[kEmbHeld8];
 #pragma unroll
@@ -128,7 +141,7 @@ __global__ void __launch_bounds__(kThreads) embed_mx8_kernel(const uint8_t* __re
 }
 
 // The rows' kernels below hold a thread's values in registers (thread t: values t, t + T, ...), read their weights before
-// the wait and every row value in one pass after it; the sums and products are the plain loops' (inv_rms, block_sum) in
+// the wait and every row value in one pass after it; the sums and products are the plain loops' (block_sum) in
 // their order, so the bits are those of a thread per value walking the row.
 constexpr int kHeld = 32;        // values a thread holds at kThreads: rows up to 8192
 constexpr int kEndHeld = 8;      // at kEndThreads
@@ -233,6 +246,158 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
         if (j < n) o[tid + j * kPackThreads] = __bfloat16_as_ushort(__float2bfloat16_rn(xv[j] * in * nv[j]));
 }
 
+// ---- the row kernels between STQ products: a block's kRowWarps warps hold the row's blocks of 128 four values a lane, so that
+// the Hadamard steps on both sides of a norm need no pass through shared memory; what is older than the chain is loaded
+// before the wait, every row value in one pass after it.
+constexpr int kRowWarps = 26, kRowPer = 2;                    // blocks of 128 a warp holds
+constexpr int kRow = kRowWarps * kRowPer * stq_detail::kHad;   // the widest row: the model's
+
+// The blocks of 128 of a row of `width` values that a warp holds: `on` false past the row's end, where the offset stays valid.
+struct RowBlocks {
+    int b[kRowPer], off[kRowPer];
+    bool on[kRowPer];
+    __device__ __forceinline__ RowBlocks(int width, int lane) {
+#pragma unroll
+        for (int j = 0; j < kRowPer; ++j) {
+            b[j] = (threadIdx.x >> 5) + j * kRowWarps, on[j] = b[j] < width / stq_detail::kHad;
+            if (!on[j]) b[j] = 0;
+            off[j] = b[j] * stq_detail::kHad + 4 * lane;
+        }
+    }
+};
+
+// The row's sum of squares, the row in shared memory, in the order of add_norm_pack and ffn_end: kChains threads walk the values t,
+// t + kChains, .., a warp's sums meet in pairs, the warps' in turn. `part`: kChains / 32 floats. Every thread gets the sum.
+template <int kChains>
+__device__ __forceinline__ float row_squares(const float* xx, float* part, int width, int lane) {
+    constexpr int kSumWarps = kChains / 32, kTurns = (kSumWarps + kRowWarps - 1) / kRowWarps;
+#pragma unroll
+    for (int k = 0; k < kTurns; ++k) {
+        const int sw = (threadIdx.x >> 5) + k * kRowWarps;
+        const int t = (sw < kSumWarps ? sw : 0) * 32 + lane;
+        float s = 0.f;
+#pragma unroll
+        for (int at = 0; at < kRow; at += kChains) {
+            const float v = t + at < width ? xx[t + at] : 0.f;
+            s = __fmaf_rn(v, v, s);
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (lane == 0 && sw < kSumWarps) part[sw] = s;
+    }
+    __syncthreads();
+    float total = 0.f;
+#pragma unroll
+    for (int i = 0; i < kSumWarps; ++i) total += part[i];
+    return total;
+}
+
+// add_norm_pack, the output Hadamard-128 of the product before it (y_svh) and the input Hadamard-128 of the product after it.
+template <int kParts>
+__global__ void __launch_bounds__(32 * kRowWarps) add_norm_stq_warp_kernel(float* __restrict__ x, const float* __restrict__ y,
+                                                                          const float* __restrict__ w, float eps,
+                                                                          const float* __restrict__ w_next, float eps_next,
+                                                                          const uint16_t* __restrict__ suh0,
+                                                                          const uint16_t* __restrict__ suh1,
+                                                                          __half* __restrict__ hi, float* __restrict__ inv,
+                                                                          int width, int rows,
+                                                                          const uint16_t* __restrict__ y_svh) {
+    using namespace stq_detail;
+    alignas(16) __shared__ float xx[kRow];
+    __shared__ float part[kPackThreads / 32];
+    const int lane = threadIdx.x & 31, r = blockIdx.x;
+    const RowBlocks at(width, lane);
+    float4 wv[kRowPer], nw[kRowPer];
+    uint2 sv[kRowPer] = {}, s0[kRowPer], s1[kRowPer] = {};
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) {
+        wv[j] = load4(w + at.off[j]), nw[j] = load4(w_next + at.off[j]), s0[j] = load_half4(suh0 + at.off[j]);
+        if (suh1) s1[j] = load_half4(suh1 + at.off[j]);
+        if (y_svh) sv[j] = load_half4(y_svh + at.off[j]);
+    }
+    bk::pdl_launch_dependents();   // the product after it stages its weights meanwhile
+    bk::pdl_wait();
+    float* xr = x + (size_t) r * width;
+    Inner4<kParts> u[kRowPer];
+    float4 xv[kRowPer], yv[kRowPer];
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) u[j].load(y + (size_t) r * width + at.off[j], (size_t) rows * width);
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) xv[j] = load4(xr + at.off[j]);
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) {
+        yv[j] = u[j].sum();
+        if (y_svh) yv[j] = turn128warp(yv[j], sv[j], lane);
+        if (at.on[j]) store4(xx + at.off[j], yv[j]);
+    }
+    __syncthreads();
+    const float inv_r = 1.0f / sqrtf(row_squares<kThreads>(xx, part, width, lane) / (float) width + eps);
+    __syncthreads();   // part and xx are written again
+    const auto add = [&](float v, float g, float to) { return __fmaf_rn(__fmul_rn(v, inv_r), g, to); };
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) {
+        xv[j] = make_float4(add(yv[j].x, wv[j].x, xv[j].x), add(yv[j].y, wv[j].y, xv[j].y), add(yv[j].z, wv[j].z, xv[j].z),
+                            add(yv[j].w, wv[j].w, xv[j].w));
+        if (at.on[j]) store4(xr + at.off[j], xv[j]), store4(xx + at.off[j], xv[j]);
+    }
+    __syncthreads();
+    const float in = rsqrtf(row_squares<kPackThreads>(xx, part, width, lane) / (float) width + eps_next);
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) {
+        const float4 v = make_float4(xv[j].x * in * nw[j].x, xv[j].y * in * nw[j].y, xv[j].z * in * nw[j].z, xv[j].w * in * nw[j].w);
+        pack128held(v, s0[j], hi, inv, 0, r, rows, width, at.b[j], lane, at.on[j]);
+        if (suh1) pack128held(v, s1[j], hi, inv, 1, r, rows, width, at.b[j], lane, at.on[j]);
+    }
+}
+
+// ffn_end with the output Hadamard-128 of the product before it (mlp_svh) and the input Hadamard-128 of the product after it.
+template <int kParts>
+__global__ void __launch_bounds__(32 * kRowWarps) ffn_end_stq_warp_kernel(FfnEnd f, int width, int rows) {
+    using namespace stq_detail;
+    alignas(16) __shared__ float xx[kRow];
+    __shared__ float part[kEndThreads / 32];
+    const int lane = threadIdx.x & 31, r = blockIdx.x;
+    const RowBlocks at(width, lane);
+    float4 pv[kRowPer], nw[kRowPer];
+    uint2 sv[kRowPer] = {}, su[kRowPer];
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) {
+        pv[j] = load4(f.n_post + at.off[j]), nw[j] = load4(f.next_w + at.off[j]), su[j] = load_half4(f.stq_suh + at.off[j]);
+        if (f.mlp_svh) sv[j] = load_half4(f.mlp_svh + at.off[j]);
+    }
+    bk::pdl_launch_dependents();   // the product after it stages its weights meanwhile
+    bk::pdl_wait();
+    float* xr = f.x + (size_t) r * width;
+    Inner4<kParts> u[kRowPer];
+    float4 xv[kRowPer], mv[kRowPer];
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) u[j].load(f.mlp + (size_t) r * width + at.off[j], (size_t) rows * width);
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) xv[j] = load4(xr + at.off[j]);
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) {
+        mv[j] = u[j].sum();
+        if (f.mlp_svh) mv[j] = turn128warp(mv[j], sv[j], lane);
+        if (at.on[j]) store4(xx + at.off[j], mv[j]);
+    }
+    __syncthreads();
+    const float ip = 1.0f / sqrtf(row_squares<kEndThreads>(xx, part, width, lane) / (float) width + f.eps_post);
+    __syncthreads();   // part and xx are written again
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) {
+        xv[j] = make_float4(xv[j].x + mv[j].x * ip * pv[j].x, xv[j].y + mv[j].y * ip * pv[j].y, xv[j].z + mv[j].z * ip * pv[j].z,
+                            xv[j].w + mv[j].w * ip * pv[j].w);
+        if (at.on[j]) store4(xr + at.off[j], xv[j]), store4(xx + at.off[j], xv[j]);
+    }
+    __syncthreads();
+    const float in = 1.0f / sqrtf(row_squares<kEndThreads>(xx, part, width, lane) / (float) width + f.eps);
+#pragma unroll
+    for (int j = 0; j < kRowPer; ++j) {
+        const float4 v = make_float4(xv[j].x * in * nw[j].x, xv[j].y * in * nw[j].y, xv[j].z * in * nw[j].z, xv[j].w * in * nw[j].w);
+        pack128held(v, su[j], reinterpret_cast<__half*>(f.stq_hi), f.stq_inv, 0, r, rows, width, at.b[j], lane, at.on[j]);
+    }
+}
+
 __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int width) {
     const int tid = threadIdx.x, n = (width - tid + kEndThreads - 1) / kEndThreads;
     float pv[kEndHeld], nw[kEndHeld];
@@ -301,32 +466,32 @@ __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int6
 }  // namespace
 
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
-                float* out, void* stream, bool norm) {
+                float* out, void* stream, bool norm, const HeldRow& held) {
     if (rows <= 0) return;
-    if (width % 64) basalt::throw_invalid("museglimmer embed_rows: a width not a multiple of 64");
-    if (width > 2 * kEmbHeld * kThreads) basalt::throw_invalid("museglimmer embed_rows: a row wider than 8192");
-    const size_t smem = (size_t) width * sizeof(float);
+    if (width % 64) throw std::invalid_argument("museglimmer embed_rows: a width not a multiple of 64");
+    if (width > 2 * kEmbHeld * kThreads) throw std::invalid_argument("museglimmer embed_rows: a row wider than 8192");
+    const size_t smem = (size_t) width * sizeof(float) + (size_t) width / 2 + (size_t) width / 16;
     cudaFuncSetAttribute(embed_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, scale, n_rows, tokens,
-                   width, eps, norm, out);
+                   width, eps, norm, held, out);
     check("embed_rows");
 }
 
 void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
-                    bool norm) {
+                    bool norm, const HeldRow& held) {
     if (rows <= 0) return;
-    if (width % 128) basalt::throw_invalid("museglimmer embed_rows_mx8: a width not a multiple of 128");
-    if (width > kEmbHeld8 * kThreads) basalt::throw_invalid("museglimmer embed_rows_mx8: a row wider than 8192");
+    if (width % 128) throw std::invalid_argument("museglimmer embed_rows_mx8: a width not a multiple of 128");
+    if (width > kEmbHeld8 * kThreads) throw std::invalid_argument("museglimmer embed_rows_mx8: a row wider than 8192");
     const size_t smem = (size_t) width * sizeof(float);
     cudaFuncSetAttribute(embed_mx8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(embed_mx8_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, tokens, width, eps,
-                   norm, out);
+                   norm, held, out);
     check("embed_rows_mx8");
 }
 
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width > kHeld * kThreads) basalt::throw_invalid("museglimmer add_norm: a row wider than 8192");
+    if (width > kHeld * kThreads) throw std::invalid_argument("museglimmer add_norm: a row wider than 8192");
     bk::launch_pdl(add_norm_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, y, w, eps, width);
     check("add_norm");
 }
@@ -334,16 +499,33 @@ void add_norm(float* x, const float* y, const float* w, float eps, int rows, int
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
                    int width, void* stream) {
     if (rows <= 0) return;
-    if (width > kPackHeld * kPackThreads) basalt::throw_invalid("museglimmer add_norm_pack: a row wider than 8192");
+    if (width > kPackHeld * kPackThreads) throw std::invalid_argument("museglimmer add_norm_pack: a row wider than 8192");
     bk::launch_pdl(add_norm_pack_kernel, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w, eps, w_next,
                    eps_next, static_cast<uint16_t*>(act), width);
     check("add_norm_pack");
 }
 
+void add_norm_stq(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next,
+                  const uint16_t* suh0, const uint16_t* suh1, uint16_t* stq_hi, float* stq_inv, int rows,
+                  int width, void* stream, const uint16_t* y_svh, int y_parts) {
+    if (rows <= 0) return;
+    if (width > kRow || width % stq_detail::kHad != 0) throw std::invalid_argument("museglimmer add_norm_stq: invalid width");
+    const auto kernel = y_parts == 1 ? add_norm_stq_warp_kernel<1> : add_norm_stq_warp_kernel<stq_detail::kRowsParts>;
+    bk::launch_pdl(kernel, dim3((unsigned) rows), dim3(32 * kRowWarps), 0, (cudaStream_t) stream, x, y, w, eps, w_next, eps_next, suh0,
+                   suh1, reinterpret_cast<__half*>(stq_hi), stq_inv, width, rows, y_svh);
+    check("add_norm_stq");
+}
+
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width > kEndHeld * kEndThreads) basalt::throw_invalid("museglimmer ffn_end: a row wider than 8192");
-    bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream, f, width);
+    if (width > kEndHeld * kEndThreads) throw std::invalid_argument("museglimmer ffn_end: a row wider than 8192");
+    if (f.stq_suh) {
+        if (!f.next_w || width > kRow || width % stq_detail::kHad != 0) throw std::invalid_argument("museglimmer ffn_end: invalid STQ step");
+        const auto kernel = f.mlp_parts == 1 ? ffn_end_stq_warp_kernel<1> : ffn_end_stq_warp_kernel<stq_detail::kRowsParts>;
+        bk::launch_pdl(kernel, dim3((unsigned) rows), dim3(32 * kRowWarps), 0, (cudaStream_t) stream, f, width, rows);
+    } else {
+        bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream, f, width);
+    }
     check("ffn_end");
 }
 
