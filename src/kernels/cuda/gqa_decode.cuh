@@ -27,6 +27,7 @@ struct Range {
     int64_t pos0 = 0, hi = 0, window = 0, cap = 0, min_pos = 0;
     int causal = 1, base = 0, block = 0;
     const int32_t* pos_dev = nullptr;       // pos0 read from the device (a captured window)
+    const int32_t* min_pos_dev = nullptr;   // optional min_pos read from the device (a captured window)
     const uint32_t* tree_mask = nullptr;    // optional [T] ancestor bitmask for tree verify (bit j = node j visible)
 };
 
@@ -36,6 +37,7 @@ __device__ __forceinline__ bool row_vis(const Range& r, int t, int64_t pos, int6
     return true;
 }
 __device__ __forceinline__ int64_t row_pos0(const Range& r) { return r.pos_dev ? (int64_t) *r.pos_dev : r.pos0; }
+__device__ __forceinline__ int64_t row_min_pos(const Range& r) { return r.min_pos_dev ? (int64_t) *r.min_pos_dev : r.min_pos; }
 // A split cache (KvFar): true when cell c lives in the far buffers, `c` then its row there
 __device__ __forceinline__ bool kv_far(const KvFar& f, int64_t& c) {
     if (c < f.at) return false;
@@ -95,13 +97,13 @@ __device__ __forceinline__ int64_t row_hi(const Range& r, int t) {
     return r.causal ? row_pos0(r) + t + 1 : (r.pos_dev ? row_pos0(r) + r.hi : r.hi);
 }
 __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
-    return r.window > 0 ? max(r.min_pos, row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
+    return r.window > 0 ? max(row_min_pos(r), row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
 }
 // Chunk base a launch's splits start from: the host-baked base, or - for a captured sliding window (`pos_dev`) - row
 // 0's window start derived on the device, matching the direct launch's chunk-to-split map, merge order, and bits.
 __device__ __forceinline__ int64_t row_base_from(const Range& r, int64_t p0) {
     if (!r.pos_dev || r.window <= 0) return (int64_t) r.base;
-    return max(r.min_pos, p0 - r.window + 1) / CHUNK;
+    return max(row_min_pos(r), p0 - r.window + 1) / CHUNK;
 }
 
 // Block (query head, row t), one thread per dim: the row's splits merged in order.  Splits past the row's last chunk
@@ -140,6 +142,9 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
 
 // the splits a row's chunks go to: from the capacity's chunks alone
 int decode_splits(int64_t n_chunks) { return (int) std::max<int64_t>(1, std::min<int64_t>(kDecSplits, n_chunks)); }
+// a window call's chunks from its scratch's cells (one more: a window starts inside one), and its splits from them
+int window_chunks(int64_t scratch_cells) { return (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1; }
+int window_splits(int n_chunks, bool wide) { return decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks); }
 
 }  // namespace
 }  // namespace basalt::kernels

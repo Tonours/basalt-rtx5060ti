@@ -109,6 +109,7 @@ template <typename Sink>
 __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int stride, int k, int n_vocab,
                                                  Sink&& sink) {
     const int lane = (int) (threadIdx.x & 31);
+    const int len = k < stride ? k : stride;
     float hv[2];
     int hi[2], pos[2];
 #pragma unroll
@@ -133,7 +134,7 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
 #pragma unroll
             for (int m = 0; m < 2; ++m) {
                 if (hi[m] != bi) continue;
-                if (++pos[m] < k) {
+                if (++pos[m] < len) {
                     const int2 c = lists[(size_t) (lane + 32 * m) * stride + pos[m]];
                     hi[m] = c.x;
                     hv[m] = __int_as_float(c.y);
