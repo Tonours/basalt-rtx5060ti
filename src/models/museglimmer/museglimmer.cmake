@@ -1,13 +1,24 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
+add_library(museglimmer_stq_mxfp8 STATIC src/models/museglimmer/kernels/stq_prompt_mxfp8.cu
+  src/models/museglimmer/kernels/stq_prompt_nvfp4.cu src/models/museglimmer/kernels/stq_prompt_tile.cu)
+set_target_properties(museglimmer_stq_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # block-scaled mxf8f6f4/nvfp4 mma
+target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(museglimmer_stq_mxfp8 PUBLIC prefill_fp4 ${_gpu_runtime_target})
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
-  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu)
+  src/models/museglimmer/kernels/attn_fp4.cu src/models/museglimmer/kernels/attn_win.cu
+  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/attn_prompt_fp4.cu
+  src/models/museglimmer/kernels/glue.cu
+  src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
+  src/models/museglimmer/kernels/stq_dense_ws_spec.cu src/models/museglimmer/kernels/stq_dense_rows.cu
+  src/models/museglimmer/kernels/stq_prompt.cu src/models/museglimmer/kernels/draft_glue.cu
+  src/models/museglimmer/kernels/draft_head.cu src/models/museglimmer/kernels/nvfp4_head_screen.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(museglimmer_kernels PUBLIC stq_dense_kernels ${_gpu_runtime_target})
+target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 stq_dense_kernels ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/placement.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
-  src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
+  src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp src/models/museglimmer/draft_stq.cpp
   src/models/museglimmer/batch_draft.cpp src/models/museglimmer/places.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -46,6 +57,11 @@ if(BUILD_TESTING)
   target_include_directories(museglimmer_mx8_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_mx8_pack_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
   basalt_cpu_test(NAME museglimmer_mx8_pack COMMAND museglimmer_mx8_pack_test)
+  # the drafters that run the fused steps, by their shapes and matrices (CPU, synthetic)
+  add_executable(museglimmer_draft_shape_test tests/models/museglimmer/draft_shape_test.cpp)
+  target_include_directories(museglimmer_draft_shape_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_draft_shape_test PRIVATE model_museglimmer ${_gpu_runtime_target})
+  basalt_cpu_test(NAME museglimmer_draft_shape COMMAND museglimmer_draft_shape_test)
   # a pack's greedy tokens and repeat bits (needs the pack in BASALT_MUSEGLIMMER_PACK and a device, else skipped)
   add_executable(museglimmer_forward_test tests/models/museglimmer/forward_test.cpp)
   target_include_directories(museglimmer_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
@@ -91,6 +107,11 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_glue_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_glue_parity COMMAND museglimmer_glue_parity)
   set_tests_properties(museglimmer_glue_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the block drafter's glue between STQ products against the plain kernels: the same bits (GPU, synthetic)
+  add_executable(museglimmer_draft_glue_parity tests/models/museglimmer/draft_glue_parity.cu)
+  target_link_libraries(museglimmer_draft_glue_parity PRIVATE museglimmer_kernels kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_draft_glue_parity COMMAND museglimmer_draft_glue_parity)
+  set_tests_properties(museglimmer_draft_glue_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # an 8-bit pack's embedding rows against a host reference (GPU, synthetic)
   add_executable(museglimmer_mx8_parity tests/models/museglimmer/mx8_parity.cu)
   target_link_libraries(museglimmer_mx8_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
@@ -106,9 +127,20 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_stq_dense_parity PRIVATE museglimmer_kernels kernels kernels_cpu window_gemm ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_stq_dense_parity COMMAND museglimmer_stq_dense_parity)
   set_tests_properties(museglimmer_stq_dense_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-  # dense STQ_PAIR1 prompt kernels: all 21 rates + W18 rates 44..64, all 5 geometries, M & chunk-split bit-identity, stripped MLP (GPU, synthetic)
+  # dense STQ_PAIR1 prompt kernels: all 21 rates, all 5 geometries, M & chunk-split bit-identity, stripped MLP, a layer (GPU, synthetic)
   add_executable(museglimmer_stq_prompt_parity tests/models/museglimmer/stq_prompt_parity.cu)
+  target_include_directories(museglimmer_stq_prompt_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(museglimmer_stq_prompt_parity PRIVATE museglimmer_kernels kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_stq_prompt_parity COMMAND museglimmer_stq_prompt_parity)
   set_tests_properties(museglimmer_stq_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the screened head: the one-bit copy, the kept tokens and their exact scores, picks, draws from the lists, graph replay (GPU, synthetic)
+  add_executable(museglimmer_head_screen_test tests/models/museglimmer/head_screen_test.cu)
+  target_link_libraries(museglimmer_head_screen_test PRIVATE museglimmer_kernels kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_head_screen COMMAND museglimmer_head_screen_test)
+  set_tests_properties(museglimmer_head_screen PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the drafter's head through its factor against a host reference and the one-bit screen, CUDA graph replay (GPU, synthetic)
+  add_executable(museglimmer_draft_head_test tests/models/museglimmer/draft_head_test.cu)
+  target_link_libraries(museglimmer_draft_head_test PRIVATE museglimmer_kernels kernels window_gemm ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_draft_head COMMAND museglimmer_draft_head_test)
+  set_tests_properties(museglimmer_draft_head PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
