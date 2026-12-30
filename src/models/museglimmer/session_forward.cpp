@@ -230,10 +230,11 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
-    if (vhead && !m_.pack().mx8 && m_.has_head_screen() && x.head_scr && vhead_x_) {
-        cudaMemcpyAsync(vhead_x_, x.act, (size_t) head * (size_t) E * 2, cudaMemcpyDeviceToDevice, stream_);
+    if (vhead && !m_.pack().mx8 && m_.has_head_screen() && x.head_scr && (view_ ? x.bcand.ids != nullptr : vhead_x_ != nullptr)) {
+        if (!view_)
+            cudaMemcpyAsync(vhead_x_, x.act, (size_t) head * (size_t) E * 2, cudaMemcpyDeviceToDevice, stream_);
         nvfp4_head_screen_verify(m_.head_screen(), hm.w, hm.scale, x.act, head, (int) g_.n_vocab, g_.out_mult,
-                                 g_.softcap, cand_, x.head_scr, x.hraw, stream_, vhead_greedy ? pick_ : nullptr);
+                                 g_.softcap, view_ ? x.bcand : cand_, x.head_scr, x.hraw, stream_, vhead_greedy ? pick_ : nullptr);
         return;
     }
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
@@ -522,7 +523,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
-                             const int32_t* offsets, bool pre_picked) {
+                             const int32_t* offsets, bool pre_picked, const HeadCandidates* cand_override) {
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;
@@ -547,10 +548,12 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sampling_ = sp;
     if (!pre_picked) {
         sp.row_offsets = offsets;
-        if (head_exact_)
+        if (head_exact_) {
             bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
-        else
-            bk::sample_lists(cand_.ids, cand_.logits, cand_.n, kHeadCandidates, rows, g_.n_vocab, sp, pick_, st);
+        } else {
+            const HeadCandidates& c = cand_override ? *cand_override : cand_;
+            bk::sample_lists(c.ids, c.logits, c.n, kHeadCandidates, rows, g_.n_vocab, sp, pick_, st);
+        }
     }
     if (const cudaError_t ce = cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st);
         ce != cudaSuccess) {

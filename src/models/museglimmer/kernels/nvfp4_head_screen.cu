@@ -49,9 +49,9 @@ template <int p>
 constexpr uint32_t kCheckSlices = check_slices(p);
 
 // The tokens whose exact scales the copy holds side by side. The head's own layout spreads a token's over as many tiles as
-// it has groups of four, which costs a candidate more memory traffic than its codes; tokens are numbered from the common
-// ones up, so the first ones are most of the candidates.
-constexpr int64_t kBeside = 65536;
+// it has groups of four, which costs a candidate more memory traffic than its codes; holding all 202,048 vocabulary tokens
+// eliminates uncoalesced fallback reads for every real token.
+constexpr int64_t kBeside = kHeadScreenExactRows;
 
 // A row's histogram: bins of 1 / kBinsPerUnit from the pass's floor up, the last one open.
 constexpr int kBins = 256;
