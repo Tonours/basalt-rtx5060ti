@@ -85,7 +85,7 @@ PromptPath::~PromptPath() {
     close_files();
     routed_close();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], pass_link_ev_[0], pass_link_ev_[1],
-                          kv_src_ready_, kv_copied_})
+                          ahead_ev_, free_ev_[0], free_ev_[1], products_ev_, behind_ev_, kv_src_ready_, kv_copied_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
@@ -439,14 +439,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // and pay for the whole prompt from the remaining copies, counting only segments closed for this prompt.
     boundary_ = m_.vram_loan() ? tier->mapped_base() : -1;
     banks_ = boundary_ >= 0 ? 1 : 2;
-    uint64_t own = work_bytes(rows_) + kMargin;
-    const auto savings = [&] { return layout_savings(rows_); };
+    // The placement holds the unshared layout's bytes, and a pass puts more chunks' streams into what sharing leaves of them (or a layer's
+    // K/V from the host). A routed read is one chunk: it borrows what its buffers take, and the experts in the rest stay on the card.
+    const auto lean = [&] { return routed_ && !m_.kv_host_vmm(); };
+    const auto savings = [&] { return lean() ? 0 : layout_savings(rows_); };
+    const auto own_bytes = [&] { return work_bytes(rows_) - (lean() ? layout_savings(rows_) : 0) + kMargin; };
     // An external loan unmaps whole segments. Only the ordinary scratch loan can retain displaced copies.
     const int staged_layers = boundary_ >= 0 ? 0 : (tier->peers().empty() ? 4 : 2);
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
     routed_ = most > 0 && rows <= rows_ && routed_pays(rows);
+    off_most_ = most;
+    plan_ahead(routed_ ? rows : 0);
+    uint64_t own = own_bytes();
     // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
     // stream of the short last piece when the read has one to ride (ride()): that piece is not one of the pass limit's chunks.
     // The piece's stream is sized in steps of kMinChunk like every other buffer, so a kernel that reads the padding of its last
@@ -526,7 +532,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // without partial_lend (homes on the card, or non-VMM copies), borrow only the needed tail of ext_ as
         // temporary scratch first; fall back to shrinking all ext_ slots if even the full ext_ tail is not enough.
         if (ext_eligible && !skip_shrink) {
-            if (tier->lend_ext(own_eff + loan_extra, NL, slot, routed_ ? kRoutedStage : 0)) {
+            // This loan stays mapped: a launch finds its scratch beside it, in what is free while decoding too, not in a margin within. A routed
+            // read borrows next to none, so as many experts more stay on the card. But it borrows all its buffers take, whatever is free beside
+            // the loan: each of them lies in one piece, and the widest may fit neither there nor in a loan that counted on it.
+            const uint64_t unused = lean() ? kMargin - kLoanMargin : 0, beside = lean() ? avail : 0;
+            const uint64_t need_ext = own_eff > unused ? own_eff - unused : 0;
+            if (tier->lend_ext(need_ext + beside + loan_extra, NL, slot, routed_ ? stage_of(NE) : 0)) {
+                own = own > unused ? own - unused : 0;
                 ext_lent = true;
                 ext_guard.active = true;
                 extra = loan_extra;
@@ -549,6 +561,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 }
                 ext_lent = false;
                 ext_guard.active = false;
+                own = own_bytes();
             }
             tier->shrink();
             tier->settle(/*drain_restore=*/false);
@@ -587,8 +600,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             round = -1;
             continue;
         }
-        if (!lent && routed_) {   // no room even for this: the read takes the way of a longer one
-            routed_ = false, round = -1;
+        if (!lent && routed_) {   // no room even for this: without experts ahead, and then the read takes the way of a longer one
+            routed_ = routed_stage_.any();
+            plan_ahead(0);
+            own = own_bytes();
+            round = -1;
             continue;
         }
         PromptWidthStep step;
@@ -599,7 +615,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             } else {
                 wider_short_b = short_b;
                 rows_ = fit_ = step.rows;
-                own = work_bytes(rows_) + kMargin;
+                own = own_bytes();
                 extra = rows_ >= kMinPassChunk ? pass_extra(rows_) : 0;
                 reserve_scan_fork = true;
             }
@@ -640,7 +656,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // the allocations fit outside the loan: protect even its last slot.
     const uint64_t loan = tier->lent_bytes();
     const uint64_t sav = savings();
+    off_most_ = most;
     stage_n_ = stage_of(most);
+    routed_stage_.slots = 2 * stage_n_;
     small_ = routed_;   // neither its staging nor its tables hold what a pass needs
     uint64_t free_out_b = 0, need_outside = 1;
     if (loan > 0 && loan <= sav) {
@@ -994,6 +1012,10 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
 void PromptPath::start(cudaStream_t st) {
     first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_;
     pass_rows_ = 0;
+    if (staging_ && routed_) {   // the first layer's experts have the blocks before its choices to arrive
+        cudaEventRecord(free_ev_[0], st);
+        copy_ahead(0);
+    }
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);
