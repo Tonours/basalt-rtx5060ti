@@ -458,6 +458,32 @@ int check_dispatch() {
     return bad;
 }
 
+// The scalar forward reference of mxfp4_permute_down_colmajor, for direct bit-exactness verification.
+std::vector<uint8_t> permute_ref(const std::vector<uint8_t>& rm, int H, int FF) {
+    const int G = FF / 32, C = H / 64;
+    const size_t row_bytes = (size_t) G * 17, group_bytes = (size_t) H * 17, col_stride = (size_t) H / 2;
+    std::vector<uint8_t> cm(rm.size());
+    for (int cg = 0; cg < G; ++cg) {
+        uint8_t* g = cm.data() + (size_t) cg * group_bytes;
+        uint8_t* cols = g + (size_t) H;
+        for (int r = 0; r < H; ++r) g[r] = rm[(size_t) r * row_bytes + (size_t) cg * 17];
+        for (int ch = 0; ch < C; ++ch) {
+            for (int k = 0; k < 32; ++k) {
+                const uint8_t* b_lo = rm.data() + (size_t) (ch * 64 + k) * row_bytes + (size_t) cg * 17 + 1;
+                const uint8_t* b_hi = rm.data() + (size_t) (ch * 64 + 32 + k) * row_bytes + (size_t) cg * 17 + 1;
+                for (int m = 0; m < 16; ++m) {
+                    const uint8_t vlo = b_lo[m], vhi = b_hi[m];
+                    cols[(size_t) m * col_stride + (size_t) ch * 32 + (size_t) k] =
+                        (uint8_t) ((vlo & 0x0Fu) | ((vhi & 0x0Fu) << 4));
+                    cols[(size_t) (m + 16) * col_stride + (size_t) ch * 32 + (size_t) k] =
+                        (uint8_t) (((vlo >> 4) & 0x0Fu) | (vhi & 0xF0u));
+                }
+            }
+        }
+    }
+    return cm;
+}
+
 // The scalar inverse of mxfp4_permute_down_colmajor (the layout its header describes), for the round trip.
 std::vector<uint8_t> unpermute_ref(const std::vector<uint8_t>& cm, int H, int FF) {
     const int G = FF / 32;
@@ -496,13 +522,28 @@ int check_sparse_down(int H, int FF) {
     std::vector<uint8_t> w_dn(dn_row * H);
     std::mt19937 rng(2026 + H);
     random_mxfp4(w_dn, rng);
-    // the column-major layout: a byte-exact round trip
+    // the column-major layout: bit-exact against scalar forward ref (cached and streaming, including unaligned offsets)
+    // and byte-exact round trip
+    const std::vector<uint8_t> w_ref = permute_ref(w_dn, H, FF);
     std::vector<uint8_t> w_perm = w_dn;
     cpu::mxfp4_permute_down_colmajor(w_perm.data(), H, FF);
+    std::vector<uint8_t> w_stream = w_dn;
+    cpu::mxfp4_permute_down_colmajor_stream(w_stream.data(), H, FF);
+    bool unaligned_ok = true;
+    for (size_t pad : {size_t(1), size_t(7), size_t(15), size_t(31)}) {
+        std::vector<uint8_t> padded(pad + w_dn.size() + 33, 0xEE);
+        std::memcpy(padded.data() + pad, w_dn.data(), w_dn.size());
+        cpu::mxfp4_permute_down_colmajor_stream(padded.data() + pad, H, FF);
+        unaligned_ok = unaligned_ok && std::memcmp(padded.data() + pad, w_ref.data(), w_ref.size()) == 0;
+        for (size_t i = 0; i < pad; ++i) unaligned_ok = unaligned_ok && padded[i] == 0xEE;
+        for (size_t i = pad + w_dn.size(); i < padded.size(); ++i) unaligned_ok = unaligned_ok && padded[i] == 0xEE;
+    }
+    const bool exact = std::memcmp(w_perm.data(), w_ref.data(), w_ref.size()) == 0 &&
+                       std::memcmp(w_stream.data(), w_ref.data(), w_ref.size()) == 0 && unaligned_ok;
     const bool moved = w_perm != w_dn, round = unpermute_ref(w_perm, H, FF) == w_dn;
-    int bad_sp = (!moved || !round) ? 1 : 0;
-    std::printf("  permute_down_colmajor (%dx%d): %zu bytes, round trip %s\n", H, FF, w_perm.size(),
-                moved && round ? "byte-exact" : "FAIL");
+    int bad_sp = (!moved || !round || !exact) ? 1 : 0;
+    std::printf("  permute_down_colmajor (%dx%d): %zu bytes, scalar+stream+unaligned %s\n", H, FF, w_perm.size(),
+                moved && round && exact ? "bit-exact" : "FAIL");
     if (!cpu::cpu_avx2_ok() || FF % 64 != 0) return bad_sp;
     for (bool wide : {false, true}) {
         if (wide && !cpu::cpu_avx512_novbmi_ok()) continue;

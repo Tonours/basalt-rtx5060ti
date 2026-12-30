@@ -799,6 +799,15 @@ private:
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
+    struct SparseDownQueue;
+    struct SparseDownQueueDeleter { void operator()(SparseDownQueue*) const; };
+    std::unique_ptr<SparseDownQueue, SparseDownQueueDeleter> sparse_down_queue_;
+    int sparse_down_eligible(std::vector<uint8_t>& elig) const;
+    bool start_sparse_down_queue();
+    bool sparse_down_layer_eligible(int layer) const;
+    void enqueue_sparse_down_layer(int layer);
+    void finish_sparse_down_queue();
+    void stop_sparse_down_queue(bool cancel);
     bool init_sparse_down(std::string& err, bool permute = true);
     uint64_t backing_epoch_ = 0;
     bool init_mxfp4_sectors(int layers, std::string& err);

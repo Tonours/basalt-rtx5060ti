@@ -46,6 +46,7 @@ ExpertTier::~ExpertTier() {
         ram_backing_stop_ = true;
         ram_backing_.join();
     }
+    stop_sparse_down_queue(/*cancel=*/true);
     drain_direct_pending();
     std::string read_err;
     finish_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
