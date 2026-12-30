@@ -1,10 +1,12 @@
 // Verifier window and stage operations. Included in basalt::core after the class definition.
 #pragma once
 
-/// Bucketed graph row count for an R-row zero-doorbell batch window: exact up to 32, step 8 up to 64, step 16 past 64.
+/// Bucketed graph row count for an R-row batch window: exact up to 8, step 4 up to 32, step 8 up to 64, step 16 past 64.
 inline constexpr int Verifier::batch_graph_bucket(int R, int max_t) {
     if (R <= kBatchGraphDense) return R;
-    const int step = R <= kBatchGraphMid ? kBatchGraphMidStep : kBatchGraphStep;
+    const int step = R <= kBatchGraphLow ? kBatchGraphLowStep
+                   : R <= kBatchGraphMid ? kBatchGraphMidStep
+                                         : kBatchGraphStep;
     const int rounded = ((R + step - 1) / step) * step;
     return rounded < max_t ? rounded : max_t;
 }
@@ -20,9 +22,10 @@ inline constexpr int Verifier::batch_graph_count(int max_t) {
     return n;
 }
 
-/// Zero-doorbell graphs mask padded rows to reuse buckets. CPU experts require exact row counts.
+/// Zero-doorbell and host-planned graphs mask padded rows to reuse buckets (the host pool plans only the R real rows).
+/// Device-planned tails route all graph rows on the GPU and keep exact row counts.
 inline int Verifier::batch_graph_rows(int R) const {
-    return ar_on() ? batch_graph_bucket(R, max_t_) : R;
+    return (ar_on() || !batch_tail(R)) ? batch_graph_bucket(R, max_t_) : R;
 }
 
 /// Before init, assign the expert tier that the verifier drives through a persistent kernel and mapped rings.
@@ -165,8 +168,10 @@ inline void Verifier::set_dflash2_taps(uint16_t* taps, int64_t ld, std::vector<i
         (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
 }
 
-static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);
+static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(8, 256) == 8);
+static_assert(Verifier::batch_graph_bucket(9, 256) == 12 && Verifier::batch_graph_bucket(32, 256) == 32);
 static_assert(Verifier::batch_graph_bucket(33, 256) == 40 && Verifier::batch_graph_bucket(64, 256) == 64);
 static_assert(Verifier::batch_graph_bucket(65, 256) == 80 && Verifier::batch_graph_bucket(255, 256) == 256);
-static_assert(Verifier::batch_graph_bucket(65, 70) == 70 && Verifier::batch_graph_count(16) == 16);
-static_assert(Verifier::batch_graph_count(64) == 36 && Verifier::batch_graph_count(128) == 40 && Verifier::batch_graph_count(256) == 48);
+static_assert(Verifier::batch_graph_bucket(65, 70) == 70 && Verifier::batch_graph_count(16) == 10);
+static_assert(Verifier::batch_graph_count(32) == 14 && Verifier::batch_graph_count(64) == 18 &&
+              Verifier::batch_graph_count(128) == 22 && Verifier::batch_graph_count(256) == 30);

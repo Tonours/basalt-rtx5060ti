@@ -60,8 +60,9 @@ struct DecMoe;
 
 class Verifier {
 public:
-    static constexpr uint64_t kBatchGraphBytes = 28ull << 20;   ///< room budget for one row count's window and commit graphs
-    static constexpr int kBatchGraphDense = 32;                 ///< exact batch graphs for R = 1..32
+    static constexpr uint64_t kBatchGraphBytes = 12ull << 20;   ///< room budget for one row count's window and commit graphs (~5-8 MiB measured)
+    static constexpr int kBatchGraphDense = 8;                  ///< exact batch graphs for R = 1..8 (keeps screened LM head unpadded)
+    static constexpr int kBatchGraphLow = 32, kBatchGraphLowStep = 4;   ///< step 4 for R = 9..32 (12..32)
     static constexpr int kBatchGraphMid = 64, kBatchGraphMidStep = 8;   ///< step 8 for R = 33..64 (40..64)
     static constexpr int kBatchGraphStep = 16;                  ///< step 16 for R > 64 (80..max_t)
     static constexpr int batch_graph_bucket(int R, int max_t);
