@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
-from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
+from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE, _WAKE, _attach_wake
 from serve.prompt import ADAPTER_KEY, PromptText, room_error
 
 
@@ -585,93 +585,105 @@ class EngineBatch:
                 if not owns(slot, slot_gen):
                     raise EngineDied("the engine restarted during the request")
                 target = run.proc, run.wlock
+                slot_q = run.slot_q[slot]
                 clock = ProgressDeadline(self.silence_s)
-                pump = ProgressPump(run.slot_q[slot], clock, lambda: run.batch_progress)
+                pump = ProgressPump(slot_q, clock, lambda: run.batch_progress)
                 beat = time.monotonic()
-                while True:
-                    if not stop_sent and not going_solo and stop_soon is not None and stop_soon.is_set():
-                        self._send(f"BSTOP {slot}", target=target)             # the windows under way still come, then BDONE
-                        stop_sent = True
-                    try:
-                        line = pump.next()
-                    except DeadlinePassed:
-                        raise self._batch_timeout(target[0], f"the engine stopped answering batch slot {slot}")
-                    if self._run is not run:
-                        raise EngineDied("the engine restarted during the request")
-                    if line is _NO_LINE:               # no line within the wait: heartbeat/cancel only
-                        if cancel.is_set() and not stop_sent:
+                detach_cancel = _attach_wake(cancel, slot_q)
+                detach_stop = _attach_wake(stop_soon, slot_q)
+                try:
+                    while True:
+                        if not stop_sent and not going_solo and stop_soon is not None and stop_soon.is_set():
+                            self._send(f"BSTOP {slot}", target=target)             # the windows under way still come, then BDONE
+                            stop_sent = True
+                        if cancel.is_set() and not stop_sent and not going_solo:
                             self._send(f"BSTOP {slot}", target=target)
                             stop_sent = True
-                        if time.monotonic() - beat >= 10.0:
-                            beat = time.monotonic()
-                            yield None
-                        continue
-                    beat = time.monotonic()
-                    pump.note_line()
-                    if line is None:
-                        raise self._died()
-                    if line.startswith("BP "):                  # a kept pick's logprobs, ahead of its BT line
-                        slot_lp.append(logprob_line(line.split()[2:]))
-                        continue
-                    if line.startswith("BT "):
-                        self._prefix_ready(held)
-                        f = line.split()
-                        tokens = f[2:]
-                        received += len(tokens)   # the consumer can close partway through this window
-                        clock.window(len(tokens))           # a window with tokens: genuine progress
-                        self._count_window(len(tokens))
-                        lps, slot_lp[:] = list(slot_lp), []
-                        tok_ids = [int(x) for x in tokens]
-                        burst_state = self._burst_state()
-                        n_tok = len(tok_ids)
                         try:
-                            for k, t in enumerate(tok_ids):   # a window's tokens for this slot, in order
-                                t = logprob_token(t, lps[k] if k < len(lps) else None)
-                                out.append(t)
-                                if cancel.is_set():
-                                    if not stop_sent:
-                                        self._send(f"BSTOP {slot}", target=target)
-                                        stop_sent = True
-                                    continue
-                                burst_state.more = (k + 1 < n_tok)
-                                yield t
-                                if self._run is not run:      # a client may pause partway through a window
-                                    raise EngineDied("the engine restarted during the request")
-                        finally:
-                            burst_state.more = False
-                        if not going_solo and not stop_sent and not cancel.is_set() and \
-                                self._may_go_solo(cap_limit - len(out), solo_again, embeddings):
-                            self._send(f"BSTOP {slot}", target=target)         # alone now: continue solo
-                            going_solo = True
-                    elif line.startswith("BDONE "):
-                        f = line.split()
-                        with self.slot_cv:
-                            if not owns(slot, slot_gen):
-                                raise EngineDied("the engine restarted during the request")
-                            phase = "none"
-                            self._note_bdone(slot, f)
-                            self._bdone_last(f)
-                            self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
-                            # the slot holds the prompt and every token fed (all but the last)
-                            self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
-                            note(slot)
-                            self.stamp_slot(stamps, slot)       # this request's next pass looks for its conversation here
-                        again = (going_solo and f[3] == "cancel" and not cancel.is_set() and len(out) < cap_limit
-                                 and not (out and out[-1] in self.eos_ids())
-                                 and not (stop_soon is not None and stop_soon.is_set()))
-                        if again:
-                            self._carry_run(runs.carry, runs.first, runs.last0, False, totals=runs.totals, state=runs.state)
-                            # continue on the solo path
+                            line = pump.next()
+                        except DeadlinePassed:
+                            raise self._batch_timeout(target[0], f"the engine stopped answering batch slot {slot}")
+                        if self._run is not run:
+                            raise EngineDied("the engine restarted during the request")
+                        if line is _NO_LINE:               # no line within the wait: heartbeat/cancel only
+                            if cancel.is_set() and not stop_sent and not going_solo:
+                                self._send(f"BSTOP {slot}", target=target)
+                                stop_sent = True
+                            if time.monotonic() - beat >= 10.0:
+                                beat = time.monotonic()
+                                yield None
+                            continue
+                        if line is _WAKE:
+                            continue
+                        beat = time.monotonic()
+                        pump.note_line()
+                        if line is None:
+                            raise self._died()
+                        if line.startswith("BP "):                  # a kept pick's logprobs, ahead of its BT line
+                            slot_lp.append(logprob_line(line.split()[2:]))
+                            continue
+                        if line.startswith("BT "):
+                            self._prefix_ready(held)
+                            f = line.split()
+                            tokens = f[2:]
+                            received += len(tokens)   # the consumer can close partway through this window
+                            clock.window(len(tokens))           # a window with tokens: genuine progress
+                            self._count_window(len(tokens))
+                            lps, slot_lp[:] = list(slot_lp), []
+                            tok_ids = [int(x) for x in tokens]
+                            burst_state = self._burst_state()
+                            n_tok = len(tok_ids)
+                            try:
+                                for k, t in enumerate(tok_ids):   # a window's tokens for this slot, in order
+                                    t = logprob_token(t, lps[k] if k < len(lps) else None)
+                                    out.append(t)
+                                    if cancel.is_set():
+                                        if not stop_sent and not going_solo:
+                                            self._send(f"BSTOP {slot}", target=target)
+                                            stop_sent = True
+                                        continue
+                                    burst_state.more = (k + 1 < n_tok)
+                                    yield t
+                                    if self._run is not run:      # a client may pause partway through a window
+                                        raise EngineDied("the engine restarted during the request")
+                            finally:
+                                burst_state.more = False
+                            if not going_solo and not stop_sent and not cancel.is_set() and \
+                                    self._may_go_solo(cap_limit - len(out), solo_again, embeddings):
+                                self._send(f"BSTOP {slot}", target=target)         # alone now: continue solo
+                                going_solo = True
+                        elif line.startswith("BDONE "):
+                            f = line.split()
                             with self.slot_cv:
-                                if owns(slot, slot_gen):
-                                    self.slot_used[slot] = time.time()
-                                    self.slot_busy[slot] = False
-                                    self.slot_cv.notify_all()
-                            slot, slot_gen = None, None
-                            extra, left = list(out), cap_limit - len(out)
-                            solo_again += 1
-                            break
-                        return
+                                if not owns(slot, slot_gen):
+                                    raise EngineDied("the engine restarted during the request")
+                                phase = "none"
+                                self._note_bdone(slot, f)
+                                self._bdone_last(f)
+                                self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
+                                # the slot holds the prompt and every token fed (all but the last)
+                                self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
+                                note(slot)
+                                self.stamp_slot(stamps, slot)       # this request's next pass looks for its conversation here
+                            again = (going_solo and f[3] == "cancel" and not cancel.is_set() and len(out) < cap_limit
+                                     and not (out and out[-1] in self.eos_ids())
+                                     and not (stop_soon is not None and stop_soon.is_set()))
+                            if again:
+                                self._carry_run(runs.carry, runs.first, runs.last0, False, totals=runs.totals, state=runs.state)
+                                # continue on the solo path
+                                with self.slot_cv:
+                                    if owns(slot, slot_gen):
+                                        self.slot_used[slot] = time.time()
+                                        self.slot_busy[slot] = False
+                                        self.slot_cv.notify_all()
+                                slot, slot_gen = None, None
+                                extra, left = list(out), cap_limit - len(out)
+                                solo_again += 1
+                                break
+                            return
+                finally:
+                    detach_cancel()
+                    detach_stop()
         except EngineDied:
             if phase == "slot":                   # the admission DONE predates every BT window
                 phase = "none"
