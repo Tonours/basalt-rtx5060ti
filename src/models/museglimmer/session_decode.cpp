@@ -223,6 +223,9 @@ bool Session::batch_reserve_stage1(const model::DecodeRequest&, std::string&) {
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
+    sh_->batch_vhead = false;
+    sh_->batch_vhead_greedy = false;
+    sh_->batch_draw_together_ok = false;
     if (sh_->split && sh_->split->pipe_on && v.stream == sh_->split->stage0_stream) {
         SplitShared& sp = *sh_->split;
         if (sp.pipe_broken.load(std::memory_order_acquire)) {
@@ -258,7 +261,31 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         return true;
     }
     stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), &v);
-    if (adapted_) key.push_back(1);
+    VerifyHeadMode vh{};
+    if (!m_.cut().split() && !m_.pack().mx8 && m_.has_head_screen() && x_->head_scr && sh_->bcand.ids &&
+        v.w.rows > 0 && v.w.rows <= sh_->R && !verify_head_screen_disabled()) {
+        bool any_head = false, all_ok = true, all_greedy = true;
+        for (int i = 0; i < v.n && all_ok; ++i) {
+            if (v.head[i] <= 0) continue;
+            any_head = true;
+            const auto* s = static_cast<const Session*>(v.ss[i]);
+            const auto& r = v.reqs[i];
+            if (!s->vhead_x_ ||
+                (r.sampling && (r.sampling->row_seeds != nullptr || r.sampling->row_counters != nullptr ||
+                                r.sampling->n_drawn > 0 || r.sampling->draw_drafts))) {
+                all_ok = false;
+                break;
+            }
+            const VerifyHeadMode m = verify_head_mode(r, true, r.logits != nullptr, s->draws_.bias());
+            if (!m.screen) all_ok = false;
+            else if (!m.greedy) all_greedy = false;
+        }
+        if (any_head && all_ok) vh = {true, all_greedy};
+    }
+    sh_->batch_vhead = vh.screen;
+    sh_->batch_vhead_greedy = vh.greedy;
+    const uint64_t mode = (adapted_ ? 1ull : 0ull) | (vh.screen ? 2ull : 0ull) | (vh.greedy ? 4ull : 0ull);
+    if (mode != 0) key.push_back(mode);
     if (m_.kv_host_vmm()) {
         for (int i = 0; i < v.n; ++i) {
             key.push_back((uint64_t) host_dma_prefix(v.reqs[i].pos));
@@ -312,7 +339,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
     bool ok = true;
     if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
-    else body(v.w.rows, v.w.rows, sh_->blog);
+    else body(v.w.rows, v.w.rows, sh_->blog, false, 0, sh_->batch_vhead, sh_->batch_vhead_greedy);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
     return ok;
@@ -337,15 +364,38 @@ void Session::batch_take(const model::BatchView& v, int i) {
     head_exact_ = true;
     tree_head_ = false;
     if (h == 0) return;
-    cudaMemcpyAsync(logits_, blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    const int r0 = sg.row0 + sg.rows - h;
+    // When vhead ran, blog was not written. When exact head ran on a single card and batch_draw_all draws directly
+    // from blog, skip the dead D2D logit copy too and keep only the compact BF16 hidden states in vhead_x_ so
+    // row_logprobs / resample_row / copy_logits can reconstruct exact logits on demand.
+    if (sh_->batch_vhead || (!m_.cut().split() && sh_->batch_draw_together_ok && vhead_x_ != nullptr)) {
+        head_exact_ = false;
+        cudaMemcpyAsync(vhead_x_, static_cast<const uint16_t*>(sh_->act) + (size_t) r0 * (size_t) g_.n_embd,
+                        (size_t) h * (size_t) g_.n_embd * 2, cudaMemcpyDeviceToDevice, v.stream);
+        if (r.logits)
+            cudaMemcpyAsync(r.logits, blog + (size_t) (sg.row0 + sg.rows - 1) * V, (size_t) V * 4,
+                            cudaMemcpyDeviceToHost, v.stream);
+        return;
+    }
+    cudaMemcpyAsync(logits_, blog + (size_t) r0 * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
-// Batched draw for a multi-slot window: all-greedy (one argmax launch) or all-sampled with top_k <= 64
-// (one sample_rows_sorted launch over sh_->blog, matching per-slot sample_tokens bit-for-bit).
+// Batched draw for a multi-slot window: screened verify head (pre-picked greedy or per-slot sample_lists),
+// all-greedy exact (one argmax launch), or all-sampled exact with top_k <= 64 (one sample_rows_sorted launch
+// over sh_->blog, matching per-slot sample_tokens bit-for-bit).
 bool Session::batch_draw_together(const model::BatchView& v) {
     sh_->batch_draw_sampled = false;
+    sh_->batch_draw_together_ok = false;
     if (v.n < 2 || v.w.rows > kBatchRows) return false;
+    if (sh_->batch_vhead) {
+        for (int i = 0; i < v.n; ++i) {
+            const auto& r = v.reqs[i];
+            if (v.head[i] > 0 && r.history && r.history_len > 0) return false;
+        }
+        sh_->batch_draw_together_ok = true;
+        return true;
+    }
     bool all_greedy = true;
     for (int i = 0; i < v.n; ++i) {
         const auto& r = v.reqs[i];
@@ -356,7 +406,10 @@ bool Session::batch_draw_together(const model::BatchView& v) {
         if (sp && (!(sp->greedy || sp->temperature <= 0.f) || sp->allow_mask || sp->penalty_last_n > 0))
             all_greedy = false;
     }
-    if (all_greedy) return true;
+    if (all_greedy) {
+        sh_->batch_draw_together_ok = true;
+        return true;
+    }
     for (int i = 0; i < v.n; ++i) {
         const auto& r = v.reqs[i];
         const auto& sg = v.w.segs[(size_t) i];
@@ -370,6 +423,7 @@ bool Session::batch_draw_together(const model::BatchView& v) {
     }
     if (!bk::sample_rows_supported(sh_->batch_row_p, v.w.rows, g_.n_vocab, v.stream)) return false;
     sh_->batch_draw_sampled = true;
+    sh_->batch_draw_together_ok = true;
     return true;
 }
 
@@ -379,6 +433,38 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     bk::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.f;
+    if (sh_->batch_vhead) {
+        if (!sh_->batch_vhead_greedy) {
+            for (int i = 0; i < v.n; ++i) {
+                const int h = v.head[i];
+                if (h <= 0) continue;
+                const auto& sg = v.w.segs[(size_t) i];
+                const int r0 = sg.row0 + sg.rows - h;
+                bk::SamplerParams sp = v.reqs[i].sampling ? *v.reqs[i].sampling : greedy;
+                sp.logit_bias = nullptr;
+                sp.row_offsets = nullptr;
+                const size_t at = (size_t) r0 * kHeadCandidates;
+                bk::sample_lists(sh_->bcand.ids + at, sh_->bcand.logits + at, sh_->bcand.n + r0, kHeadCandidates, h,
+                                 g_.n_vocab, sp, pick_ + r0, v.stream);
+            }
+        }
+        if (cudaMemcpyAsync(pick_h_, pick_, (size_t) v.w.rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+            err = "the batch pick failed";
+            return false;
+        }
+        for (int i = 0; i < v.n; ++i) {
+            const int h = v.head[i];
+            if (h <= 0) continue;
+            const auto& sg = v.w.segs[(size_t) i];
+            const int r0 = sg.row0 + sg.rows - h;
+            auto& slot = *static_cast<Session*>(v.ss[i]);
+            slot.history_len_ = 0;
+            slot.sampling_ = v.reqs[i].sampling ? *v.reqs[i].sampling : greedy;
+            slot.sampling_.logit_bias = nullptr;
+            picks[i] = pick_h_ + r0;
+        }
+        return true;
+    }
     if (sh_->batch_draw_sampled) {
         bk::sample_rows_sorted(blog, v.w.rows, g_.n_vocab, nullptr, 0, sh_->batch_row_p, pick_, v.stream);
     } else {
@@ -396,6 +482,38 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
         picks[i] = pick_h_ + v.w.segs[(size_t) i].row0;
     }
     return true;
+}
+
+const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
+    const core::OnDevice on0(m_.device_of(0));
+    const int h = v.head[i];
+    if (sh_->batch_vhead) {
+        const auto& sg = v.w.segs[(size_t) i];
+        const int r0 = sg.row0 + sg.rows - h;
+        if (sh_->batch_vhead_greedy) {
+            const Session* lead = static_cast<const Session*>(v.ss[0]);
+            bk::SamplerParams sp;
+            if (v.reqs[i].sampling) sp = *v.reqs[i].sampling;
+            else {
+                sp.greedy = true;
+                sp.temperature = 0.f;
+            }
+            sp.logit_bias = nullptr;
+            history_len_ = 0;
+            sampling_ = sp;
+            if (const cudaError_t ce =
+                    cudaMemcpyAsync(pick_h_, lead->pick_ + r0, (size_t) h * 4, cudaMemcpyDeviceToHost, v.stream);
+                ce != cudaSuccess) {
+                err = std::string("pick copy: ") + cudaGetErrorString(ce);
+                return nullptr;
+            }
+            return pick_h_;
+        }
+        const size_t at = (size_t) r0 * kHeadCandidates;
+        const HeadCandidates slice{sh_->bcand.ids + at, sh_->bcand.logits + at, sh_->bcand.n + r0};
+        return draw(v.reqs[i], 0, h, err, v.stream, nullptr, false, &slice);
+    }
+    return draw(v.reqs[i], 0, h, err, v.stream);
 }
 
 model::Result Session::set_logit_bias(const float* bias) {

@@ -131,7 +131,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     };
     std::vector<Block> act;
     int total = 0;
-    for (int i = 0; i < count; ++i) ss[i]->ds_->clear_offer();
+    bool any_pending = false;
+    for (int i = 0; i < count; ++i) {
+        any_pending |= ss[i]->ds_->pending > 0;
+        ss[i]->ds_->clear_offer();
+    }
     for (int i = 0; i < count; ++i) {
         Session& x = *ss[i];
         DraftState& ds = *x.ds_;
@@ -152,9 +156,19 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     // drafter buffers take one pass at a time
     Shared& sh = *sh_;
     DraftScratch& d = sh.draft;
+    const core::OnDevice on0(m_.device_of(0));
     const cudaStream_t s = ss[act[0].slot]->stream_;
-    for (size_t a = 1; a < act.size(); ++a)
-        if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
+    for (size_t a = 1; a < act.size(); ++a) {
+        Session& peer = *ss[act[a].slot];
+        if (peer.stream_ == s) continue;
+        if (!any_pending && !m_.cut().split() && peer.sync_ev_) {
+            if (cudaEventRecord(peer.sync_ev_, peer.stream_) != cudaSuccess ||
+                cudaStreamWaitEvent(s, peer.sync_ev_, 0) != cudaSuccess)
+                return {model::Status::Error, "museglimmer: a session's stream sync failed"};
+        } else if (cudaStreamSynchronize(peer.stream_) != cudaSuccess) {
+            return {model::Status::Error, "museglimmer: a session's stream failed"};
+        }
+    }
     cudaStreamWaitEvent(s, sh.draft_done, 0);
     if (sh.split && sh.split->stage0_idle) cudaStreamWaitEvent(s, sh.split->stage0_idle, 0);
     Session& first = *ss[act[0].slot];

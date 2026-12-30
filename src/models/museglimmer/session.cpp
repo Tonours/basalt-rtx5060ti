@@ -57,9 +57,15 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.attn_scr = f(attn);
         s.hraw = hraw > 0 ? f(hraw) : nullptr;
     }
-    s.head_scr = main && !mx8 && nvfp4_head_screen_supported(g.n_embd, g.vocab_rows())
-                     ? a(nvfp4_head_screen_scratch_bytes())
-                     : nullptr;
+    if (main && !mx8 && nvfp4_head_screen_supported(g.n_embd, g.vocab_rows())) {
+        const size_t scr = (nvfp4_head_screen_scratch_bytes() + 255) & ~(size_t) 255;
+        void* p = a(blog ? scr + nvfp4_head_candidates_bytes((int) R) : nvfp4_head_screen_scratch_bytes());
+        s.head_scr = p;
+        s.bcand = (blog && p) ? nvfp4_head_candidates(static_cast<uint8_t*>(p) + scr, (int) R) : HeadCandidates{};
+    } else {
+        s.head_scr = nullptr;
+        s.bcand = {};
+    }
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a((g.adapter_rank > 0 ? 3 : 2) * R * 4);
     if (g.adapter_rank > 0) {
@@ -243,6 +249,7 @@ Session::~Session() {
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
     if (copied_) cudaEventDestroy(copied_);
+    if (sync_ev_) cudaEventDestroy(sync_ev_);
     if (pipe_ev_) cudaEventDestroy(pipe_ev_);
     if (stream_) cudaStreamDestroy(stream_);
 }
@@ -362,6 +369,7 @@ bool Session::init(std::string& err) {
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && cudaEventCreateWithFlags(&copied_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && cudaEventCreateWithFlags(&sync_ev_, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
         cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
         ok = false;

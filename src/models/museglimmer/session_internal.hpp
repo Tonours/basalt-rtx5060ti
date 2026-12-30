@@ -85,7 +85,11 @@ struct Shared {
     float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     void* head_scr = nullptr;                                            // scratch of the screened head
+    HeadCandidates bcand;                                                // a batch's screened head candidates [R]
     float* blog = nullptr;                                               // a batch's logits [R][V]
+    bool batch_vhead = false;                                            // batch_forward ran 1-bit screened verify head
+    bool batch_vhead_greedy = false;                                     // batch_forward pre-picked greedy tokens into leader pick_
+    bool batch_draw_together_ok = false;                                 // batch_draw_together accepted this batch
     bool batch_draw_sampled = false;                                     // batch_draw_together selected sample_rows_sorted
     bk::SamplerParams batch_row_p[kBatchRows];                           // per-row params for batch_draw_all
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
@@ -167,9 +171,9 @@ public:
     }
     static constexpr int kFullWindowSlots = 3;
     int packed_draft_rows(int slots) const override {
-        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
+        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 ||
             m_.kv_type() != KvType::N4 || max_window() != kRows || m_.flags().spec != kRows ||
-            g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
+            g_.draft.block != kRows || batch_rows() < 2 * kRows) return 0;
         return 2 * kRows / slots;
     }
 
@@ -179,6 +183,7 @@ protected:
     int64_t batch_context() const override { return m_.context(); }
     model::BatchShared& batch_shared() override { return sh_->batch; }
     cudaStream_t batch_stream() const override { return stream_; }
+    cudaEvent_t batch_sync_event() const override { return !m_.cut().split() ? sync_ev_ : nullptr; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
@@ -201,10 +206,7 @@ protected:
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
-    const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
-        const core::OnDevice on0(m_.device_of(0));
-        return draw(v.reqs[i], 0, v.head[i], err, v.stream);
-    }
+    const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -345,7 +347,8 @@ private:
     bool alone() const { return m_.sessions() == 1; }
     // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
-                        const int32_t* offsets = nullptr, bool pre_picked = false);
+                        const int32_t* offsets = nullptr, bool pre_picked = false,
+                        const HeadCandidates* cand_override = nullptr);
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s, bool placed = false);
     void draft_reset(int64_t pos);
@@ -416,6 +419,7 @@ private:
     int32_t kept_[kTreeNodes] = {};
     cudaEvent_t stage_ev_[kStage] = {};
     cudaEvent_t copied_ = nullptr;
+    cudaEvent_t sync_ev_ = nullptr;
     cudaEvent_t pipe_ev_ = nullptr;
     int pipe_chain_ = 0;
     bool pipe_active_ = false;
