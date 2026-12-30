@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <sstream>
 #include <limits>
@@ -597,29 +598,113 @@ void FileExpertSource::pin_landed_complement() {
     std::string& note = pc.note;
     const auto reg_t0 = std::chrono::steady_clock::now();
     if (pc.register_arena) {
-        RamPin rp = complement_shared_.valid()
-                        ? pin_ram(arena, complement_shared_.capacity(), bytes, pc.bounds, /*mapped=*/true, &device)
-                        : pin_ram(complement_allocation_, pc.bounds, /*mapped=*/true, &device);
-        if (rp.allocation_backed) {
-            partial_pin = bytes;
-            note = "CUDA-pinned through host VMM";
-        } else {
-            partial_pin = std::min(bytes, rp.registered_bytes);
-            lock_off = rp.lock_off;
-            locked = rp.locked_bytes;
-            slice_at = std::move(rp.slice_starts);
-            slice_dev = std::move(rp.slice_devices);
-            if (rp.sliced || rp.capped) {
-                note = "registered " + std::to_string(partial_pin >> 20) + " MiB in " +
-                       std::to_string(slice_at.size()) + " ranges";
-                if (rp.capped) note += "; " + rp.cap_why;
-                if (!rp.refused.empty()) note += "; CUDA registration refused (" + rp.refused + ")";
-            } else if (device != nullptr) {
-                note = "page-locked and mapped";
-            } else {
-                note = "page-locking refused (" + rp.refused + ")";
+        const uint64_t capacity = complement_shared_.valid() ? complement_shared_.capacity()
+                                                             : complement_allocation_.capacity();
+        const bool alloc_pinned = !complement_shared_.valid() && complement_allocation_.allocation_pinned();
+        const bool can_parallel = !platform::kBoundHostRegistration && !alloc_pinned &&
+                                  (complement_shared_.valid() || complement_allocation_.needs_registration()) &&
+                                  arena != nullptr && bytes > 0 && pc.bounds.size() >= 3 &&
+                                  pc.bounds.front() == 0 && pc.bounds.back() <= capacity;
+        bool parallel_ok = false;
+        if (can_parallel) {
+            const uint64_t page = std::max<uint64_t>(1, platform::system_page_size());
+            bool bounds_valid = true;
+            for (size_t i = 0; i + 1 < pc.bounds.size(); ++i) {
+                if (pc.bounds[i + 1] <= pc.bounds[i] || pc.bounds[i] % page != 0 || pc.bounds[i + 1] % page != 0) {
+                    bounds_valid = false;
+                    break;
+                }
             }
-            if (!rp.lock_note.empty()) note += "; " + rp.lock_note;
+            if (bounds_valid) {
+                const size_t n_slices = pc.bounds.size() - 1;
+                const unsigned hw = std::thread::hardware_concurrency();
+                const size_t n_threads = std::min<size_t>(n_slices, std::clamp<size_t>(hw > 0 ? hw / 2 : 4, 4, 8));
+                int cur_dev = 0;
+                (void) cudaGetDevice(&cur_dev);
+                std::vector<uint8_t> ok_flags(n_slices, 0);
+                std::vector<const uint8_t*> aliases(n_slices, nullptr);
+                std::atomic<size_t> next{0};
+                std::atomic<bool> failed{false};
+                const auto work = [&] {
+                    if (cur_dev >= 0) (void) cudaSetDevice(cur_dev);
+                    for (;;) {
+                        if (failed.load(std::memory_order_acquire)) return;
+                        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= n_slices) return;
+                        const uint64_t off = pc.bounds[i], len = pc.bounds[i + 1] - off;
+                        void* at = static_cast<uint8_t*>(arena) + off;
+                        const cudaError_t e = cudaHostRegister(at, (size_t) len,
+                                                               cudaHostRegisterPortable | cudaHostRegisterMapped);
+                        if (e != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            failed.store(true, std::memory_order_release);
+                            return;
+                        }
+                        void* alias = nullptr;
+                        const cudaError_t me = cudaHostGetDevicePointer(&alias, at, 0);
+                        if (me != cudaSuccess || alias == nullptr) {
+                            (void) cudaHostUnregister(at);
+                            (void) cudaGetLastError();
+                            failed.store(true, std::memory_order_release);
+                            return;
+                        }
+                        aliases[i] = static_cast<const uint8_t*>(alias);
+                        ok_flags[i] = 1;
+                    }
+                };
+                std::vector<std::thread> workers;
+                workers.reserve(n_threads > 1 ? n_threads - 1 : 0);
+                for (size_t t = 1; t < n_threads; ++t) {
+                    try {
+                        workers.emplace_back(work);
+                    } catch (const std::exception&) {
+                        break;
+                    }
+                }
+                work();
+                for (auto& w : workers) w.join();
+                parallel_ok = !failed.load(std::memory_order_acquire);
+                if (parallel_ok) {
+                    for (size_t i = 0; i < n_slices; ++i) parallel_ok = parallel_ok && ok_flags[i] != 0;
+                }
+                if (parallel_ok) {
+                    slice_at.assign(pc.bounds.begin(), pc.bounds.end() - 1);
+                    slice_dev = std::move(aliases);
+                    device = slice_dev.front();
+                    partial_pin = std::min(bytes, pc.bounds.back());
+                    note = "page-locked and mapped (" + std::to_string(n_slices) + " slices)";
+                } else {
+                    for (size_t i = 0; i < n_slices; ++i)
+                        if (ok_flags[i]) (void) cudaHostUnregister(static_cast<uint8_t*>(arena) + pc.bounds[i]);
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+        if (!parallel_ok) {
+            RamPin rp = complement_shared_.valid()
+                            ? pin_ram(arena, complement_shared_.capacity(), bytes, pc.bounds, /*mapped=*/true, &device)
+                            : pin_ram(complement_allocation_, pc.bounds, /*mapped=*/true, &device);
+            if (rp.allocation_backed) {
+                partial_pin = bytes;
+                note = "CUDA-pinned through host VMM";
+            } else {
+                partial_pin = std::min(bytes, rp.registered_bytes);
+                lock_off = rp.lock_off;
+                locked = rp.locked_bytes;
+                slice_at = std::move(rp.slice_starts);
+                slice_dev = std::move(rp.slice_devices);
+                if (rp.sliced || rp.capped) {
+                    note = "registered " + std::to_string(partial_pin >> 20) + " MiB in " +
+                           std::to_string(slice_at.size()) + " ranges";
+                    if (rp.capped) note += "; " + rp.cap_why;
+                    if (!rp.refused.empty()) note += "; CUDA registration refused (" + rp.refused + ")";
+                } else if (device != nullptr) {
+                    note = "page-locked and mapped";
+                } else {
+                    note = "page-locking refused (" + rp.refused + ")";
+                }
+                if (!rp.lock_note.empty()) note += "; " + rp.lock_note;
+            }
         }
     } else {
         // no memory the driver could register: the copy is locked in the working set instead

@@ -466,16 +466,52 @@ Collapse collapse_hugepages(void* p, uint64_t bytes) {
     return Collapse::Unavailable;
 #else
     constexpr uint64_t kHugePage = 2ull << 20;
+    constexpr uint64_t kChunk = 128ull << 20;       // 2-MiB-aligned parallel slice
+    constexpr uint64_t kParallelMin = 256ull << 20; // >= 256 MiB uses parallel threads
     constexpr int kMadvCollapse = 25;   // MADV_COLLAPSE (Linux 6.1), absent from older headers
     if (p == nullptr) return Collapse::Unavailable;
     const uintptr_t lo = ((uintptr_t) p + kHugePage - 1) & ~(uintptr_t) (kHugePage - 1);
     const uintptr_t hi = ((uintptr_t) p + (uintptr_t) bytes) & ~(uintptr_t) (kHugePage - 1);
     if (hi <= lo) return Collapse::Unavailable;
-    if (madvise((void*) lo, (size_t) (hi - lo), kMadvCollapse) == 0) return Collapse::Done;
-    if (errno == EINVAL) {   // a kernel without MADV_COLLAPSE: khugepaged collapses a hinted range in the background
-        if (madvise((void*) lo, (size_t) (hi - lo), MADV_HUGEPAGE) == 0) return Collapse::Deferred;
+    const size_t total = (size_t) (hi - lo);
+    if (total < kParallelMin) {
+        if (madvise((void*) lo, total, kMadvCollapse) == 0) return Collapse::Done;
+        if (errno == EINVAL) {   // a kernel without MADV_COLLAPSE: khugepaged collapses a hinted range in the background
+            if (madvise((void*) lo, total, MADV_HUGEPAGE) == 0) return Collapse::Deferred;
+        }
+        return Collapse::Unavailable;
     }
-    return Collapse::Unavailable;
+    const size_t n_chunks = (total + kChunk - 1) / kChunk;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t n_threads = std::min<size_t>(n_chunks, std::clamp<size_t>(hw > 0 ? hw / 2 : 4, 4, 8));
+    std::atomic<size_t> next{0};
+    std::atomic<bool> saw_einval{false};
+    std::atomic<bool> saw_error{false};
+    const auto work = [&] {
+        for (;;) {
+            if (saw_einval.load(std::memory_order_acquire)) return;
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n_chunks) return;
+            const uintptr_t addr = lo + i * (uintptr_t) kChunk;
+            const size_t len = (size_t) std::min<uintptr_t>((uintptr_t) kChunk, hi - addr);
+            if (madvise((void*) addr, len, kMadvCollapse) != 0) {
+                if (errno == EINVAL) saw_einval.store(true, std::memory_order_release);
+                else saw_error.store(true, std::memory_order_release);
+            }
+        }
+    };
+    {
+        std::vector<std::jthread> threads;
+        try {
+            while (threads.size() + 1 < n_threads) threads.emplace_back(work);
+        } catch (const std::exception&) {}
+        work();
+    }
+    if (saw_einval.load(std::memory_order_acquire)) {
+        if (madvise((void*) lo, total, MADV_HUGEPAGE) == 0) return Collapse::Deferred;
+        return Collapse::Unavailable;
+    }
+    return saw_error.load(std::memory_order_acquire) ? Collapse::Unavailable : Collapse::Done;
 #endif
 }
 
