@@ -633,6 +633,16 @@ class ServerBind(unittest.TestCase):
         finally:
             rebound.server_close()
 
+    def test_bind_skips_reverse_dns_getfqdn(self):
+        from http.server import BaseHTTPRequestHandler
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("getfqdn must not run on bind")):
+            srv = Server(("0.0.0.0", 0), BaseHTTPRequestHandler)
+            try:
+                self.assertEqual(srv.server_name, "0.0.0.0")
+                self.assertGreater(srv.server_port, 0)
+            finally:
+                srv.server_close()
+
 
 class ApiKeyForms(unittest.TestCase):
     """A key no client could send (spaces or a line end around it), and a key outside ASCII."""
