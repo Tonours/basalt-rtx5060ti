@@ -72,14 +72,18 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.k0 = 0; ra.nk = v_.gs_nk0_; ra.qkv_out = qkv;
         dec_gdn_rec(ra, n, cs);
         dense_proj(4, GL.to, GL.wo0, v_.xq_, v_.bo_, Z0, (int) N, n, cs);
-        goto gdn_done;
+        return true;
     }
     using basalt::models::qwen4exp::Proj;
-    if (v_.batch_rec_ ? batch_gdn_in_place(N) || adapted : touched_gdn(l)) {
+    const bool pair_ok = !stq_any && kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
+                         ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
+    // Unadapted, non-fold batch windows at N=2048 fuse gates + conv + recurrence + single_in_place + norm + q8_1
+    // into one dec_gdn_rec_seg launch (3 launches per GDN layer instead of 6, eliminating gab/h/o DRAM round trips).
+    const bool seg_fused_ok = v_.batch_rec_ && !adapted && !stq_any && pair_ok && v_.fold_ == nullptr &&
+                              dec_gdn_rec_supported((int) N) && dec_gdnf_mode() != 0;
+    if (v_.batch_rec_ ? ((batch_gdn_in_place(N) && !seg_fused_ok) || adapted) : touched_gdn(l)) {
         // the gates in one launch, qkv + z, the recurrence of each segment (a one-row segment writes its state back) and
         // the gated norm with the output's q8_1, then the out projection
-        const bool pair_ok = !stq_any && kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
-                             ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
         DecRecArgs ra;
         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
         ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
@@ -87,8 +91,10 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.o = v_.y_; ra.single_in_place = v_.batch_rec_ && batch_gdn_in_place(N);
+        ra.early_trigger = pdl;   // PDL2: rec_norm and out_proj stage early
         if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
-        if (touched(l, Proj::Alpha) || touched(l, Proj::Beta)) {   // the gates are made of the sums, so what they gain comes first
+        const bool alpha_beta_adapted = touched(l, Proj::Alpha) || touched(l, Proj::Beta);
+        if (alpha_beta_adapted) {   // the gates are made of the sums, so what they gain comes first
             cudaMemsetAsync(v_.ad_ab_, 0, (size_t) n * 2 * HV * sizeof(float), cs);
             PdlScope pa(pdl, true);
             adapt(l, {{Proj::Alpha, v_.ad_ab_, 2 * HV}, {Proj::Beta, v_.ad_ab_ + HV, 2 * HV}}, xm, N, kAdMain, cs);
@@ -97,7 +103,20 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         if (touched(l, Proj::Out)) ra.y = v_.ad_y_;
         else if (stq_out) ra.y = v_.y_;   // the STQ out projection reads the FP32 normed output
         out_y = touched(l, Proj::Out) ? v_.ad_y_ : v_.y_;
-        dec_gdn_gates(ra, n, v_.gab_, cs);
+        cudaStream_t gate_s = v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_;
+        const bool gate_fork = !v_.prof_on_ && !alpha_beta_adapted && gate_s != nullptr && v_.ev_fork_ != nullptr &&
+                               v_.ev_join_ != nullptr;
+        if (gate_fork) {
+            cudaEventRecord(v_.ev_fork_, cs);
+            cudaStreamWaitEvent(gate_s, v_.ev_fork_, 0);
+            {
+                PdlScope pg(pdl, true);
+                dec_gdn_gates(ra, n, v_.gab_, gate_s);
+            }
+            cudaEventRecord(v_.ev_join_, gate_s);
+        } else {
+            dec_gdn_gates(ra, n, v_.gab_, cs);
+        }
         if (pair_ok) {
             kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C, wg->native_type, wg->native_data,
                                    v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
@@ -114,9 +133,13 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             }
         }
         adapt(l, {{Proj::Qkv, qkv, C}, {Proj::Z, v_.z_, ZV}}, xm, N, kAdMain, cs);
-        if (v_.batch_rec_ && v_.fold_ != nullptr) v_.fold_record_layer(gi, ra, n, cs);
-        else dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, v_.batch_rec_ ? std::min(n, v_.segf_cap_) : 1,
-                              v_.batch_rec_ ? std::min(n, v_.batch_seg_max_) : n, n, cs, nullptr, 0, 0, v_.gab_);
+        if (gate_fork) cudaStreamWaitEvent(cs, v_.ev_join_, 0);
+        {
+            PdlScope pr(pdl, gate_fork);
+            if (v_.batch_rec_ && v_.fold_ != nullptr) v_.fold_record_layer(gi, ra, n, cs);
+            else dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, v_.batch_rec_ ? std::min(n, v_.segf_cap_) : 1,
+                                  v_.batch_rec_ ? std::min(n, v_.batch_seg_max_) : n, n, cs, nullptr, 0, 0, v_.gab_);
+        }
         if (!out_proj()) return false;
         adapt(l, {{Proj::Out, v_.bo_, N}}, v_.ad_y_, ZV, kAdMain, cs);
         return true;
@@ -128,8 +151,6 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     // segment from its own state, and a segment holds at most kSegMaxT rows; a wider row count takes the whole window
     // it: the unfused chain rounds a row differently, and a slot's tokens would depend on how many rows the other slots
     // put in the window
-    const bool pair_ok = !stq_any && kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
-                         ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
     const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kVerifySegMaxT))
                          ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra) {
@@ -165,6 +186,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
+        ra.single_in_place = v_.batch_rec_ && batch_gdn_in_place(N);
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
         {
             PdlScope pr(pdl);
@@ -215,6 +237,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
+        ra.single_in_place = v_.batch_rec_ && batch_gdn_in_place(N);
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
         if (stq_out) ra.y = v_.y_;   // the STQ out projection reads the FP32 normed output
         if (gdnf_split) {   // the split kernel takes at most kSegMaxT rows

@@ -181,7 +181,8 @@ using DmRecClusterPtr = cg::cluster_group*;
 
 // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
 // head's raw output goes to a.o for dec_gdn_rec_norm.
-template<int MAXT, int NJ, bool SPLIT, bool SUB = false, bool PAIR = false, bool TREE = false, class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT>>
+template<int MAXT, int NJ, bool SPLIT, bool SUB = false, bool PAIR = false, bool TREE = false,
+         class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT>, bool IN_PLACE = SPLIT>
 __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, int rank, Smem& sm,
                                           DmRecClusterPtr cluster) {
     const int tid = PAIR ? threadIdx.x % S : threadIdx.x;
@@ -446,8 +447,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     }
     }
     stamp(a, 6);
-    if constexpr (SPLIT) {
-        if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
+    if constexpr (IN_PLACE) {
+        if (a.single_in_place && T == 1 && !is_tree) {   // this block's slice of the state after the row, where it was read
             float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
             for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
@@ -569,7 +570,8 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     if (r.j != 0) return;
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
     cg::cluster_group cl = cg::this_cluster();
-    rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+    rec_block<MAXT, NJ, false, false, false, false, RecSmem<NJ, rec_rows(MAXT), false>, true>(
+        seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
 
 #include "gdn_segmented.cuh"

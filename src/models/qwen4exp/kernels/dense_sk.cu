@@ -200,10 +200,10 @@ struct Steps {
     }
 };
 
-template <int CH, int BM, int BN, int WM, int WN, int ST, bool RowsOnX>
+template <int CH, int BM, int BN, int WM, int WN, int ST, bool RowsOnX, bool Half = false>
 __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                            const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
-                                                           const uint8_t* __restrict__ x, int ncols) {
+                                                           const uint8_t* __restrict__ x, int ncols, int half = 0) {
     using C = Chain<CH>;
     using S = Steps<CH>;
     constexpr int NT = 32 * WM * WN, K = C::K, NB = C::NB, Q = C::Q, TM = BM / WM, TN = BN / WN, MI = TM / 16, NI = TN / 8;
@@ -214,9 +214,20 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_
     uint8_t* const sb = smem + ST * BM * 128;       // [ST][BN][SPAN], the q8_1 blocks as they are
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
     const int wr = warp / WN, wc = warp % WN;
-    const int r0 = (int) (RowsOnX ? blockIdx.x : blockIdx.y) * BM;
-    const bool second = r0 >= n0;
-    const int row0 = second ? r0 - n0 : r0, n_out = second ? n1 : n0;
+    const int r0_idx = (int) (RowsOnX ? blockIdx.x : blockIdx.y);
+    bool second = false;
+    int row0 = 0, n_out = n0;
+    if constexpr (Half) {
+        static_assert(!RowsOnX && 256 % BM == 0, "half projection maps BM rows inside each 256-row head half");
+        constexpr int kBph = 256 / BM;
+        row0 = (r0_idx / kBph) * 512 + half * 256 + (r0_idx % kBph) * BM;
+    } else {
+        (void) half;
+        const int r0 = r0_idx * BM;
+        second = r0 >= n0;
+        row0 = second ? r0 - n0 : r0;
+        n_out = second ? n1 : n0;
+    }
     const uint8_t* wm = second ? w1 : w0;
     const int tok0 = (int) (RowsOnX ? blockIdx.y : blockIdx.x) * BN;
     const uint8_t* wrow = wm + (size_t) row0 * K;
@@ -419,7 +430,7 @@ void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, fl
     const unsigned rblocks = (n0 + n1) / BM, ntiles = (ncols + BN - 1) / BN;
     const dim3 grid = RowsOnX ? dim3(rblocks, ntiles) : dim3(ntiles, rblocks);
     launch_pdl(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST, RowsOnX>, grid,
-               dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
+               dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols, 0);
 }
 
 // Small-window tensor-core form (1..8 tokens, BN = 8): four warps cooperate on the same contiguous 512-byte chunk per
@@ -802,10 +813,24 @@ DenseSkMmaPlan dense_sk_mma_plan(int n_in, int ncols, int n_out0, int n_out1, co
 
 void dense_sk_half(const void* w, float* y, int n_out, const void* x_q8_1, int n_in, int ncols, int half, int blocks,
                    void* stream) {
-    if (n_in != 2048 || n_out < 512 || n_out % 512 != 0 || ncols < 1 || ncols > 8 || (half != 0 && half != 1) ||
+    if (n_in != 2048 || n_out < 512 || n_out % 512 != 0 || ncols < 1 || ncols > 32 || (half != 0 && half != 1) ||
         w == nullptr || ((uintptr_t) w & 15) != 0 || x_q8_1 == nullptr || ((uintptr_t) x_q8_1 & 15) != 0) {
         basalt::log::error("basalt", "dense_sk_half: n_in %d n_out %d ncols %d half %d not supported", n_in, n_out, ncols, half);
         std::exit(1);
+    }
+    if (ncols > 8) {
+        constexpr int bytes = 4 * (32 * 128 + 32 * 4 * kQ81B);
+        static_assert(bytes <= 48 * 1024, "half MMA stages fit static SMEM limit");
+        const unsigned rblocks = (unsigned) ((n_out / 2) / 32);
+        launch_pdl(dense_sk_mma_kernel<4, 32, 32, 2, 2, 4, false, true>, dim3(1u, rblocks), dim3(128), (size_t) bytes,
+                   (cudaStream_t) stream, (const uint8_t*) w, y, n_out, (const uint8_t*) nullptr, (float*) nullptr, 0,
+                   (const uint8_t*) x_q8_1, ncols, half);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            basalt::log::error("basalt", "dense_sk_half: %s", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
     }
     const int ntiles = n_out / 32;
     int grid = blocks;
