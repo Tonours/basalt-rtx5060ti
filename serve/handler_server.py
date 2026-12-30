@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import socket
+import socketserver
 import sys
 import threading
 from http.server import ThreadingHTTPServer
@@ -32,7 +33,9 @@ class Server(ThreadingHTTPServer):
     def server_bind(self):
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        # Skip HTTPServer.server_bind's socket.getfqdn(host), which blocks ~5 s on reverse DNS for 0.0.0.0.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def shutdown(self):
         self.log_stop.set()
