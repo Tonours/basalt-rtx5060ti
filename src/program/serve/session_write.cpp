@@ -32,9 +32,11 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
     const int64_t positions = (int64_t) ids.size();
     const bool retained = reuse_restored && conversations->peek_reuse(&session()) != nullptr;
     // A retained capture admits its growth peak; warm credit only funds fresh captures.
-    const bool warm = o.conversation_cache_prefault_mib > 0 && pool == nullptr && !retained;
+    const bool prefault_on = o.conversation_cache_prefault_mib > 0;
+    const bool warm = pool == nullptr && !retained &&
+                      (prefault_on || conversations->segment_pool().bytes() > 0);
     if (warm) {
-        finish_park_prefault(true);
+        if (prefault_on) finish_park_prefault(true);
         pool = &conversations->segment_pool();
     }
     struct ClearWarm {
@@ -247,15 +249,26 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                          can_handoff_checkpoints(checks, kept);
     if (!ram_on && !disk.enabled()) return park_untiered(handoff);
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
+    const int64_t positions = (int64_t) live.size();
+    // Without prefaulting enabled, recycled segments live only across this park_current() into capture();
+    // clear any leftovers on early return so stale buffers never linger in segment_pool_.
+    struct ClearRecycled {
+        basalt::core::ConversationSegmentPool* pool;
+        ~ClearRecycled() { if (pool && pool->bytes() > 0) pool->clear(/*reclaim_heap=*/false); }
+    } clear_recycled{ram_on && o.conversation_cache_prefault_mib <= 0 ? &conversations->segment_pool() : nullptr};
+    const auto prefault_sizes =
+        (ram_on && !conversations->peek_reuse(&session())) ? session().park_prefault_sizes(positions) : std::vector<size_t>{};
+    size_t full_seg_bytes = 0;
+    for (size_t s : prefault_sizes)
+        if (s == basalt::core::ConversationBuffer::segment_bytes) full_seg_bytes += s;
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, adapter_cached);
         const size_t dropped = cover
             ? conversations->refresh_park(*cover, live, live_imgs, checks, adapter_cached)
-            : conversations->drop_superseded(live, live_imgs, checks, adapter_cached);
+            : conversations->drop_superseded(live, live_imgs, checks, adapter_cached, full_seg_bytes);
         if (dropped)
             basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                               "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
-        release_park_heap();
         if (cover) {
             if (dropped) report_conversations();
             return true;
@@ -264,8 +277,9 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, adapter_cached);
     bool to_disk = !ram_on;
     if (to_disk && !disk_wants) return true;
-    const int64_t positions = (int64_t) live.size();
     size_t warm_credit = park_warm_credit(positions, active_slot());
+    if (warm_credit == 0 && !prefault_sizes.empty() && conversations->segment_pool().bytes() > 0)
+        warm_credit = conversations->segment_pool().reusable_bytes(prefault_sizes);
     if (conversations->peek_reuse(&session())) {
         // Restored buffers save D2H copies. Do not credit warm segments they will not consume.
         shed_park_pool();
@@ -295,7 +309,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         allocation += more.allocation;
         aside.put_back();
     }
-    size_t warm_extra = o.conversation_cache_prefault_mib > 0
+    size_t warm_extra = conversations->prefault_bytes() > warm_credit
         ? conversations->prefault_bytes() - warm_credit : 0;
     // Discard the optional reserve before it could displace a useful park.
     if (warm_extra && estimate > conversations->prefault_room() + warm_credit) {
@@ -338,10 +352,11 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                           "is offered to the RAM tier and the writer's queue instead", live.size(),
                           se.empty() ? "the disk tier or RAM would not take the write" : se.c_str());
     }
-    const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit);
-    release_park_heap();
+    const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit, full_seg_bytes);
+    if (!to_disk && ram_room && !prefault_sizes.empty() && conversations->segment_pool().bytes() > 0)
+        warm_credit = std::min(allocation, conversations->segment_pool().reusable_bytes(prefault_sizes));
     if (!to_disk && !ram_room && disk_wants) to_disk = true;
-    size_t disk_estimate = estimate + (o.conversation_cache_prefault_mib > 0
+    size_t disk_estimate = estimate + (conversations->segment_pool().bytes() > warm_credit
         ? conversations->segment_pool().bytes() - warm_credit : 0);
     if (to_disk && disk_estimate > estimate &&
         (!disk.fits(disk_estimate, disk_queue_cap()) || !disk.takes(disk_estimate, disk_queue_cap()))) {
@@ -377,6 +392,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     };
     if (!capture_admit(capture_need(), to_disk ? guard : floor)) {
         shed_park_pool();
+        release_park_heap();
         warm_credit = 0;
     }
     const size_t need = capture_need();
@@ -410,7 +426,6 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     report_conversations();
     for (auto& s : conversations->take_spilled())
         if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) disk.put(std::move(s), disk_queue_cap());
-    release_park_heap();
     return true;
 }
 

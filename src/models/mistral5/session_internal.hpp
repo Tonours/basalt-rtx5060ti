@@ -24,6 +24,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <map>
@@ -278,10 +280,14 @@ public:
         }
         return (size_t) positions * (size_t) (cs_ + idx_cs_);
     }
+    size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
     model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                   core::ConversationSegmentPool* pool) override;
+    bool reuses_restored_cells() const override { return true; }
+    model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
 
@@ -520,9 +526,17 @@ private:
     std::vector<void*> pinned_;
     Work w_;                                  // a window's (the shared BatchScratch::solo)
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
+    int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
+    model::Result save_cells_impl(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                  core::ConversationSegmentPool* pool, core::ConversationKvReuse* reuse,
+                                  size_t* reused_bytes);
+    void keep_before(int64_t pos) { restored_tokens_ = std::clamp(pos, int64_t{0}, restored_tokens_); }
+
     int64_t backed_ = 0;                      // the positions backed
     bool idle_kept_ = false;                  // kv_trim(0) kept fixed state and first cell granule mapped for reuse
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
+    uintptr_t restored_image_ = 0;            // kv.data() of the restored image this session still holds unchanged
+    int64_t restored_tokens_ = 0;             // prefix of restored_image_ untouched since restore_cells()
     int64_t cs_ = 0;                          // the KV cell stride (single-array path)
     uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
     int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)

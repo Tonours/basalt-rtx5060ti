@@ -125,6 +125,22 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
     return start, reason
 
 
+def _open_tail_closer(text: str) -> tuple[str, str] | None:
+    """If the rightmost block in `text` is unclosed, return (required_closer, tail_suffix), else None."""
+    s = text.rstrip()
+    iw = _last_opener(s, CALL_START, 0, len(s))
+    ib = _last_opener(s, FUNC_START, iw + 1, len(s))
+    bare = ib >= 0 and (iw < 0 or s.find(CALL_END, iw, ib) >= 0)
+    i = ib if bare else iw
+    if i < 0:
+        return None
+    closer = FUNC_END if bare else CALL_END
+    if s.find(closer, i, len(s)) >= 0:
+        return None
+    opener_end = i + len(FUNC_START if bare else CALL_START)
+    return closer, text[max(opener_end, len(text) - _CLOSE_TAIL):]
+
+
 def tool_retry_note(reason: str, names: list[str], declared: list[str]) -> str:
     """The user turn the one retry reads: why the call was not run, the tools that exist, and the form to write."""
     what = {"rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
@@ -150,6 +166,9 @@ class ToolMarkupHold:
         self._text_parts: list[str] = []
         self._close_tail = ""
         self.closed = False                # a closer is in the held text
+        self._tail_open = False            # rightmost block in held text is currently unclosed
+        self._need_closer = ""             # closer needed before the open tail can finish
+        self._open_tail = ""               # suffix of the currently open tail for split-closer checks
         self.sent: list[str] = []
         self.prev = ""                     # the last characters sent (a line start at the reply's start)
         self.fences = 0                    # ``` marks sent so far
@@ -157,6 +176,7 @@ class ToolMarkupHold:
         self._tick_run = 0                 # trailing backtick count carried across chunk boundaries
         self._probing = False              # possible <tool_call> held until confirmed as line-start or DSML
         self._probe_line_start = False     # True when the probed opener began at a line start
+        self._probe_ws = False             # True when probing mid-line <tool_call> followed only by whitespace
         self.calls = False                 # a tool call came out: the reply does not end in dead markup
 
     @property
@@ -233,8 +253,12 @@ class ToolMarkupHold:
     def _clear_held(self) -> None:
         self.held = []
         self.closed = False
+        self._tail_open = False
+        self._need_closer = ""
+        self._open_tail = ""
         self._probing = False
         self._probe_line_start = False
+        self._probe_ws = False
         self._text_parts.clear()
         self._close_tail = ""
 
@@ -250,9 +274,13 @@ class ToolMarkupHold:
                 text = text[at:]
                 self._probing = probing
                 self._probe_line_start = line_start
+                self._probe_ws = False
             self.held.append(Event("content", text))
             self._text_parts.append(text)
             if self._probing:
+                if self._probe_ws and not text.strip():
+                    return
+                self._probe_ws = False
                 held = self.text
                 if len(held) < len(CALL_START):
                     if CALL_START.startswith(held):
@@ -265,6 +293,7 @@ class ToolMarkupHold:
                         if after.startswith(_DSML):
                             self._probing = False
                         elif _DSML.startswith(after):
+                            self._probe_ws = not after
                             return
                 if self._probing:
                     nxt = held.find("<", 1)
@@ -279,8 +308,24 @@ class ToolMarkupHold:
                 near = self._close_tail + text
                 self.closed = CALL_END in near or FUNC_END in near
                 self._close_tail = near[-_CLOSE_TAIL:]
-            if self.closed and text.strip() and dead_markup_tail(self.text) is None:
-                out += self.release()                   # text after the block: the reply goes on
+            elif self._tail_open:
+                near = self._open_tail + text
+                hit = (CALL_END in near) if self._need_closer == CALL_END else (FUNC_END in near or CALL_END in near)
+                self._open_tail = near[-_CLOSE_TAIL:]
+                if not hit:
+                    return
+                self._tail_open = False
+                self._need_closer = ""
+                self._open_tail = ""
+            if self.closed and text.strip():
+                held = self.text
+                if dead_markup_tail(held) is None:
+                    out += self.release()               # text after the block: the reply goes on
+                else:
+                    open_tail = _open_tail_closer(held)
+                    if open_tail is not None:
+                        self._tail_open = True
+                        self._need_closer, self._open_tail = open_tail
             return
 
     def push(self, evs: list) -> list:
@@ -318,6 +363,9 @@ class ToolMarkupHold:
         self.held = rest
         self.text = self.text[at:]
         self.closed = CALL_END in self.text or FUNC_END in self.text
+        self._tail_open = False
+        self._need_closer = ""
+        self._open_tail = ""
         return out
 
     def release(self) -> list:
