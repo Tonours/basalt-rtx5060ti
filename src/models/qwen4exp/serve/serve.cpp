@@ -91,6 +91,7 @@ void Engine::warm_host_planned_graphs() {
     }
     int n = 0;
     for (int R = 1; R <= std::min(S + 1, ver.max_t()); ++R) {
+        if (R != ver.batch_graph_rows(R)) continue;
         if (!ver.capture_batch_rows(R, err)) {
             basalt::log::warn("basalt serve", "batch window graphs: the %d-row window did not capture (%s); later row counts "
                                  "capture on first use", R, err.c_str());
@@ -123,7 +124,7 @@ void Engine::warm_pipe_graphs() {
         int n = 0;
         std::string err_b;
         for (int R = 1; R <= top; ++R) {
-            if (a_zero && R != basalt::core::Verifier::batch_graph_bucket(R, ver.max_t())) continue;
+            if (R != ver.batch_graph_rows(R)) continue;
             if (free_mib(0) < 256 || free_mib(dev1) < 256) {
                 basalt::log::warn("basalt serve", "pipe batch: stopped warming at %d rows, under 256 MiB free", R);
                 break;
