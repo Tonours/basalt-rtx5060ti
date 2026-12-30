@@ -457,12 +457,14 @@ private:
     /// than that list: a longer list, a logit bias, non-neutral penalties.
     int head_keep() const;
     bool head_adapted() const;   ///< the last window's head has an adapter's step: its logits are never made again
-    /// Batch-window analogue of head_keep() for TP=2 distributed LM head push/finish (0 = full logits).
+    /// Batch-window analogue of head_keep() for screened LM heads (single-GPU and TP=2; 0 = full logits).
     int batch_head_keep(int S) const;
     /// The list length for the next launched window (stream-ordered, written only when it changes).
     void set_head_keep(int keep);
     /// After a two-stage window: the head again over its columns, every row exact (the plain kernel's bits).
     bool head_exact_again() const;
+    /// After a two-stage window: row `t` alone exact (leaves `head_screened_` true when other rows remain screened).
+    bool head_exact_row(int t) const;
     bool window_intact(std::string& err);   // after a window's sync: false on kv_disk error or device wait timeout
     friend struct VerifierDiskTestAccess;
     void ar_handoff();                      // the zero-doorbell window's one hand-off (its rows are staged)
