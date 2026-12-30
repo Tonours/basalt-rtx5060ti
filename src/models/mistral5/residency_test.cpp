@@ -96,7 +96,7 @@ void test_decode_plan() {
     DecodePlan p;
     for (int i = 1; i < DecodePlan::kDelay; ++i) check(!p.due(), "brief draft chains stay put");
     check(p.due() && !p.due(), "only one copy attempt");
-    p.build(blob, pad, 3 * layer - 1, two_missing);
+    p.build(blob, pad, 2 * layer + blob + pad - 1, two_missing);
     check(p.size == 2 * layer && p.copies.size() == 4, "read-ahead padding must fit");
     check(p.reserved == ((1u << draft) | (1u << 1)) && !p.ready, "reserve the draft and first routed layer");
     if (p.copies.size() != 4) return;
@@ -129,18 +129,37 @@ void test_decode_plan() {
 
     p = {};
     check(report(true, 2, 2 * blob), "release restores the tier report even before a table refresh");
-    p.build(blob, pad, layer - 1, two_missing);
-    check(!p.reserved && !p.size && p.copies.empty(), "a short allocation leaves all layers alone");
+    p.build(blob, pad, blob + pad - 1, two_missing);
+    check(!p.reserved && !p.size && p.copies.empty(), "room below one expert plus pad leaves all layers alone");
+
+    // Partial-layer packing: room fits full draft (2 experts) + 1 of 2 missing experts of layer 1 + pads.
+    p = {};
+    p.build(blob, pad, layer + blob + pad, two_missing);
+    check(p.size == layer + blob + pad && p.copies.size() == 3 &&
+              p.reserved == ((1u << draft) | (1u << 1)) && p.copies[2].layer == 1 && p.copies[2].expert == 0,
+          "partial trailing layer packs top missing experts up to room");
+
+    // Partial-layer packing respects profile rank order (highest-priority cold expert picked first).
+    p = {};
+    const auto rev_rank = [](int, int r) { return DecodePlan::kExperts - 1 - r; };
+    const auto four_missing = [&](int, int e) {
+        const bool miss = (e == 10 || e == 200 || e == 400 || e == 500);
+        return DecodePlan::Source{!miss, miss ? &ram : nullptr};
+    };
+    p.build(blob, pad, 2 * blob + pad, four_missing, rev_rank);
+    check(p.size == 2 * blob + pad && p.reserved == (1u << draft) && p.copies.size() == 2 &&
+              p.copies[0].expert == 500 && p.copies[1].expert == 400,
+          "partial draft packs top-ranked cold experts first");
+
+    // Unpinned cold experts are skipped cleanly without cancelling pinned ones.
+    p = {};
     p.build(blob, pad, 8 * layer, [&](int l, int e) {
-        return l == draft && e == 1 ? DecodePlan::Source{} : two_missing(l, e);
-    });
-    check(!p.reserved && p.copies.empty(), "a missing draft source cancels the plan");
-    p.build(blob, pad, layer, [&](int l, int e) {
         if (l == draft) return DecodePlan::Source{true, nullptr};
         return l == 1 && e == 1 ? DecodePlan::Source{} : two_missing(l, e);
     });
-    check(p.size == layer && p.reserved == (1u << 2) && p.copies.size() == 2,
-          "already resident draft, skip partly pinned layer without reserving it");
+    check(p.reserved == ((1u << 1) | (1u << 2) | (1u << 4) | (1u << 0)) && p.copies.size() == 7 &&
+              p.copies[0].layer == 1 && p.copies[0].expert == 0 && p.copies[1].layer == 2,
+          "already resident draft, skip unpinned expert while keeping pinned experts in same layer");
 
     // Per-layer blob sizes: smaller STQ MTP layer (1,985,536 B) fits where MXFP4 (3,342,336 B) would not.
     p = {};

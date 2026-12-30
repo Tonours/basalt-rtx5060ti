@@ -1,5 +1,5 @@
 // src/models/mistral5/decode_copies_state.hpp - pure eligibility, budget, lifecycle and reclaim state machine
-// for temporary whole-layer decode copies (kept free of CUDA headers so CPU tests drive the exact state machine).
+// for temporary decode copies (whole or partial layers; kept free of CUDA headers so CPU tests drive the exact state machine).
 #pragma once
 
 #include "models/mistral5/residency.hpp"
@@ -13,7 +13,7 @@
 
 namespace basalt::models::mistral5 {
 
-constexpr uint64_t kDecodeCopiesGuard = 512ull << 20;   // graph capture and eager KV growth above the tier floor
+constexpr uint64_t kDecodeCopiesGuard = 192ull << 20;   // graph capture and eager KV growth above the tier floor
 
 struct DecodeCopiesConfig {
     bool automatic = false;
@@ -82,10 +82,15 @@ class DecodeCopiesState {
         const uint64_t room = decode_copies_room(free, ops.free_floor(), false, 0);
         if (!room) return true;
         DecodePlan next;
+        const auto locate = [&](int layer, int expert) { return ops.locate(layer, expert); };
+        const auto rank = [&](int layer, int r) {
+            if constexpr (requires { ops.ranked(layer, r); }) return ops.ranked(layer, r);
+            else return r;
+        };
         if (!layer_bytes_.empty())
-            next.build(layer_bytes_, pad_, room, [&](int layer, int expert) { return ops.locate(layer, expert); });
+            next.build(layer_bytes_, pad_, room, locate, rank);
         else
-            next.build(bytes_, pad_, room, [&](int layer, int expert) { return ops.locate(layer, expert); });
+            next.build(bytes_, pad_, room, locate, rank);
         if (!next.size) return true;
         if (!ops.ensure_stream(err)) return false;
         const CopyAlloc rc = ops.alloc_buffer(next.size, data_);

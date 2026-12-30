@@ -21,10 +21,8 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t mar
     loan_pool &= ~uint64_t(255);
     gdp_tc_scr_ = nullptr, gdp_tc_bytes_ = 0, untouched = loan_pool;
     const Geometry& g = m_.geo();
-    const int chunks = gdp_tc_choose_chunks(rows_, g.gdp.n, g.gdp.heads, boundary_ >= 0);
-    const uint64_t b = chunks ? gdp_scan_tc_prompt_strip_bytes(g.gdp, chunks) : 0;
-    if (!b) return true;
-    const uint64_t own = core::cuda_malloc_bytes(b);
+    const int max_chunks = gdp_tc_choose_chunks(rows_, g.gdp.n, g.gdp.heads, boundary_ >= 0);
+    if (!max_chunks) return true;
     core::ExpertTier* tier = m_.tier();
     const uint64_t floor_m = (tier ? tier->free_floor() : 0) + margin;
     uint64_t spare = 0;
@@ -40,9 +38,12 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t mar
     } else {
         spare = free_now > floor_m ? (uint64_t) free_now - floor_m : 0;
     }
+    const auto own_fn = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const GdpTcPlan tp = plan_gdp_tc(b, own, loan_pool, spare);
+        const GdpTcPlan tp = plan_gdp_tc_stepdown(g.gdp.heads, max_chunks, loan_pool, spare, own_fn);
         if (tp.mode == GdpTcMode::None) return true;
+        const uint64_t b = tp.bytes;
+        const int chunks = tp.chunks;
         if (tp.mode == GdpTcMode::Owned) {
             bool p_ok = true;
             void* p = core::device_take(bufs_.owned, b, p_ok);

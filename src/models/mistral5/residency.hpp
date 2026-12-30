@@ -29,7 +29,8 @@ bool finish_peer_window(Window& w, Stream stream) {
 }
 
 // Sustained decode layer copies. Finish the drafter first, then the early layers most often
-// waiting for the CPU. A layer must fit in full, including its read-ahead pad.
+// waiting for the CPU. Greedily packs whole layers and a trailing partial layer (in profile
+// rank order) up to `room`, reserving each touched layer's read-ahead pad.
 struct DecodePlan {
     static constexpr int kExperts = 512, kDraft = 28;
     static constexpr int kDelay = 8;
@@ -51,39 +52,48 @@ struct DecodePlan {
     bool due() { return age < kDelay && ++age == kDelay; }
     static bool has(uint32_t mask, int l) { return (unsigned) l < 32 && (mask & (1u << l)); }
 
-    template<class Locate>
-    void build(const std::vector<uint64_t>& layer_bytes, uint64_t pad, uint64_t room, Locate locate) {
+    template<class Locate, class Rank>
+    void build(const std::vector<uint64_t>& layer_bytes, uint64_t pad, uint64_t room, Locate locate, Rank rank) {
         for (int l : {kDraft, 1, 2, 4, 0}) {
             if ((size_t) l >= layer_bytes.size() || layer_bytes[(size_t) l] == 0) {
                 if (l == kDraft) return;
                 continue;
             }
             const uint64_t bytes = layer_bytes[(size_t) l];
+            if (room <= size || room - size <= pad || room - size - pad < bytes) continue;
+            const uint64_t limit = room - pad;
             const size_t first = copies.size();
             uint64_t end = size;
-            bool fits = true;
-            for (int e = 0; e < kExperts; ++e) {
+            for (int r = 0; r < kExperts; ++r) {
+                const int e = rank(l, r);
+                if (e < 0 || e >= kExperts) continue;
                 const Source src = locate(l, e);
-                if (src.resident) continue;
-                if (!src.pinned || room - end < bytes) { fits = false; break; }
+                if (src.resident || !src.pinned) continue;
+                if (limit - end < bytes) break;
                 copies.push_back({l, e, src.pinned, end, bytes});
                 end += bytes;
             }
-            if (copies.size() == first && fits) continue;
-            if (!fits || room - end < pad) {
-                copies.resize(first);
-                if (l == kDraft) return;
-                continue;
-            }
+            if (copies.size() == first) continue;
             reserved |= 1u << l;
             size = end + pad;
         }
     }
 
     template<class Locate>
+    void build(const std::vector<uint64_t>& layer_bytes, uint64_t pad, uint64_t room, Locate locate) {
+        build(layer_bytes, pad, room, locate, [](int, int r) { return r; });
+    }
+
+    template<class Locate, class Rank>
+    void build(uint64_t bytes, uint64_t pad, uint64_t room, Locate locate, Rank rank) {
+        std::vector<uint64_t> lb((size_t) kDraft + 1, bytes);
+        build(lb, pad, room, locate, rank);
+    }
+
+    template<class Locate>
     void build(uint64_t bytes, uint64_t pad, uint64_t room, Locate locate) {
         std::vector<uint64_t> lb((size_t) kDraft + 1, bytes);
-        build(lb, pad, room, locate);
+        build(lb, pad, room, locate, [](int, int r) { return r; });
     }
 
     bool end_layer(size_t sent) const {
