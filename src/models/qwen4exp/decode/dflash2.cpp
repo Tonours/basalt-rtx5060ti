@@ -329,14 +329,18 @@ void Dflash2Drafter::run_part(int k, cudaStream_t s) {
     part(k, s);
 }
 
-int Dflash2Drafter::batch_block(int count) const {
+int Dflash2Drafter::batch_block(int count, int max_want) const {
     const int rows = basalt::kernels::kVerifyMaxT / std::max(1, count);
     const int per = rows >= 2 && basalt::kernels::kVerifyMaxT % std::max(1, count) != 0 ? rows + 1 : rows;
-    return std::max(2, std::min(c_.block, 1 + per));
+    const int cap = std::max(2, std::min(c_.block, 1 + per));
+    if (max_want <= 0) return cap;
+    constexpr int kBlockStep = 2;
+    const int need = ((1 + max_want + kBlockStep - 1) / kBlockStep) * kBlockStep;
+    return std::max(2, std::min(cap, need));
 }
 
 bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s,
-                                 std::string& err, const kernels::CandidateDraw* draws, int out_bank) {
+                                 std::string& err, const kernels::CandidateDraw* draws, int out_bank, int max_want) {
     if (head_ == nullptr || !batch_plan_valid(sess, count)) {
         err = "dflash2: invalid batch draft slots or missing head";
         return false;
@@ -358,7 +362,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
         return false;
     }
     if (vocab_map_.on() && !send_vocab(anchor, count, s, err)) return false;   // every pass's anchors in one upload
-    blk_ = batch_block(count);
+    blk_ = batch_block(count, max_want);
     const int pass = pass_slots(blk_);
     for (int i0 = 0; i0 < count; i0 += pass)
         if (!draft_pass(sess + i0, anchor + i0, pos + i0, std::min(pass, count - i0), i0, s, err,
@@ -587,8 +591,8 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
                             return false;
                         }
                         bg->exec = exec;
-                        basalt::log::info("basalt dflash2", "captured batch draft graph (count=%d, %zu nodes, %ld PDL)",
-                                          count, nnodes, pdl_n);
+                        basalt::log::info("basalt dflash2", "captured batch draft graph (count=%d, block=%d, %zu nodes, %ld PDL)",
+                                          count, B, nnodes, pdl_n);
                         if (cudaGraphLaunch(exec, s) == cudaSuccess) launched_graph = true;
                     } else {
                         (void) cudaGetLastError();
@@ -610,7 +614,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
         kernels::CandidateDraw* hd = h_draws_ + out0;
         for (int i = 0; i < count; ++i) {
             hd[i] = draws[i];
-            bind_draw_bank(hd[i], sess, i, D1, c_.top_k, q_ids_bank_[bk], q_p_bank_[bk]);
+            bind_draw_bank(hd[i], sess, i, drafts(), c_.top_k, q_ids_bank_[bk], q_p_bank_[bk]);
         }
         if (!draft_ok(cudaMemcpyAsync(d_draws_ + out0, hd, (size_t) count * sizeof(*hd), cudaMemcpyHostToDevice, s), err)) return false;
         d_draws = d_draws_ + out0;

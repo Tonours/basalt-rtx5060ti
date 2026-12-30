@@ -86,7 +86,8 @@ int Session::round_rows(int slots) const {
 // pad up in Verifier::stage_batch with zero mid-run captures
 int Session::window_rows_class(int rows) const {
     if (!e_.batch_graphs_warm || rows <= basalt::core::Verifier::kBatchGraphDense) return rows;
-    const int step = rows <= basalt::core::Verifier::kBatchGraphMid ? basalt::core::Verifier::kBatchGraphMidStep
+    const int step = rows <= basalt::core::Verifier::kBatchGraphLow ? basalt::core::Verifier::kBatchGraphLowStep
+                   : rows <= basalt::core::Verifier::kBatchGraphMid ? basalt::core::Verifier::kBatchGraphMidStep
                                                                     : basalt::core::Verifier::kBatchGraphStep;
     return rows / step * step;
 }
@@ -445,6 +446,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         int32_t an[MR];
         int64_t ps[MR];
         int nd = 0;
+        int max_want = 0;
         static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
         basalt::kernels::CandidateDraw dr_cfg[MR];
         int checked_n = 0;
@@ -455,6 +457,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
                 sb[nd] = s.b_;
                 an[nd] = anchors != nullptr ? anchors[ord[ci]] : ch.out[s.r0_ + s.kept_ - 1];
                 ps[nd] = pos[ord[ci]];
+                if (want != nullptr) max_want = std::max(max_want, want[ord[ci]]);
                 ++nd;
                 s.since_draft_ = 0;
             } else {
@@ -478,7 +481,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             }
             const basalt::core::OnDevice on_df(0);
             if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr,
-                                        rt.pipe_batch_on ? (dc & 1) : 0))
+                                        rt.pipe_batch_on ? (dc & 1) : 0, max_want))
                 return {Status::Error, err};
             const uint64_t gen = rt.dflash2.launch_gen();
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
