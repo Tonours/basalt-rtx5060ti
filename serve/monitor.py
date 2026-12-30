@@ -6,6 +6,7 @@ are one call each, so a server update touches at most those few lines. The page 
 """
 from __future__ import annotations
 
+import itertools
 import json
 import threading
 import time
@@ -121,6 +122,75 @@ def _argument_text(value) -> str:
         return repr(value)
 
 
+def _bound_json_value(obj, budget: list[int]):
+    """Trim strings and stop traversing containers once a lower bound on serialized JSON length exceeds CHARS.
+
+    Because the lower bound never overestimates `json.dumps(..., ensure_ascii=False, indent=2)`, any trimmed output
+    still exceeds CHARS and keeps the exact same `[:CHARS]` prefix as serializing `obj` in full.
+    """
+    if budget[0] <= 0:
+        return ""
+    if isinstance(obj, str):
+        budget[0] -= 1
+        if len(obj) >= budget[0]:
+            cut = obj[:budget[0]]
+            budget[0] = 0
+            return cut
+        budget[0] -= len(obj) + 1
+        return obj
+    if isinstance(obj, dict):
+        budget[0] -= 1
+        if not obj:
+            budget[0] -= 1
+            return obj
+        out = None
+        first = True
+        for idx, (k, v) in enumerate(obj.items()):
+            if budget[0] <= 0:
+                if out is None:
+                    out = dict(itertools.islice(obj.items(), idx))
+                break
+            if not first:
+                budget[0] -= 2
+            first = False
+            budget[0] -= len(k if isinstance(k, str) else str(k)) + 4
+            bv = _bound_json_value(v, budget)
+            if out is not None:
+                out[k] = bv
+            elif bv is not v:
+                out = dict(itertools.islice(obj.items(), idx))
+                out[k] = bv
+        if budget[0] > 0:
+            budget[0] -= 1
+        return obj if out is None else out
+    if isinstance(obj, (list, tuple)):
+        budget[0] -= 1
+        if not obj:
+            budget[0] -= 1
+            return obj
+        out = None
+        first = True
+        for idx, item in enumerate(obj):
+            if budget[0] <= 0:
+                if out is None:
+                    out = list(obj[:idx])
+                break
+            if not first:
+                budget[0] -= 2
+            first = False
+            bi = _bound_json_value(item, budget)
+            if out is not None:
+                out.append(bi)
+            elif bi is not item:
+                out = list(obj[:idx])
+                out.append(bi)
+        if budget[0] > 0:
+            budget[0] -= 1
+        return obj if out is None else out
+    budget[0] -= 1
+    return obj
+
+
 class Monitor:
     """The last RECORDS requests of one model, kept in memory until the server restarts."""
 
@@ -132,10 +202,11 @@ class Monitor:
 
     # ------------------------------------------------------------------ lifecycle
     def begin(self, path: str, req: dict):
+        bounded = _bound_json_value(req, [CHARS + 16])
         try:
-            raw = json.dumps(req, ensure_ascii=False, indent=2)
+            raw = json.dumps(bounded, ensure_ascii=False, indent=2)
         except (TypeError, ValueError):
-            raw = repr(req)
+            raw = repr(bounded)
         text, cut = _truncate(raw)
         fmt = req.get("response_format")
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.svc.model,

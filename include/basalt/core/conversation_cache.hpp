@@ -299,7 +299,10 @@ public:
     // Reserve before allocating a snapshot. held (an image still alive after take()) counts against RAM too.
     // Every parked conversation counts toward the budget, idle slots' included: over it, the oldest leaves
     // first across both kinds (the budgeted ones before the slots'), to the tier below when spilling.
-    bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0);
+    // When `recycle_limit` > 0 and not spilling, full 16 MiB segments from evicted entries are recycled into
+    // `segment_pool()` (bounded by `recycle_limit` and the remaining budget) so an immediate replacement capture
+    // skips page-faulting and THP compaction.
+    bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0, size_t recycle_limit = 0);
 
     /// One park's lock figures, independent of locked pages evicted from other images.
     struct LockFigures {
