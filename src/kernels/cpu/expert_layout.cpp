@@ -1,5 +1,6 @@
 // src/kernels/cpu/expert_layout.cpp - the per-layer expert table.  See the header.
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/neon.hpp"
 #include "basalt/platform/cpu.hpp"
@@ -566,10 +567,7 @@ BASALT_FORCEINLINE void permute_chunk_group(const uint8_t* src, uint8_t* g_dst, 
     }
 #endif
 }
-}  // namespace
-
-void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
-    if (!down_blob || !mxfp4_sparse_down_fits(n_embd, n_ff)) return;
+void mxfp4_permute_down_colmajor_fallback(uint8_t* down_blob, int n_embd, int n_ff) {
     const int n_groups = n_ff / 32;
     const int n_chunks = n_embd / 64;
     const size_t total = (size_t) n_embd * (size_t) n_groups * 17u;
@@ -591,6 +589,31 @@ void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
         }
     }
     std::memcpy(down_blob, dst, total);
+}
+}  // namespace
+
+void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
+    if (!down_blob || !mxfp4_sparse_down_fits(n_embd, n_ff)) return;
+#if defined(BASALT_ARCH_X86)
+    static const bool avx2 = cpu_avx2_ok();
+    if (avx2) {
+        mxfp4_256_permute_down_colmajor(down_blob, n_embd, n_ff, /*stream=*/false);
+        return;
+    }
+#endif
+    mxfp4_permute_down_colmajor_fallback(down_blob, n_embd, n_ff);
+}
+
+void mxfp4_permute_down_colmajor_stream(uint8_t* down_blob, int n_embd, int n_ff) {
+    if (!down_blob || !mxfp4_sparse_down_fits(n_embd, n_ff)) return;
+#if defined(BASALT_ARCH_X86)
+    static const bool avx2 = cpu_avx2_ok();
+    if (avx2) {
+        mxfp4_256_permute_down_colmajor(down_blob, n_embd, n_ff, /*stream=*/true);
+        return;
+    }
+#endif
+    mxfp4_permute_down_colmajor_fallback(down_blob, n_embd, n_ff);
 }
 
 }  // namespace basalt::kernels::cpu

@@ -55,6 +55,11 @@ void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff,
 void mxfp4_256_sparse_down_rows_planned(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                         float* const* out, int r0, int r1, const Mxfp4SparsePlan& plan);
 
+/// AVX2 column-major permutation of a row-major MXFP4 W_down [n_embd][n_ff], bit-exact with
+/// mxfp4_permute_down_colmajor. When `stream` is true, writes finished groups with non-temporal stores to avoid
+/// read-for-ownership DRAM traffic during bulk startup transforms. Requires mxfp4_sparse_down_fits and cpu_avx2_ok().
+void mxfp4_256_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff, bool stream = false);
+
 #else
 
 inline bool mxfp4_256_fits(int, int) noexcept { return false; }
@@ -71,6 +76,7 @@ inline void mxfp4_256_sparse_down_plan(const float* const*, int, int, Mxfp4Spars
 inline void mxfp4_256_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {}
 inline void mxfp4_256_sparse_down_rows_planned(const uint8_t*, int, int, const float* const*, int, float* const*, int,
                                                int, const Mxfp4SparsePlan&) {}
+inline void mxfp4_256_permute_down_colmajor(uint8_t*, int, int, bool = false) {}
 
 #endif
 

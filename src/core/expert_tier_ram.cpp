@@ -15,23 +15,58 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "../kernels/cpu/sectors/async.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
+
+struct ExpertTier::SparseDownQueue {
+    struct Chunk {
+        int layer = 0;
+        int e0 = 0;
+        int e1 = 0;
+    };
+    static constexpr int kChunkExperts = 16;
+
+    std::vector<uint8_t> elig;
+    std::vector<uint8_t> enqueued;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<Chunk> chunks;
+    size_t head = 0;
+    bool finish = false;
+    bool cancel = false;
+    bool joined = false;
+    std::atomic<int> overlapped_layers{0};
+    std::vector<std::thread> workers;
+};
+
+void ExpertTier::SparseDownQueueDeleter::operator()(SparseDownQueue* p) const { delete p; }
+
+namespace {
+int sparse_down_worker_count() {
+    const auto topo = platform::detect_cpu_topology(/*skip_first=*/false, platform::CpuAffinity::All);
+    const int phys = (int) topo.worker_cores.size();
+    if (phys > 0) return std::clamp(phys, 1, 16);
+    return std::clamp((int) std::thread::hardware_concurrency(), 1, 16);
+}
+}  // namespace
 
 bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t max_blob = 0;
@@ -302,18 +337,26 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         });
     // Bounded registrations need the whole tier's ordered budget. Otherwise register each
     // completed layer while the other workers are already reading the following layers.
+    // For copies-only tiers (homes_.main == 0), also overlap column-major W_down permutation
+    // per layer as soon as each layer finishes reading (and registering, if pipelined).
     const bool pipeline = device_known && cover_ > 0 && !platform::kBoundHostRegistration && huge;
     if (pipeline) ram_pins_.resize(ram_allocations_.size());
+    const bool prepermute = !beside && homes_.main == 0 && cover_ > 0 && start_sparse_down_queue();
     for (int l = 0; l < n_layers_; ++l) {
+        const bool permute_l = prepermute && sparse_down_layer_eligible(l);
         core::LoadItem::Completion ready;
-        if (pipeline) {
-            ready = std::make_shared<std::function<void()>>([this, l, main_device] {
-                auto& pin = ram_pins_[(size_t) l];
-                if (pin.registered_bytes || !pin.refused.empty()) return;
-                if (cudaSetDevice(main_device) == cudaSuccess)
-                    pin = core::pin_ram(ram_allocations_[(size_t) l], {}, false);
-                else
-                    (void) cudaGetLastError();   // retry on the owning thread at land_ram
+        if (pipeline || permute_l) {
+            ready = std::make_shared<std::function<void()>>([this, l, main_device, pipeline, permute_l] {
+                if (pipeline) {
+                    auto& pin = ram_pins_[(size_t) l];
+                    if (!pin.registered_bytes && pin.refused.empty()) {
+                        if (cudaSetDevice(main_device) == cudaSuccess)
+                            pin = core::pin_ram(ram_allocations_[(size_t) l], {}, false);
+                        else
+                            (void) cudaGetLastError();   // retry on the owning thread at land_ram
+                    }
+                }
+                if (permute_l) enqueue_sparse_down_layer(l);
             });
         }
         for (int e = 0; e < n_expert_; ++e) {
@@ -437,15 +480,13 @@ bool ExpertTier::attach(std::string& err) {
     return true;
 }
 
-// Permute every RAM and main-card VRAM home expert's MXFP4 down matrix column-major once before seeding card copies
-// so CPU, GPU decode, GPU ext promotions, and prompt staging share one layout with no per-transfer unpermute.
-bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
+int ExpertTier::sparse_down_eligible(std::vector<uint8_t>& elig) const {
     namespace kc = kernels::cpu;
-    if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
-    if (!peers_.empty() || any_per_expert() || (homes_.file > 0 && cover_ <= 0)) return true;
-    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
+    elig.assign((size_t) std::max(n_layers_, 0), 0);
+    if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return 0;
+    if (!peers_.empty() || any_per_expert() || (homes_.file > 0 && cover_ <= 0)) return 0;
+    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return 0;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
-    std::vector<uint8_t> elig((size_t) n_layers_, 0);
     int n_elig = 0;
     for (int l = 0; l < n_layers_; ++l) {
         const kc::NativeFmt& f = fmt_[(size_t) l];
@@ -457,7 +498,127 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
             ++n_elig;
         }
     }
-    if (n_elig == 0) return true;
+    return n_elig;
+}
+
+bool ExpertTier::start_sparse_down_queue() {
+    if (homes_.main != 0 || cover_ <= 0) return false;
+    std::vector<uint8_t> elig;
+    if (sparse_down_eligible(elig) == 0) return false;
+    stop_sparse_down_queue(/*cancel=*/true);
+    auto q = std::unique_ptr<SparseDownQueue, SparseDownQueueDeleter>(new SparseDownQueue());
+    q->elig = std::move(elig);
+    q->enqueued.assign((size_t) n_layers_, 0);
+    SparseDownQueue* qp = q.get();
+    const int n_threads = sparse_down_worker_count();
+    q->workers.reserve((size_t) n_threads);
+    for (int t = 0; t < n_threads; ++t) {
+        q->workers.emplace_back([this, qp] {
+            for (;;) {
+                SparseDownQueue::Chunk ch;
+                {
+                    std::unique_lock<std::mutex> lk(qp->mu);
+                    qp->cv.wait(lk, [&] { return qp->cancel || qp->head < qp->chunks.size() || qp->finish; });
+                    if (qp->cancel) return;
+                    if (qp->head < qp->chunks.size()) {
+                        ch = qp->chunks[qp->head++];
+                    } else if (qp->finish) {
+                        return;
+                    } else {
+                        continue;
+                    }
+                }
+                const size_t down_off = fmt_[(size_t) ch.layer].down_off;
+                for (int e = ch.e0; e < ch.e1; ++e)
+                    if (ram_idx_[(size_t) ch.layer * (size_t) n_expert_ + (size_t) e] >= 0)
+                        kernels::cpu::mxfp4_permute_down_colmajor_stream(ram_ptr(ch.layer, e) + down_off, s_.n_embd,
+                                                                         s_.n_ff);
+            }
+        });
+    }
+    sparse_down_queue_ = std::move(q);
+    return true;
+}
+
+bool ExpertTier::sparse_down_layer_eligible(int layer) const {
+    return sparse_down_queue_ && layer >= 0 && (size_t) layer < sparse_down_queue_->elig.size() &&
+           sparse_down_queue_->elig[(size_t) layer] != 0;
+}
+
+void ExpertTier::enqueue_sparse_down_layer(int layer) {
+    SparseDownQueue* q = sparse_down_queue_.get();
+    if (!q || layer < 0 || (size_t) layer >= q->elig.size()) return;
+    {
+        std::lock_guard<std::mutex> lk(q->mu);
+        if (q->cancel || !q->elig[(size_t) layer] || q->enqueued[(size_t) layer]) return;
+        q->enqueued[(size_t) layer] = 1;
+        for (int e0 = 0; e0 < n_expert_; e0 += SparseDownQueue::kChunkExperts)
+            q->chunks.push_back({layer, e0, std::min(n_expert_, e0 + SparseDownQueue::kChunkExperts)});
+    }
+    q->overlapped_layers.fetch_add(1, std::memory_order_relaxed);
+    q->cv.notify_all();
+}
+
+void ExpertTier::finish_sparse_down_queue() {
+    SparseDownQueue* q = sparse_down_queue_.get();
+    if (!q || q->joined) return;
+    {
+        std::lock_guard<std::mutex> lk(q->mu);
+        for (int l = 0; l < n_layers_; ++l) {
+            if (!q->elig[(size_t) l] || q->enqueued[(size_t) l]) continue;
+            q->enqueued[(size_t) l] = 1;
+            for (int e0 = 0; e0 < n_expert_; e0 += SparseDownQueue::kChunkExperts)
+                q->chunks.push_back({l, e0, std::min(n_expert_, e0 + SparseDownQueue::kChunkExperts)});
+        }
+        q->finish = true;
+    }
+    q->cv.notify_all();
+    // Calling thread helps drain any tail chunks while workers finish.
+    for (;;) {
+        SparseDownQueue::Chunk ch;
+        {
+            std::lock_guard<std::mutex> lk(q->mu);
+            if (q->head >= q->chunks.size()) break;
+            ch = q->chunks[q->head++];
+        }
+        const size_t down_off = fmt_[(size_t) ch.layer].down_off;
+        for (int e = ch.e0; e < ch.e1; ++e)
+            if (ram_idx_[(size_t) ch.layer * (size_t) n_expert_ + (size_t) e] >= 0)
+                kernels::cpu::mxfp4_permute_down_colmajor_stream(ram_ptr(ch.layer, e) + down_off, s_.n_embd, s_.n_ff);
+    }
+    for (std::thread& w : q->workers)
+        if (w.joinable()) w.join();
+    q->joined = true;
+}
+
+void ExpertTier::stop_sparse_down_queue(bool cancel) {
+    SparseDownQueue* q = sparse_down_queue_.get();
+    if (!q) return;
+    if (!q->joined) {
+        {
+            std::lock_guard<std::mutex> lk(q->mu);
+            if (cancel) q->cancel = true;
+            q->finish = true;
+        }
+        q->cv.notify_all();
+        for (std::thread& w : q->workers)
+            if (w.joinable()) w.join();
+        q->joined = true;
+    }
+    sparse_down_queue_.reset();
+}
+
+// Permute every RAM and main-card VRAM home expert's MXFP4 down matrix column-major once before seeding card copies
+// so CPU, GPU decode, GPU ext promotions, and prompt staging share one layout with no per-transfer unpermute.
+bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
+    namespace kc = kernels::cpu;
+    std::vector<uint8_t> elig;
+    const int n_elig = sparse_down_eligible(elig);
+    if (n_elig == 0) {
+        stop_sparse_down_queue(/*cancel=*/true);
+        return true;
+    }
+    const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
     const auto t0 = std::chrono::steady_clock::now();
     if (permute && homes_.main > 0) {
         std::vector<uint8_t*> dev_downs;
@@ -508,20 +669,36 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
         }
     }
     if (permute && cover_ > 0) {
-        const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
-        std::atomic<int> next{0};
-        std::vector<std::thread> workers;
-        for (int t = 0; t < n_threads; ++t)
-            workers.emplace_back([&] {
-                for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;) {
-                    if (!elig[(size_t) l]) continue;
-                    for (int e = 0; e < n_expert_; ++e)
-                        if (ram_idx_[(size_t) l * n_expert_ + e] >= 0)
-                            kc::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd,
-                                                            s_.n_ff);
+        if (sparse_down_queue_) {
+            finish_sparse_down_queue();
+            sparse_down_queue_.reset();
+        } else {
+            struct Chunk { int layer; int e0; int e1; };
+            std::vector<Chunk> chunks;
+            chunks.reserve((size_t) n_elig * (size_t) ((n_expert_ + 15) / 16));
+            for (int l = 0; l < n_layers_; ++l) {
+                if (!elig[(size_t) l]) continue;
+                for (int e0 = 0; e0 < n_expert_; e0 += 16)
+                    chunks.push_back({l, e0, std::min(n_expert_, e0 + 16)});
+            }
+            const int n_threads = (int) std::min<size_t>((size_t) sparse_down_worker_count(), chunks.size());
+            std::atomic<size_t> next{0};
+            auto run = [&] {
+                for (size_t ci; (ci = next.fetch_add(1, std::memory_order_relaxed)) < chunks.size();) {
+                    const Chunk& ch = chunks[ci];
+                    const size_t down_off = fmt_[(size_t) ch.layer].down_off;
+                    for (int e = ch.e0; e < ch.e1; ++e)
+                        if (ram_idx_[(size_t) ch.layer * (size_t) n_expert_ + (size_t) e] >= 0)
+                            kc::mxfp4_permute_down_colmajor_stream(ram_ptr(ch.layer, e) + down_off, s_.n_embd, s_.n_ff);
                 }
-            });
-        for (std::thread& w : workers) w.join();
+            };
+            std::vector<std::thread> workers;
+            for (int t = 1; t < n_threads; ++t) workers.emplace_back(run);
+            run();
+            for (std::thread& w : workers) w.join();
+        }
+    } else {
+        stop_sparse_down_queue(/*cancel=*/true);
     }
     sparse_down_ = true;
     for (int l = 0; l < n_layers_; ++l)
@@ -621,6 +798,19 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
+        bool needs_pin = false;
+        if (s_.diag_tier_pin_layers >= 0 && s_.diag_tier_pin_layers < n_layers_) {
+            needs_pin = true;
+        } else if (ram_pins_.empty()) {
+            needs_pin = true;
+        } else {
+            for (size_t i = 0; i < ram_pins_.size(); ++i)
+                if (!ram_pins_[i].registered_bytes && ram_pins_[i].refused.empty()) {
+                    needs_pin = true;
+                    break;
+                }
+        }
+        if (needs_pin && sparse_down_queue_) finish_sparse_down_queue();
         if (s_.diag_tier_pin_layers >= 0 && s_.diag_tier_pin_layers < n_layers_) {
             ram_pins_.assign((size_t) n_layers_, {});
             for (int l = 0; l < s_.diag_tier_pin_layers; ++l)
