@@ -1,6 +1,8 @@
 // src/core/conversation_pool.cpp - the pool the checkpoints' blocks come from (conversation_pool.hpp).
 #include "basalt/core/conversation_pool.hpp"
 
+#include "basalt/platform/memory.hpp"
+
 #include <algorithm>
 #include <cassert>
 #include <cstring>
@@ -14,6 +16,7 @@ namespace basalt::core {
 namespace {
 
 constexpr size_t kMinBytes = CheckpointPool::kMinBytes, kMaxBlocks = CheckpointPool::kMaxBlocks, kAlign = CheckpointPool::kAlign;
+constexpr size_t kHugePage = size_t(2) << 20;
 
 struct Block {
     void* ptr;
@@ -147,11 +150,12 @@ void CheckpointPool::give(void* ptr, size_t bytes) noexcept {
 
 bool CheckpointPool::reserve(size_t bytes, size_t count, const HostPin* pin) {
     if (bytes < kMinBytes || count == 0) return true;
+    const size_t align = bytes >= kHugePage ? kHugePage : kAlign;
     std::vector<std::pair<void*, bool>> got;
     const auto discard = [&] {
         for (auto& x : got) {
             if (x.second) pin->unpin(x.first);
-            ::operator delete(x.first, std::align_val_t(kAlign));
+            platform::free_aligned(x.first);
         }
     };
     if (count > got.max_size()) return false;
@@ -162,14 +166,16 @@ bool CheckpointPool::reserve(size_t bytes, size_t count, const HostPin* pin) {
         decltype(p.reserved) reserved;
         decltype(p.locked) locked;
         for (size_t i = 0; i < count; ++i) {
-            void* b = ::operator new(bytes, std::align_val_t(kAlign), std::nothrow);
+            void* b = platform::alloc_aligned(bytes, align);
             if (b == nullptr) {
                 discard();
                 return false;
             }
             auto& block = got.emplace_back(b, false);
+            if (bytes >= kHugePage) platform::advise_hugepages(b, bytes);
             block.second = pin != nullptr && pin->pin(b, bytes);
-            std::memset(b, 0, bytes);
+            // Page-locking already faults and pins every page; only unpinned blocks need an explicit zero-touch.
+            if (!block.second) std::memset(b, 0, bytes);
             reserved.emplace(b, bytes);
             if (block.second) locked.emplace(b, std::make_pair(pin, bytes));
         }

@@ -51,9 +51,10 @@ struct CheckpointPool {
     /// `bytes` >= kMinBytes: a pooled block, a piece of a reserved one, or fresh memory.
     static void* take(size_t bytes);
     static void give(void* ptr, size_t bytes) noexcept;
-    /// Allocates `count` blocks of `bytes` now, their pages written, for checkpoints to take.  False when they cannot
-    /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
-    /// driver refuses stays ordinary memory.
+    /// Allocates `count` blocks of `bytes` now, their pages resident, for checkpoints to take.  False when they cannot
+    /// be allocated (none is kept then).  Blocks of at least 2 MiB are 2 MiB-aligned and advised for transparent huge
+    /// pages before faulting.  With `pin`, each block is page-locked (which already faults its pages); one the driver
+    /// refuses stays ordinary memory and has its pages written now.
     static bool reserve(size_t bytes, size_t count, const HostPin* pin = nullptr);
     /// Frees the blocks the pool keeps beyond the reserved ones; returns their bytes.
     static size_t release_pooled();
