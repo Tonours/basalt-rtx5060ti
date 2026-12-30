@@ -237,7 +237,8 @@ void take_heads(SegKv pool, int rows, const int32_t* pos, float* q, float* gate,
 /// rows), flash style on the fp16 tensor cores (q, k, v and the probabilities rounded to fp16; fp32 products and
 /// softmax), the output times sigmoid(gate). The key tiles sit on a fixed grid of positions, so a row's result does not
 /// depend on the call's other rows. `coded`: a global layer's N4 cache, its keys multiplied as they are stored on the
-/// NVFP4 products and its values, rounded to E4M3, on the MXFP8 ones.
+/// NVFP4 products and its values, rounded to E4M3, on the MXFP8 ones; or a sliding-window layer's F16 ring staged and
+/// attended on the MXFP8 E4M3 m16n8k32 tensor cores.
 struct AttnPrompt {
     const float* q = nullptr;            ///< projection outputs: row r's heads at q + r * ld_q, prepared here as attn_prep's
     int64_t ld_q = 0;
@@ -253,7 +254,7 @@ struct AttnPrompt {
     SegKv kv;
     float* out = nullptr;                ///< [rows][n_head][hd]
     StqPromptInput next;                 ///< in its place, the rows as the input of the product after them (null codes: none)
-    bool coded = false;                 ///< the planes below take prompt_value_bytes each
+    bool coded = false;                 ///< the planes below take prompt_value_bytes (N4) or prompt_swa_fp8_bytes (F16 SWA) each
     void* stage_k = nullptr;
     void* stage_v = nullptr;
     size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane
@@ -264,6 +265,10 @@ struct AttnPrompt {
 };
 /// The bytes a key/value head's values of `keys` keys take in its plane for AttnPrompt::coded (at most two heads, a plane each).
 constexpr size_t prompt_value_bytes(int64_t keys, int hd) { return (size_t) ((keys + 63) / 64 * 64) * hd; }
+/// The bytes a key/value head's staged E4M3 K+V+scales of `keys` active keys (window + rows) take in its plane for SWA FP8.
+constexpr size_t prompt_swa_fp8_bytes(int64_t keys, int hd) {
+    return (size_t) ((keys + 63) / 64 + 1) * ((size_t) 64 * (size_t) hd * 2 + 256);
+}
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------

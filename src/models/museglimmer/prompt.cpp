@@ -642,8 +642,16 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         a.q = outputs(0), a.ld_q = QG, a.bf16 = bf16, a.q_scale = g.q_scale / std::sqrt((float) g.hd), a.rope = w.rope, a.eps = g.rms_eps;
         a.pos0 = pos0, a.gate = outputs(qd), a.ld_gate = QG, a.sh = s, a.kv_type = p.kv_type, a.kv = caches[(size_t) l], a.out = att_;
         if (fused) a.next = stq_prompt_input(dense_of(w.stq_o), rows, stq_);
-        // a global layer's NVFP4 cache on the card whose values fit the two idle projection outputs
-        a.coded = a.kv_type == KvType::N4 && !s.window && !m.layer_host_vmm(l) && !m.cut().split() && pos0 + rows <= coded_end_;
+        // a global layer's NVFP4 cache on the card whose values fit the two idle projection outputs, or a local SWA
+        // layer's FP16 ring whose active window+chunk tiles fit the idle planes for MXFP8 E4M3 m16n8k32 attention
+        // (checked against the model's full window+chunk constant so chunk cuts remain bit-identical)
+        const bool coded_n4 =
+            a.kv_type == KvType::N4 && !s.window && !m.layer_host_vmm(l) && !m.cut().split() && pos0 + rows <= coded_end_;
+        const bool coded_swa_f8 =
+            a.kv_type == KvType::F16 && s.window > 0 && !m.cut().split() && s.n_kv >= 1 && s.n_kv <= 2 &&
+            s.n_head == s.n_kv * kMaxGroup &&
+            prompt_swa_fp8_bytes((int64_t) s.window + g.chunk, s.hd) <= stage_bytes_;
+        a.coded = coded_n4 || coded_swa_f8;
         const bool stage_host = m.layer_host_vmm(l) && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {
