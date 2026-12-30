@@ -6,6 +6,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.process_control import _WAKE, _attach_wake
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
 
@@ -59,34 +60,40 @@ class EngineSlots:
 
         def drain(end, stop_ev=None):   # "done" (fields) | "gone" (engine ended) | "wait" (not yet)
             nonlocal heard, received
-            while time.monotonic() < end:
-                if self.slot_q is not slots or getattr(self, "starting", False):
-                    return "gone", None
-                if stop_ev is not None and stop_ev.is_set():
-                    return "wait", None
-                step = 0.2 if stop_ev is not None else 5.0
-                wait = min(step, end - time.monotonic())
-                if silence:
-                    deadline = max(heard, getattr(self, "batch_progress", 0.0)) + silence
-                    wait = min(wait, deadline - time.monotonic())
-                try:
-                    line = q.get(timeout=max(0.0, wait))
-                except queue.Empty:
-                    if silence and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + silence:
-                        self._batch_timeout(proc, f"the engine stopped answering BSTOP for slot {slot}")
+            detach = _attach_wake(stop_ev, q)
+            try:
+                while time.monotonic() < end:
+                    if self.slot_q is not slots or getattr(self, "starting", False):
                         return "gone", None
-                    if stop_ev is not None and not self.alive():
+                    if stop_ev is not None and stop_ev.is_set():
+                        return "wait", None
+                    step = 0.2 if stop_ev is not None else 5.0
+                    wait = min(step, end - time.monotonic())
+                    if silence:
+                        deadline = max(heard, getattr(self, "batch_progress", 0.0)) + silence
+                        wait = min(wait, deadline - time.monotonic())
+                    try:
+                        line = q.get(timeout=max(0.0, wait))
+                    except queue.Empty:
+                        if silence and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + silence:
+                            self._batch_timeout(proc, f"the engine stopped answering BSTOP for slot {slot}")
+                            return "gone", None
+                        if stop_ev is not None and not self.alive():
+                            return "gone", None
+                        continue
+                    if line is _WAKE:
+                        continue
+                    if line is None:
                         return "gone", None
-                    continue
-                if line is None:
-                    return "gone", None
-                heard = time.monotonic()
-                if received is not None and line.startswith("BT "):
-                    received += len(line.split()) - 2
-                if line.startswith("BDONE "):
-                    f = line.split()
-                    return "done", f
-            return "wait", None
+                    heard = time.monotonic()
+                    if received is not None and line.startswith("BT "):
+                        received += len(line.split()) - 2
+                    if line.startswith("BDONE "):
+                        f = line.split()
+                        return "done", f
+                return "wait", None
+            finally:
+                detach()
 
         def free(fields):
             with self.slot_cv:
