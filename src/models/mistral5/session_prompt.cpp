@@ -242,6 +242,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     cells_valid_ = std::min(cells_valid_, r.pos);
+    keep_before(r.pos);
     if (m_.tp2()) {
         if (!prefill_tp2(r, err)) return {model::Status::Error, "mistral5: " + err};
         return {};
@@ -468,6 +469,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         if (model::Result b = ensured(need); !b.ok()) return b;
         std::string err;
         stale_ = true;
+        keep_before(pos);
         if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
         hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
@@ -503,6 +505,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     std::string err;
     stale_ = true;
     cells_valid_ = std::min(cells_valid_, pos);
+    keep_before(pos);
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;

@@ -97,7 +97,15 @@ class Assembler:
 
     def snapshot(self) -> dict:
         self._flush_text()
-        return copy.deepcopy(self.response)
+        snap = dict(self.response)
+        snap["output"] = copy.deepcopy(self.response["output"])
+        if self.response["usage"] is not None:
+            snap["usage"] = copy.deepcopy(self.response["usage"])
+        if self.response["error"] is not None:
+            snap["error"] = dict(self.response["error"])
+        if self.response["incomplete_details"] is not None:
+            snap["incomplete_details"] = dict(self.response["incomplete_details"])
+        return snap
 
     def start(self) -> list[dict]:
         return [self.event("response.created", response=self.snapshot()),

@@ -626,7 +626,6 @@ Flow Request::restore() {
                      runtime_.conversations->size(), runtime_.conversations->bytes());
         runtime_.report_conversations((long long) resume, restore_ms);
     }
-    runtime_.release_park_heap();
     runtime_.ckd_finish();
     if (want_adapter != runtime_.adapter_cached) {
         runtime_.live_ok = false;

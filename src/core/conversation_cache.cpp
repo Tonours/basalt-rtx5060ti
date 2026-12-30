@@ -108,7 +108,8 @@ std::shared_ptr<std::atomic<size_t>> ConversationCache::prefault_counter() {
 }
 
 size_t ConversationCache::prefault_bytes() const {
-    return prefault_reserved_ ? prefault_reserved_->load() + segment_pool_.bytes() : 0;
+    return (prefault_reserved_ ? prefault_reserved_->load() : 0) +
+           (enabled() || prefault_reserved_ ? segment_pool_.bytes() : 0);
 }
 
 size_t ConversationCache::prefault_room() const {
@@ -257,15 +258,15 @@ bool ConversationCache::holds(size_t incoming, size_t held, size_t warm_credit) 
     return budget_holds(enabled(), budget_, prefault_bytes(), incoming, held, warm_credit);
 }
 
-bool ConversationCache::make_room(size_t incoming, size_t held, size_t warm_credit) {
+bool ConversationCache::make_room(size_t incoming, size_t held, size_t warm_credit, size_t recycle_limit) {
     held = budget_room_held(held, warm_credit, prefault_bytes());   // saturates; the budget test below refuses the overflow
     if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
     // Drop optional retained K/V before evicting parked conversations (same accounted_bytes() currency as admission).
     if (accounted_bytes() > budget_ - held - incoming) drop_reuse();
     while (entries_.size() - slot_count_ >= slots_ || accounted_bytes() > budget_ - held - incoming) {
         const auto cause = accounted_bytes() > budget_ - held - incoming ? ConversationDrop::Budget : ConversationDrop::Count;
-        if (evict_oldest(false, cause)) continue;
-        if (evict_oldest(true, cause)) continue;
+        if (evict_oldest(false, cause, recycle_limit)) continue;
+        if (evict_oldest(true, cause, recycle_limit)) continue;
         break;
     }
     return true;
@@ -434,7 +435,29 @@ ConversationCache::LockFigures ConversationCache::lock_image(const SavedConversa
 }
 
 void ConversationCache::drop_image(SavedConversation& gone, size_t recycle_limit, bool replace_pool) {
-    recycle_slot(std::move(gone), recycle_limit, replace_pool);
+    if (!enabled()) {
+        recycle_slot(std::move(gone), recycle_limit, replace_pool);
+    } else if (recycle_limit >= ConversationBuffer::segment_bytes) {
+        // Keep recycled full 16 MiB segments within both caller's replacement cap and the remaining tier budget.
+        const size_t before = segment_pool_.bytes();
+        const size_t limit = std::min(recycle_limit, before + prefault_room());
+        if (limit >= ConversationBuffer::segment_bytes && before < limit) {
+            const size_t image_before = gone.bytes();
+            auto recycle_layers = [&](std::vector<ConversationKv>& layers) {
+                for (auto& layer : layers) {
+                    segment_pool_.recycle(layer.k, limit);
+                    segment_pool_.recycle(layer.v, limit);
+                    segment_pool_.recycle(layer.k_scale, limit);
+                    segment_pool_.recycle(layer.v_scale, limit);
+                    segment_pool_.recycle(layer.pooled, limit);
+                }
+            };
+            recycle_layers(gone.kv);
+            for (auto& stage : gone.stage_images) recycle_layers(stage.kv);
+            const size_t removed = image_before - gone.bytes();
+            freed_ += removed - std::min(removed, segment_pool_.bytes() - before);
+        }
+    }
     freed_ += gone.bytes();
 }
 

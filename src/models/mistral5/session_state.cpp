@@ -289,6 +289,7 @@ void Session::kv_trim(int64_t positions) {
     }
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
+    keep_before(positions);
     if (m_.vram_loan()) {
         if (positions == 0) stale_ = false;
         return;   // keep the backing promised to this slot for the duration of the loan
@@ -504,6 +505,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (m_.tp2() && (!head || head[0] != 'T' || head[1] != 'P' || head[2] != '2' || head[3] != 1))
         return {model::Status::Error, "mistral5: the checkpoint is not a tensor pair's running state"};
     cells_valid_ = pos;
+    keep_before(pos);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
@@ -521,8 +523,52 @@ bool Session::disk_identity_extra(std::string& out) const {
     return true;
 }
 
+int64_t Session::reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const {
+    if (!reuses_restored_cells() || positions <= 0 || positions > backed_ || restored_tokens_ <= 0 ||
+        reuse.unchanged_tokens <= 0 || reuse.unchanged_tokens > reuse.captured_tokens ||
+        reuse.captured_tokens > m_.context() || !reuse.stages.empty() || reuse.kv.empty() ||
+        restored_image_ != reinterpret_cast<uintptr_t>(reuse.kv.data())) return 0;
+    const size_t want_n = !kv_layers_.empty() ? kv_layers_.size() + (idx_cells_ ? 1 : 0) : 1;
+    if (reuse.kv.size() != want_n) return 0;
+    auto check_one = [&](size_t idx, int64_t stride) {
+        const auto& k = reuse.kv[idx];
+        return k.format == kCellFormat && k.page_size == 1 && k.cells == reuse.captured_tokens &&
+               k.head_dim == stride && k.k.size() == (size_t) reuse.captured_tokens * (size_t) stride &&
+               k.v.empty() && k.k_scale.empty() && k.v_scale.empty() && k.pooled.empty();
+    };
+    if (!kv_layers_.empty()) {
+        for (size_t i = 0; i < kv_layers_.size(); ++i)
+            if (!check_one(i, kv_layer_cs_[i])) return 0;
+        if (idx_cells_ && !check_one(kv_layers_.size(), idx_cs_)) return 0;
+    } else if (!check_one(0, cs_)) {
+        return 0;
+    }
+    return std::min({positions, restored_tokens_, reuse.unchanged_tokens});
+}
+
+size_t Session::cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const {
+    if (!reuse) return cells_bytes(positions);
+    if (!reusable_prefix(positions, *reuse)) return SIZE_MAX;
+    size_t peak = reuse->bytes();
+    auto add_one = [&](size_t idx, int64_t stride) {
+        const auto& b = reuse->kv[idx].k;
+        const size_t now = b.bytes(), next = b.allocation_peak((size_t) positions * (size_t) stride, true);
+        if (next == SIZE_MAX || next < now || next - now > SIZE_MAX - peak) return false;
+        peak += next - now;
+        return true;
+    };
+    if (!kv_layers_.empty()) {
+        for (size_t i = 0; i < kv_layers_.size(); ++i)
+            if (!add_one(i, kv_layer_cs_[i])) return SIZE_MAX;
+        if (idx_cells_ && !add_one(kv_layers_.size(), idx_cs_)) return SIZE_MAX;
+    } else if (!add_one(0, cs_)) {
+        return SIZE_MAX;
+    }
+    return peak;
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
-    return save_park_cells(kv, positions, nullptr);
+    return save_cells_impl(kv, positions, nullptr, nullptr, nullptr);
 }
 
 std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
@@ -543,22 +589,46 @@ std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
 
 model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                        core::ConversationSegmentPool* pool) {
+    return save_cells_impl(kv, positions, pool, nullptr, nullptr);
+}
+
+model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                          core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    return save_cells_impl(kv, positions, nullptr, &reuse, reused_bytes);
+}
+
+model::Result Session::save_cells_impl(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                       core::ConversationSegmentPool* pool, core::ConversationKvReuse* reuse,
+                                       size_t* reused_bytes) {
+    if (reused_bytes) *reused_bytes = 0;
     if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    kv.clear();
+    const int64_t prefix = reuse ? reusable_prefix(positions, *reuse) : 0;
+    if (prefix > 0) {
+        if (&kv != &reuse->kv) kv = std::move(reuse->kv);
+        reuse->unchanged_tokens = prefix;
+        restored_tokens_ = 0;
+    } else {
+        if (reuse) *reuse = {};
+        kv.clear();
+    }
+    size_t idx = 0;
+    size_t reused = 0;
     auto save_one = [&](uint8_t* ptr, int64_t stride, const char* what) -> model::Result {
-        core::ConversationKv k;
+        core::ConversationKv& k = prefix > 0 ? kv[idx++] : kv.emplace_back();
         k.format = kCellFormat;
         k.page_size = 1;
         k.cells = positions;
         k.head_dim = stride;
-        k.k.resize_for_overwrite((size_t) positions * (size_t) stride, pool);
-        if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+        const size_t skip = (size_t) prefix * (size_t) stride;
+        const size_t total = (size_t) positions * (size_t) stride;
+        k.k.resize_for_overwrite(total, pool, prefix > 0);
+        if (total > skip && !k.k.visit(skip, total - skip, [&](uint8_t* p, size_t n, size_t at) {
                 core::map_copy_target(p, n);
                 return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
             }))
             return {model::Status::Error, std::string("mistral5: reading the ") + what + " failed"};
-        kv.push_back(std::move(k));
+        reused += skip;
         return {};
     };
     if (!kv_layers_.empty()) {
@@ -566,12 +636,16 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
             if (model::Result r = save_one(kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
         if (idx_cells_)
             if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+        if (reused_bytes) *reused_bytes = reused;
         return {};
     }
-    return save_one(cells_, cs_, "cells");
+    model::Result r = save_one(cells_, cs_, "cells");
+    if (r.ok() && reused_bytes) *reused_bytes = reused;
+    return r;
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    keep_before(0);
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     const size_t want_n = !kv_layers_.empty() ? kv_layers_.size() + (idx_cells_ ? 1 : 0) : 1;
     if (kv.size() != want_n) return {model::Status::Error, "mistral5: a parked conversation has other cells"};
@@ -612,10 +686,18 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (idx_cells_)
             if (model::Result r = load_one(kv_layers_.size(), idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
         cells_valid_ = positions;
+        if (reuses_restored_cells()) {
+            restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
+            restored_tokens_ = positions;
+        }
         return {};
     }
     if (model::Result r = load_one(0, cells_, cs_, "cells"); !r.ok()) return r;
     cells_valid_ = positions;
+    if (reuses_restored_cells()) {
+        restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
+        restored_tokens_ = positions;
+    }
     return {};
 }
 
@@ -645,10 +727,12 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
         plan.contiguous(cells_, src.cells_, (size_t) positions * (size_t) cs_, m_.device(), stream_, src.stream_);
     if (!plan.valid(err) || !plan.drain(err)) {
         cells_valid_ = 0;
+        keep_before(0);
         return {model::Status::Error, "mistral5: " + err};
     }
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     cells_valid_ = 0;
+    keep_before(0);
     if (!plan.copy(err)) {
         stale_ = true;
         return {model::Status::Error, "mistral5: " + err};

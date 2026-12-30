@@ -301,13 +301,14 @@ uint64_t number_blocks(Srcs& srcs) {
 
 std::vector<Section> table_of(const Srcs& srcs) {
     std::vector<Section> t;
+    t.reserve(srcs.size());
     for (const auto& s : srcs) t.push_back(s.s);
     return t;
 }
 
 // the block hashes of `srcs` (numbered): read in place where the source is contiguous, else copied to `stage`; false
 // when a copy failed. Independent contiguous blocks above the parallel threshold are hashed across worker threads.
-bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) {
+bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes, bool parallel) {
     uint64_t n_hashes = 0;
     for (const auto& s : srcs) n_hashes += blocks_of(s.s.bytes);
     hashes.assign(n_hashes, 0);
@@ -347,7 +348,7 @@ bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) 
     const size_t cap = hw > 1u ? std::min<size_t>(hw, kMaxHashThreads) : 1;
     const size_t by_bytes = static_cast<size_t>(std::min<uint64_t>(view_bytes / kBytesPerThread, kMaxHashThreads));
     const size_t n_threads =
-        (jobs.size() >= 2 && by_bytes >= 2 && cap > 1) ? std::min<size_t>({jobs.size(), cap, by_bytes}) : 1;
+        (parallel && jobs.size() >= 2 && by_bytes >= 2 && cap > 1) ? std::min<size_t>({jobs.size(), cap, by_bytes}) : 1;
 
     if (n_threads <= 1) {
         for (const ViewJob& j : jobs) hashes[j.dst] = conversation_store_hash(j.p, j.n, j.seed);
@@ -395,9 +396,12 @@ bool place(const std::string& tmp, const std::string& path, std::string& error) 
 
 // Writes `srcs` (numbered) under `h` (kind, identity, keys and counts set) to the temporary file `tmp`, which the
 // caller puts in place.  `hashes`: the block hashes when known, else computed on the way.  The file's size in
-// `file_bytes`.
+// `file_bytes`.  When `sync` is false and `keep_fd` is non-null, leaves the written fd open in `*keep_fd` for
+// batched syncing before rename.
 bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<uint64_t>* known, Aligned& stage,
-                     uint64_t& file_bytes, std::string& error) {
+                     uint64_t& file_bytes, std::string& error, bool sync, int* keep_fd,
+                     Header* out_header, std::vector<Section>* out_table) {
+    if (keep_fd) *keep_fd = -1;
     std::memcpy(h.magic, kMagic, sizeof kMagic);
     h.version = kConversationFormat;
     h.one = 1;
@@ -444,7 +448,7 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
             ok = basalt::platform::pwrite_all(fd, stage.data(), len, s.s.offset + from);
         }
     }
-    const std::vector<Section> table = table_of(srcs);
+    std::vector<Section> table = table_of(srcs);
     h.table_hash = conversation_store_hash(table.data(), h.table_bytes, 11);
     h.hashes_hash = conversation_store_hash(hashes.data(), h.hash_count * 8, 13);
     h.header_hash = 0;
@@ -460,9 +464,18 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
             ok = basalt::platform::pwrite_all(fd, meta.data(), payload_at, 0);
         }
     }
-    file.whole = ok && basalt::platform::sync_fd(fd);
-    if (!file.whole) error = copied ? "cannot write " + tmp : "cannot read the state to write";
-    return file.whole;
+    file.whole = ok && (!sync || basalt::platform::sync_fd(fd));
+    if (!file.whole) {
+        error = copied ? "cannot write " + tmp : "cannot read the state to write";
+        return false;
+    }
+    if (!sync && keep_fd != nullptr) {
+        *keep_fd = file.fd;
+        file.fd = -1;
+    }
+    if (out_header) *out_header = h;
+    if (out_table) *out_table = std::move(table);
+    return true;
 }
 
 // header, table and hashes of an open file; false when any check fails
