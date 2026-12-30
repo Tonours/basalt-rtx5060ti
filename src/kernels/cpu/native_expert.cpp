@@ -406,13 +406,18 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
-        for (int t = 0; t < nt; ++t)
-            for (int r = r0; r < r1; ++r) {
-                // The positive cap preserves the sign. A nonpositive row squares to +0 after ReLU.
-                const float x = ff[t][r];
-                const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
-                ff[t][r] = v * v;
-            }
+        static const bool avx2_relu2 = cpu_avx2_ok();
+        if (avx2_relu2 && std::isfinite(c) && c > 0.f) {
+            for (int t = 0; t < nt; ++t) exl3_detail::relu2_cap_avx2(ff[t], r0, r1, c);
+        } else {
+            for (int t = 0; t < nt; ++t)
+                for (int r = r0; r < r1; ++r) {
+                    // The positive cap preserves the sign. A nonpositive row squares to +0 after ReLU.
+                    const float x = ff[t][r];
+                    const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
+                    ff[t][r] = v * v;
+                }
+        }
         return;
     }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {

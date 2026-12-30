@@ -278,6 +278,22 @@ inline float capped_relu2(float x, float c) noexcept {
     return v * v;
 }
 
+inline void finish_relu2_range(Exl3Isa isa, float* v, const uint8_t* svh, int r0, int r1, float c) {
+    if (std::isfinite(c) && c > 0.f) {
+        if (isa == Exl3Isa::avx2) {
+            exl3_detail::finish_relu2_avx2(v, svh, r0, r1, c);
+            return;
+        }
+        if (isa == Exl3Isa::avx512) {
+            exl3_finish(isa, v, svh, r0, r1);
+            exl3_detail::relu2_cap_avx2(v, r0, r1, c);
+            return;
+        }
+    }
+    exl3_finish(isa, v, svh, r0, r1);
+    for (int r = r0; r < r1; ++r) v[r] = capped_relu2(v[r], c);
+}
+
 inline size_t stq_down_vec_off(const NativeFmt& f) noexcept {
     return (f.relu2_cap > 0.f ? 2u : 4u) * (size_t) (f.n_embd + f.n_ff);
 }
@@ -296,10 +312,7 @@ void up_relu2_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const 
     }
     stq_rows(isa, f.gu_type, blob + f.up_off, ne, ap, nt, ff, r0, r1);
     const float c = f.relu2_cap;
-    for (int t = 0; t < nt; ++t) {
-        exl3_finish(isa, ff[t], svh, r0, r1);
-        for (int r = r0; r < r1; ++r) ff[t][r] = capped_relu2(ff[t][r], c);
-    }
+    for (int t = 0; t < nt; ++t) finish_relu2_range(isa, ff[t], svh, r0, r1, c);
 }
 
 void down_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
@@ -408,14 +421,17 @@ void stq_up_relu2_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, con
         up_relu2_group(isa, f, blob, x + t0, std::min(nt - t0, kExl3MaxTokens), ff + t0, r0, r1);
 }
 
-void stq_up_finish_relu2(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* u_buf) {
-    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+void stq_up_finish_relu2_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* u_buf,
+                                int b0, int b1) {
+    const int ne = (int) f.n_embd;
     const uint8_t* svh_u = blob + f.bytes - f.tail + 2 * (size_t) ne;
     const float c = f.relu2_cap;
-    for (int t = 0; t < nt; ++t) {
-        exl3_finish(isa, u_buf[t], svh_u, 0, nf);
-        for (int r = 0; r < nf; ++r) u_buf[t][r] = capped_relu2(u_buf[t][r], c);
-    }
+    const int r0 = b0 * kExl3Had, r1 = b1 * kExl3Had;
+    for (int t = 0; t < nt; ++t) finish_relu2_range(isa, u_buf[t], svh_u, r0, r1, c);
+}
+
+void stq_up_finish_relu2(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* u_buf) {
+    stq_up_finish_relu2_blocks(isa, f, blob, nt, u_buf, 0, (int) f.n_ff / kExl3Had);
 }
 
 void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,

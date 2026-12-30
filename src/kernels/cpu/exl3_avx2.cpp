@@ -8,6 +8,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/log.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <immintrin.h>
@@ -118,12 +119,91 @@ void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3A
     }
 }
 
+namespace {
+// Accurate (<= 2 ULP across all float32 >= 0) AVX2 capped squared ReLU:
+//   x <= 0 -> +0.0f; x > 0 -> (cap * tanh(x / cap))^2; NaN -> NaN.
+// Uses Cephes minimax polynomial on [0, 0.625) and Cody-Waite range-reduced exp(-2u) on [0.625, +inf).
+inline __m256 capped_relu2_vec(__m256 x, __m256 vc, __m256 vinv_c, bool use_mul) {
+    const __m256 z = _mm256_setzero_ps();
+    const __m256 le_zero = _mm256_cmp_ps(x, z, _CMP_LE_OQ);
+    if (_mm256_movemask_ps(le_zero) == 0xff) return z;
+    const __m256 gt_zero = _mm256_cmp_ps(x, z, _CMP_GT_OQ);
+    const __m256 u = use_mul ? _mm256_mul_ps(x, vinv_c) : _mm256_div_ps(x, vc);
+    const __m256 one = _mm256_set1_ps(1.0f);
+
+    // Small branch: 0 <= u < 0.625f
+    const __m256 u2 = _mm256_mul_ps(u, u);
+    __m256 ps = _mm256_set1_ps(-5.70498872745e-3f);
+    ps = _mm256_fmadd_ps(ps, u2, _mm256_set1_ps(2.06390887954e-2f));
+    ps = _mm256_fmadd_ps(ps, u2, _mm256_set1_ps(-5.37397155531e-2f));
+    ps = _mm256_fmadd_ps(ps, u2, _mm256_set1_ps(1.33314422036e-1f));
+    ps = _mm256_fmadd_ps(ps, u2, _mm256_set1_ps(-3.33332819422e-1f));
+    const __m256 small_t = _mm256_fmadd_ps(_mm256_mul_ps(u, u2), ps, u);
+
+    // Large branch: u >= 0.625f (clamped to [0, 10] so exp(-2u) stays normal and tanh(>=10) == 1.0f)
+    const __m256 uc = _mm256_min_ps(_mm256_max_ps(u, z), _mm256_set1_ps(10.0f));
+    const __m256 w = _mm256_mul_ps(uc, _mm256_set1_ps(-2.0f));
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(w, _mm256_set1_ps(1.4426950408889634f)),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fmadd_ps(n, _mm256_set1_ps(-0.693145751953125f), w);
+    r = _mm256_fmadd_ps(n, _mm256_set1_ps(-1.4286067653301870e-6f), r);
+    __m256 pe = _mm256_set1_ps(1.388888922519982e-3f);
+    pe = _mm256_fmadd_ps(pe, r, _mm256_set1_ps(8.333333767950535e-3f));
+    pe = _mm256_fmadd_ps(pe, r, _mm256_set1_ps(4.16666679084301e-2f));
+    pe = _mm256_fmadd_ps(pe, r, _mm256_set1_ps(1.666666716337204e-1f));
+    pe = _mm256_fmadd_ps(pe, r, _mm256_set1_ps(0.5f));
+    pe = _mm256_fmadd_ps(pe, _mm256_mul_ps(r, r), _mm256_add_ps(one, r));
+    const __m256i ni = _mm256_cvtps_epi32(n);
+    const __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
+    const __m256 e = _mm256_mul_ps(pe, pow2n);
+    const __m256 large_t = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
+
+    const __m256 t = _mm256_blendv_ps(large_t, small_t, _mm256_cmp_ps(u, _mm256_set1_ps(0.625f), _CMP_LT_OQ));
+    const __m256 v = _mm256_mul_ps(vc, t);
+    const __m256 v2 = _mm256_mul_ps(v, v);
+    return _mm256_blendv_ps(_mm256_blendv_ps(x, z, le_zero), v2, gt_zero);
+}
+}  // namespace
+
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1) {
     for (int b = r0; b < r1; b += kExl3Had) {
         __m256 r[16];
         for (int i = 0; i < 16; ++i) r[i] = _mm256_loadu_ps(v + b + 8 * i);
         fwht128(r);
         for (int i = 0; i < 16; ++i) _mm256_storeu_ps(v + b + 8 * i, _mm256_mul_ps(r[i], f16x8(svh_f16 + 2 * (b + 8 * i))));
+    }
+}
+
+void finish_relu2_avx2(float* v, const uint8_t* svh_f16, int r0, int r1, float cap) {
+    const float inv_c = 1.0f / cap;
+    const bool use_mul = (cap * inv_c == 1.0f) && ((std::bit_cast<uint32_t>(cap) & 0x7fffffu) == 0);
+    const __m256 vc = _mm256_set1_ps(cap);
+    const __m256 vinv_c = _mm256_set1_ps(inv_c);
+    for (int b = r0; b < r1; b += kExl3Had) {
+        __m256 r[16];
+        for (int i = 0; i < 16; ++i) r[i] = _mm256_loadu_ps(v + b + 8 * i);
+        fwht128(r);
+        for (int i = 0; i < 16; ++i) {
+            const __m256 x = _mm256_mul_ps(r[i], f16x8(svh_f16 + 2 * (b + 8 * i)));
+            _mm256_storeu_ps(v + b + 8 * i, capped_relu2_vec(x, vc, vinv_c, use_mul));
+        }
+    }
+}
+
+void relu2_cap_avx2(float* v, int r0, int r1, float cap) {
+    const float inv_c = 1.0f / cap;
+    const bool use_mul = (cap * inv_c == 1.0f) && ((std::bit_cast<uint32_t>(cap) & 0x7fffffu) == 0);
+    const __m256 vc = _mm256_set1_ps(cap);
+    const __m256 vinv_c = _mm256_set1_ps(inv_c);
+    int r = r0;
+    for (; r + 8 <= r1; r += 8) {
+        const __m256 x = _mm256_loadu_ps(v + r);
+        _mm256_storeu_ps(v + r, capped_relu2_vec(x, vc, vinv_c, use_mul));
+    }
+    for (; r < r1; ++r) {
+        const float x = v[r];
+        const float t = x <= 0.f ? 0.f : cap * std::tanh(x / cap);
+        v[r] = t * t;
     }
 }
 
