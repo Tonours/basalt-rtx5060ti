@@ -110,8 +110,19 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr && !(stq_k || stq_v);
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks (never with Q in dense STQ-Trellis form: the two halves would run on two streams at once)
-    const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && !stq_q && (N == 2560 || N == 2048) &&
-                       qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD), n);
+    const bool qhalf_wide = v_.batch_rec_ && n > 8 && n <= 32 && wq->native_type == kNativeI8Row && N == 2048 &&
+                            (NH * 2 * HD) >= 512 && (NH * 2 * HD) % 512 == 0 && (dense_tc_mask() & 8) &&
+                            ((uintptr_t) wq->native_data & 15) == 0 && ((uintptr_t) v_.xq_ & 15) == 0;
+    const bool qhalf = qsaf_wide && !touched(l, Proj::Q) && !stq_q && (N == 2560 || N == 2048) &&
+                       (qhalf_wide ||
+                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD), n));
+    auto qproj_half_call = [&](int half, cudaStream_t s_q) {
+        if (qhalf_wide)
+            dense_sk_half(wq->native_data, v_.qfull_, (int) (NH * 2 * HD), v_.xq_, (int) N, n, half, 0, s_q);
+        else
+            qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, half, 0,
+                           s_q);
+    };
     // The selection on a branch of its own: both indexer projections in one launch (they read the hc read's output),
     // both posts' indexer halves in one, then the scores and the top-k, each launch after its predecessor. A batch
     // window: the indexer query and its post on V's branch before V (which only the attention waits for), the indexer
@@ -124,13 +135,13 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         }
         // the key and value projections side by side in one launch, where no adapter adds its rows behind either
-        const bool kv_pair = !v_.batch_rec_ && !touched(l, Proj::K) && !touched(l, Proj::V) &&
+        const bool kv_pair = !touched(l, Proj::K) && !touched(l, Proj::V) &&
                              wk->native_type == kNativeI8Row && wv->native_type == kNativeI8Row &&
                              dense_sk_supported((int) N, n, (int) (NKV * HD), (int) (NKV * HD), wk->native_data, wv->native_data,
                                                 v_.xq_);
         cudaEventRecord(v_.qev_[0], cs);
         cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
-        if (!kv_pair) cudaStreamWaitEvent(v_.qs_[1], v_.qev_[0], 0);
+        if (!kv_pair || v_.batch_rec_) cudaStreamWaitEvent(v_.qs_[1], v_.qev_[0], 0);
         cudaStreamWaitEvent(v_.qs_[2], v_.qev_[0], 0);
         if (v_.batch_rec_) {
             {
@@ -203,8 +214,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             if (stq_q) {
                 if (!stq_proj(wq, "attn_q.weight", xm, v_.qfull_, N, NH * 2 * HD, cs)) return false;
             } else if (qhalf)
-                qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
-                               0, cs);
+                qproj_half_call(0, cs);
             else
                 dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
             adapt(l, {{Proj::Q, v_.qfull_, NH * 2 * HD}}, xm, N, kAdMain, cs);
@@ -220,8 +230,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
             {
                 PdlScope pg(false);
-                qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 1,
-                               0, v_.qs_[0]);
+                qproj_half_call(1, v_.qs_[0]);
             }
             cudaEventRecord(v_.qev_[1], v_.qs_[0]);
         }
@@ -361,10 +370,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             // A rotated cache's merge output is H·o: the merge un-turns each head and gates it, so it can gate and
             // write the q8_1 rows in the same pass as the unrotated pools do.
             gated_merge = !st.kv_hybrid;
+            chunk_attn = true;
             attn_q8 = gated_merge;
             qsa_dec_attn_seg(v_.qcur_, seg_tab, qsa_kv_mode_code(st), v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n,
                              cs, gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
-                             gated_merge ? v_.xq_ : nullptr, st.kv_rot);
+                             gated_merge ? v_.xq_ : nullptr, st.kv_rot, qhalf ? (void*) v_.qev_[1] : nullptr);
         }
     } else {
     if (!qsaf_wide) {   // else on the selection's branch

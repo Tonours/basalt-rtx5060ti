@@ -107,7 +107,7 @@ void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                       const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
-                      bool rotate_out = false);
+                      bool rotate_out = false, void* merge_after = nullptr);
 
 /// qsa_decode_attn_batch over rows of different sequences for K8V5 pools (bit-identical to solo K8V5).
 void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_t* ids, const int32_t* steps,
