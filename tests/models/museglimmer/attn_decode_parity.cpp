@@ -520,8 +520,12 @@ int main(int argc, char** argv) {
             bench_decode(lbl, kt, 0, 16384, 1);
             std::snprintf(lbl, sizeof lbl, "%s GLB 64K r=1 (RG=1)", kn);
             bench_decode(lbl, kt, 0, 65536, 1);
-            std::snprintf(lbl, sizeof lbl, "%s GLB 64K r=16 (RG=8)", kn);
+            std::snprintf(lbl, sizeof lbl, "%s GLB 64K r=16 (RG=16)", kn);
             bench_decode(lbl, kt, 0, 65536, 16);
+            std::snprintf(lbl, sizeof lbl, "%s GLB 128K r=16 (RG=16)", kn);
+            bench_decode(lbl, kt, 0, 131072, 16);
+            std::snprintf(lbl, sizeof lbl, "%s GLB 128K r=32 (RG=16)", kn);
+            bench_decode(lbl, kt, 0, 131072, 32);
         }
         return 0;
     }
@@ -540,9 +544,39 @@ int main(int argc, char** argv) {
         }
         {
             CaseSpec c{"", kt, 0, 5000, 0, {16}, {}, false, 0, {}, true};
-            std::string nm = std::string("chain GLB 16r (5K, RG=8) ") + kn;
+            std::string nm = std::string("chain GLB 16r (5K, RG=16) ") + kn;
             c.name = nm.c_str();
             for (int r = 0; r < 16; ++r) c.pos.push_back(4980 + r);
+            run_case(c, seed++);
+        }
+        {
+            CaseSpec c{"", kt, 0, 5000, 0, {32}, {}, false, 0, {}, true};
+            std::string nm = std::string("chain GLB 32r (5K, RG=16) ") + kn;
+            c.name = nm.c_str();
+            for (int r = 0; r < 32; ++r) c.pos.push_back(4960 + r);
+            run_case(c, seed++);
+        }
+        {
+            CaseSpec c{"", kt, 0, 5000, 0, {16, 6}, {}, false, 0, {}, true};
+            std::string nm = std::string("batch 2-seg 16+6 partial (5K, RG=16) ") + kn;
+            c.name = nm.c_str();
+            for (int r = 0; r < 16; ++r) c.pos.push_back(4920 + r);
+            for (int r = 0; r < 6; ++r) c.pos.push_back(3100 + r);
+            run_case(c, seed++);
+        }
+        if (window_layers) {
+            CaseSpec c{"", kt, 2048, 4128, 0, {32}, {}, false, 0, {}, true};
+            std::string nm = std::string("chain SWA 32r (RG=16) ") + kn;
+            c.name = nm.c_str();
+            for (int r = 0; r < 32; ++r) c.pos.push_back(3000 + r);
+            run_case(c, seed++);
+        }
+        if (window_layers) {
+            CaseSpec c{"", kt, 2048, 4128, 0, {16, 16}, {}, false, 0, {}, true};
+            std::string nm = std::string("batch 2-seg 16+16 SWA (RG=16) ") + kn;
+            c.name = nm.c_str();
+            for (int r = 0; r < 16; ++r) c.pos.push_back(4115 + r);
+            for (int r = 0; r < 16; ++r) c.pos.push_back(2500 + r);
             run_case(c, seed++);
         }
         {

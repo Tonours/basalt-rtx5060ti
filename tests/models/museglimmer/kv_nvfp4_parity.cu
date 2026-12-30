@@ -455,6 +455,197 @@ void prompt_coded(int64_t pos0, int rows, const std::vector<int>& cuts) {
         cudaFree(t);
 }
 
+// Quantize one 32-element block to MXFP8 (UE8M0 scale + E4M3 codes), matching attn_prompt_fp8_swa.cu.
+void quant_mxfp8_block32(const float* src, float* dst) {
+    float amax = 0.f;
+    for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(src[i]));
+    if (amax == 0.f) {
+        for (int i = 0; i < 32; ++i) dst[i] = 0.f;
+        return;
+    }
+    const float ratio = amax * (1.0f / 448.0f);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &ratio, 4);
+    int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+    e = std::max(-127, std::min(126, e));
+    const uint32_t sb = (uint32_t) (e + 127);
+    const uint32_t inv_bits = sb == 0u ? 0x7F000000u : ((254u - sb) << 23);
+    float inv = 0.f, sc = 0.f;
+    std::memcpy(&inv, &inv_bits, 4);
+    const uint32_t sc_bits = sb == 0u ? 0x00400000u : (sb << 23);
+    std::memcpy(&sc, &sc_bits, 4);
+    for (int i = 0; i < 32; ++i) {
+        const __nv_fp8_storage_t c = __nv_cvt_float_to_fp8(src[i] * inv, __NV_SATFINITE, __NV_E4M3);
+        dst[i] = (float) (e4m3((uint8_t) c) * (double) sc);
+    }
+}
+
+// Local SWA prompt attention on MXFP8 E4M3 m16n8k32 (AttnPrompt::coded with KvType::F16 and window > 0):
+// verifies accuracy against double-precision E4M3 reference (exact Q/K/V quantization) and FP16 reference,
+// bit-identical results across arbitrary chunk cuts (including ring wrap and non-multiple-of-64 ring capacity),
+// strided vs packed rings, BF16 vs FP32 inputs, and fused STQ next-input epilogue.
+void prompt_coded_swa_fp8(int window, int64_t cap, int64_t pos0, int rows, const std::vector<int>& cuts) {
+    const int64_t keys = pos0 + rows, cb = mg::kv_cell_bytes(mg::KvType::F16, KV, HD), stride = cb * 19;
+    std::mt19937 g(811 + (unsigned) pos0 + (unsigned) window);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint8_t> k16((size_t) (cap * stride), 0xA5), v16(k16.size(), 0x5A);
+    const int64_t k_first = std::max<int64_t>(0, pos0 - window + 1);
+    // Fill prefix cells [k_first .. pos0) with normed-scale FP16 keys and uneven-scale FP16 values.
+    for (int64_t p = k_first; p < pos0; ++p) {
+        auto* kc = reinterpret_cast<__half*>(&k16[(size_t) ((p % cap) * stride)]);
+        auto* vc = reinterpret_cast<__half*>(&v16[(size_t) ((p % cap) * stride)]);
+        for (int i = 0; i < KV * HD; ++i) {
+            kc[i] = __float2half_rn(nd(g));
+            vc[i] = __float2half_rn(nd(g) * (i % 48 >= 16 ? 1.f : 0.05f));
+        }
+    }
+    std::vector<float> q((size_t) rows * H * HD), k((size_t) rows * KV * HD), v(k.size()), gate(q.size());
+    for (std::vector<float>* t : {&q, &k, &v, &gate})
+        for (float& y : *t) y = nd(g);
+    std::vector<int32_t> pos(rows);
+    for (int r = 0; r < rows; ++r) pos[r] = (int32_t) (pos0 + r);
+    float *dq = up(q), *dk = up(k), *dv = up(v), *dg = up(gate), *q32 = nullptr, *out = nullptr, *out_fp16 = nullptr;
+    int32_t* dp = up(pos);
+    uint8_t *dk_ring = up(k16), *cv = up(v16);
+    for (float** t : {&q32, &out, &out_fp16}) ck(cudaMalloc(t, q.size() * 4));
+    std::vector<float> lo(mg::rope_lo_floats(HD)), hi(mg::rope_hi_floats(HD, keys));
+    mg::rope_tables(HD, HD / 2, 5e5, keys, lo.data(), hi.data());
+    float *dlo = up(lo), *dhi = up(hi);
+    mg::Prep p;
+    p.q = dq, p.k = dk, p.v = dv, p.ldq = H * HD, p.ldk = p.ldv = KV * HD, p.pos = dp, p.rope = {dlo, dhi};
+    p.q_scale = 3.87f / std::sqrt((float) HD);
+    p.sh.n_head = H, p.sh.n_kv = KV, p.sh.rot = HD / 2, p.sh.window = window, p.kv_type = mg::KvType::F16;
+    p.kv.c[0].k = dk_ring, p.kv.c[0].v = cv, p.kv.c[0].cap = cap, p.kv.c[0].cs = p.kv.c[0].vcs = stride;
+    p.q_out = q32;
+    mg::attn_prep(p, rows, nullptr);
+    ck(cudaDeviceSynchronize());
+    k16 = down(dk_ring, k16.size()), v16 = down(cv, v16.size());
+    std::vector<uint8_t> kp((size_t) (cap * cb)), vp(kp.size());
+    for (int64_t c = 0; c < cap; ++c) {
+        std::copy_n(&k16[(size_t) (c * stride)], cb, &kp[(size_t) (c * cb)]);
+        std::copy_n(&v16[(size_t) (c * stride)], cb, &vp[(size_t) (c * cb)]);
+    }
+
+    mg::AttnPrompt a;
+    a.q = dq, a.ld_q = p.ldq, a.q_scale = p.q_scale, a.rope = p.rope, a.eps = p.eps;
+    a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = out_fp16, a.sh = p.sh, a.kv_type = p.kv_type, a.kv = p.kv.c[0];
+    mg::attn_prompt(a, rows, nullptr);
+    const std::vector<float> fp16_ref = down(out_fp16, q.size());
+
+    a.out = out, a.coded = true;
+    a.stage_bytes = mg::prompt_swa_fp8_bytes((int64_t) window + rows, HD);
+    ck(cudaMalloc(&a.stage_k, a.stage_bytes)), ck(cudaMalloc(&a.stage_v, a.stage_bytes));
+    const auto run = [&](const mg::AttnPrompt& at, int from, int n) {
+        mg::AttnPrompt b = at;
+        const size_t row = (size_t) from * H * HD;
+        b.q += row, b.gate += row, b.out += row, b.pos0 += from;
+        mg::attn_prompt(b, n, nullptr);
+    };
+    run(a, 0, rows);
+    const std::vector<float> whole = down(out, q.size());
+    const std::vector<float> q_ref = down(q32, q.size());
+
+    // Double reference over the exact MXFP8-quantized Q/K and unit-scale E4M3 V values.
+    const int64_t n_act = keys - k_first;
+    std::vector<float> k_mx((size_t) n_act * KV * HD), v_e4((size_t) n_act * KV * HD);
+    for (int64_t pos_k = k_first; pos_k < keys; ++pos_k) {
+        const auto* kc = reinterpret_cast<const __half*>(&k16[(size_t) ((pos_k % cap) * stride)]);
+        const auto* vc = reinterpret_cast<const __half*>(&v16[(size_t) ((pos_k % cap) * stride)]);
+        for (int kh = 0; kh < KV; ++kh) {
+            float kf[HD];
+            for (int i = 0; i < HD; ++i) kf[i] = __half2float(kc[kh * HD + i]);
+            for (int b = 0; b < HD; b += 32)
+                quant_mxfp8_block32(kf + b, &k_mx[(size_t) (((pos_k - k_first) * KV + kh) * HD + b)]);
+            for (int i = 0; i < HD; ++i) {
+                const __nv_fp8_storage_t c = __nv_cvt_float_to_fp8(__half2float(vc[kh * HD + i]), __NV_SATFINITE, __NV_E4M3);
+                v_e4[(size_t) (((pos_k - k_first) * KV + kh) * HD + i)] = (float) e4m3((uint8_t) c);
+            }
+        }
+    }
+    double e2_e4 = 0, r2_e4 = 0, max_e4 = 0;
+    std::vector<double> scores;
+    for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
+        const int64_t pr = pos0 + r, lo_k = std::max<int64_t>(0, pr - window + 1);
+        for (int h = 0; h < H; ++h) {
+            const int kh = h / G;
+            float q_mx[HD];
+            for (int b = 0; b < HD; b += 32) quant_mxfp8_block32(&q_ref[((size_t) r * H + h) * HD + b], q_mx + b);
+            scores.assign((size_t) (pr - lo_k + 1), 0.0);
+            double mx = -1e300;
+            for (int64_t j = lo_k; j <= pr; ++j) {
+                double d = 0;
+                const float* kr = &k_mx[(size_t) (((j - k_first) * KV + kh) * HD)];
+                for (int i = 0; i < HD; ++i) d += (double) q_mx[i] * (double) kr[i];
+                scores[(size_t) (j - lo_k)] = d;
+                mx = std::max(mx, d);
+            }
+            double lsum = 0;
+            for (double& s : scores) lsum += (s = std::exp(s - mx));
+            for (int i = 0; i < HD; ++i) {
+                double o = 0;
+                for (int64_t j = lo_k; j <= pr; ++j)
+                    o += scores[(size_t) (j - lo_k)] * (double) v_e4[(size_t) (((j - k_first) * KV + kh) * HD + i)];
+                const size_t at = ((size_t) r * H + h) * HD + i;
+                o = o / lsum / (1.0 + std::exp(-(double) gate[at]));
+                const double e = std::fabs(o - whole[at]);
+                max_e4 = std::max(max_e4, e), e2_e4 += e * e, r2_e4 += o * o;
+            }
+        }
+        if (r == rows - 1) break;
+    }
+    const double rel_e4 = std::sqrt(e2_e4 / std::max(r2_e4, 1e-300));
+    double e2_f16 = 0, r2_f16 = 0;
+    bool all_finite = true;
+    for (size_t i = 0; i < whole.size(); ++i) {
+        if (!std::isfinite(whole[i])) all_finite = false;
+        const double e = (double) whole[i] - (double) fp16_ref[i];
+        e2_f16 += e * e, r2_f16 += (double) fp16_ref[i] * (double) fp16_ref[i];
+    }
+    const double rel_f16 = std::sqrt(e2_f16 / std::max(r2_f16, 1e-300));
+    std::printf("  prompt SWA FP8 W=%d cap=%lld pos0=%lld rows=%d: vs E4M3-ref rel=%.3g max=%.3g | vs FP16 rel=%.3g\n",
+                window, (long long) cap, (long long) pos0, rows, rel_e4, max_e4, rel_f16);
+    char what[160];
+    std::snprintf(what, sizeof what, "prompt SWA FP8 vs E4M3 double ref & finite: W=%d pos0=%lld rows=%d", window, (long long) pos0, rows);
+    check(all_finite && rel_e4 < 2.5e-2 && max_e4 < 0.15 && rel_f16 < 0.15, what);
+
+    const auto same = [&] {
+        const std::vector<float> now = down(out, q.size());
+        return std::memcmp(now.data(), whole.data(), whole.size() * sizeof(float)) == 0;
+    };
+    bool cut_ok = true;
+    for (const int cut : cuts) {
+        ck(cudaMemset(out, 0, q.size() * 4));
+        run(a, 0, cut), run(a, cut, rows - cut);
+        cut_ok &= same();
+    }
+    std::snprintf(what, sizeof what, "prompt SWA FP8: bit-identical across chunk cuts (pos0=%lld rows=%d)", (long long) pos0, rows);
+    check(cut_ok, what);
+
+    uint8_t *pk = up(kp), *pv = up(vp);
+    a.kv.k = pk, a.kv.v = pv, a.kv.cs = a.kv.vcs = 0;
+    ck(cudaMemset(out, 0, q.size() * 4));
+    run(a, 0, rows);
+    check(same(), "prompt SWA FP8: bit-identical over packed vs strided ring");
+
+    const auto qb = to_bf16(q), gb = to_bf16(gate);
+    const auto attend = [&](const void* x, const void* y, bool bf16) {
+        const size_t bytes = q.size() * (bf16 ? 2 : 4);
+        ck(cudaMemcpy(dq, x, bytes, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(dg, y, bytes, cudaMemcpyHostToDevice));
+        a.bf16 = bf16;
+        mg::attn_prompt(a, rows, nullptr);
+        return down(out, q.size());
+    };
+    const auto b_out = attend(qb.data(), gb.data(), true);
+    const auto f_out = attend(q.data(), gate.data(), false);
+    check(b_out == f_out, "prompt SWA FP8: BF16 queries and gates match FP32 bits");
+    check(next_input_holds(a, rows, f_out), "prompt SWA FP8: fused STQ next-input epilogue");
+
+    for (void* t : {(void*) dq, (void*) dk, (void*) dv, (void*) dg, (void*) q32, (void*) out, (void*) out_fp16,
+                    (void*) dp, (void*) dk_ring, (void*) cv, (void*) dlo, (void*) dhi, a.stage_k, a.stage_v, (void*) pk, (void*) pv})
+        cudaFree(t);
+}
+
 // ---- prompt attention matches inline conversion bit for bit, including short prompts and strided caches
 enum class Stage { Expanded, Inline, HostRaw, HostStrided };
 void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t cap, int64_t pos0, int64_t rows,
@@ -678,6 +869,11 @@ int main(int argc, char** argv) {
     prompt_coded(37, 5, {1, 3});
     prompt_coded(2048, 300, {27, 64, 150});
     prompt_coded(4001, 777, {1, 95, 640, 776});
+    prompt_coded_swa_fp8(2048, 4128, 0, 200, {1, 31, 63, 64, 65, 199});
+    prompt_coded_swa_fp8(2048, 4128, 37, 5, {1, 3});
+    prompt_coded_swa_fp8(2048, 4128, 3000, 300, {27, 64, 150});
+    prompt_coded_swa_fp8(2048, 4128, 4093, 99, {1, 35, 64, 98});
+    prompt_coded_swa_fp8(1024, 3456, 3400, 128, {17, 56, 64, 127});
     struct Case { mg::KvType kt; const char* label; };
     for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
         prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided", Stage::Expanded);

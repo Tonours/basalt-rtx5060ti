@@ -16,8 +16,9 @@
 
 namespace basalt::models::museglimmer {
 
-/// attn_prompt of AttnPrompt::coded (attn_prompt_fp4.cu).
+/// attn_prompt of AttnPrompt::coded (attn_prompt_fp4.cu, attn_prompt_fp8_swa.cu).
 void attn_prompt_fp4(const AttnPrompt& p, int rows, cudaStream_t st);
+void attn_prompt_fp8_swa(const AttnPrompt& p, int rows, cudaStream_t st);
 
 __device__ __forceinline__ void bar_init(uint64_t* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(smem_u32(b)), "r"(n));

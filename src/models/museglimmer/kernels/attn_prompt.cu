@@ -595,8 +595,10 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     PromptArgs a{};
     a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.bf16 = p.bf16, a.sh = p.sh, a.kv = p.kv;
     a.out = p.out, a.next = p.next;
-    if (p.coded) attn_prompt_fp4(p, rows, st);
-    else if (p.kv_type == KvType::F16) attend<(int) KvType::F16>(p, a, rows, G, st);
+    if (p.coded) {
+        if (p.sh.window > 0 && p.kv_type == KvType::F16) attn_prompt_fp8_swa(p, rows, st);
+        else attn_prompt_fp4(p, rows, st);
+    } else if (p.kv_type == KvType::F16) attend<(int) KvType::F16>(p, a, rows, G, st);
     else if (p.kv_type == KvType::I8) attend<(int) KvType::I8>(p, a, rows, G, st);
     else if (p.kv_type == KvType::N4) attend<(int) KvType::N4>(p, a, rows, G, st);
     else attend<(int) KvType::F8>(p, a, rows, G, st);
