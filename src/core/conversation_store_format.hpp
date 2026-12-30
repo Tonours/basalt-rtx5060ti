@@ -191,7 +191,7 @@ std::vector<Section> table_of(const Srcs& srcs);
 
 // the block hashes of `srcs` (numbered): read in place where the source is contiguous, else copied to `stage`; false
 // when a copy failed
-bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes);
+bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes, bool parallel = true);
 
 // the temporary file a write of `path` goes through, in the same directory
 std::string temp_path(const std::string& path);
@@ -201,9 +201,12 @@ bool place(const std::string& tmp, const std::string& path, std::string& error);
 
 // Writes `srcs` (numbered) under `h` (kind, identity, keys and counts set) to the temporary file `tmp`, which the
 // caller puts in place.  `hashes`: the block hashes when known, else computed on the way.  The file's size in
-// `file_bytes`.
+// `file_bytes`.  When `sync` is false and `keep_fd` is non-null, leaves the written fd open in `*keep_fd` for
+// batched durability syncing before rename.  When `out_header` / `out_table` are non-null, returns the finalized
+// header and section table so the caller need not re-open and re-read the file it just wrote.
 bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<uint64_t>* known, Aligned& stage,
-                     uint64_t& file_bytes, std::string& error);
+                     uint64_t& file_bytes, std::string& error, bool sync = true, int* keep_fd = nullptr,
+                     Header* out_header = nullptr, std::vector<Section>* out_table = nullptr);
 
 // an open file of a read: its descriptor and block hashes
 struct Source {
@@ -324,9 +327,11 @@ private:
 struct ConversationStore::Job {
     SavedConversation image;                  ///< what put() queued (empty for a write())
     std::string name;
-    uint64_t key = 0, bytes = 0;
+    uint64_t key = 0, bytes = 0, file_bytes = 0;
     std::vector<std::string> held;            ///< part files it refers to, counted while it is written
     std::vector<uint64_t> blocks, check_keys;
+    Header head{};
+    std::vector<Section> table;
 };
 
 struct ConversationStore::Entry {

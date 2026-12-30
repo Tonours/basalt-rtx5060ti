@@ -329,22 +329,14 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     } end{*this, job, staged};
     uint64_t wrote = 0, whole = 0, file_bytes = 0;
     std::string why;
-    Header head{};
-    std::vector<Section> table;
     bool ok = write_now(job, img, wrote, whole, why, &staged, false, progress);
-    if (ok) {
-        ReadFd rf(staged);
-        std::vector<uint64_t> hashes;
-        ok = rf.fd >= 0 && basalt::platform::file_size(staged, file_bytes) &&
-             read_index(rf.fd, file_bytes, head, table, hashes, why);
-        if (!ok && why.empty()) why = "cannot read " + staged;
-    }
     // its entry before the file takes its name: from there to the index taking it, nothing allocates
     std::unique_ptr<Entry> fresh;
     if (ok) {
+        file_bytes = job.file_bytes;
         fresh = entry_of(img, file_bytes);
-        fresh->head = head;
-        fresh->table = std::move(table);
+        fresh->head = job.head;
+        fresh->table = std::move(job.table);
         fresh->blocks = std::move(job.blocks);
         fresh->check_keys = std::move(job.check_keys);
     }
@@ -466,39 +458,19 @@ void ConversationStore::writer() {
             ++stats_.dropped;
         } else {
             // the index switches to the file: header and table as written
-            bool indexed = false;
-            try {
-                std::string why2;
-                ReadFd rf(dir_ + "/" + job->name);
-                uint64_t file_bytes = 0;
-                std::vector<uint64_t> hashes;
-                if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
-                    read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
-                    mine->bytes = file_bytes;
-                    mine->blocks = std::move(job->blocks);
-                    mine->check_keys = std::move(job->check_keys);
-                    mine->refs = std::move(job->held);
-                    mine->job.reset();
-                    ++stats_.written;
-                    over_said_ = false;
-                    queue_said_ = false;
-                    stats_.whole_bytes += whole;
-                    indexed = true;
-                }
-            } catch (const std::bad_alloc&) {
-                indexed = false;
-            }
-            if (indexed) {
-                published_id = mine->id;
-                drop_previous_locked(*mine, true);   // the replacement landed: the previous copy goes now
-            }
-            if (!indexed) {
-                for (size_t i = 0; i < entries_.size(); ++i)
-                    if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
-                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
-                release_locked(job->held);
-                ++stats_.dropped;
-            }
+            mine->head = job->head;
+            mine->table = std::move(job->table);
+            mine->bytes = job->file_bytes;
+            mine->blocks = std::move(job->blocks);
+            mine->check_keys = std::move(job->check_keys);
+            mine->refs = std::move(job->held);
+            mine->job.reset();
+            ++stats_.written;
+            over_said_ = false;
+            queue_said_ = false;
+            stats_.whole_bytes += whole;
+            published_id = mine->id;
+            drop_previous_locked(*mine, true);   // the replacement landed: the previous copy goes now
         }
         lk.unlock();
         DirLock dl(*this);   // before mu_ again: the clean-up below runs under the directory's lock
@@ -625,64 +597,32 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         writer_lock_ = std::move(taken);
         refresh_locked();
     }
-    // A part file (block or state): named by its prefix and bytes; written unless it is there already.
-    auto part = [&](char kind, Srcs& srcs, Header h, uint64_t& key) -> bool {
-        number_blocks(srcs);
+    // Part files (K/V blocks and checkpoint states): named by prefix and content hashes, written in parallel
+    // (when reading from immutable host memory in background mode) with batched durability syncing before rename.
+    // Every referenced part is synced and renamed into place before the root conversation file is written,
+    // preserving atomic crash consistency.
+    struct PartSpec {
+        char kind = 0;
+        size_t result_idx = 0;
+        Srcs srcs;
+        Header h{};
         std::vector<uint64_t> hashes;
-        if (!hash_srcs(srcs, stage, hashes)) {
-            error = "cannot read the state to write";
-            return false;
-        }
-        key = content_key(table_of(srcs), hashes, h.prefix_key);
-        const std::string name = part_name(identity_, kind, key);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = parts_.find(name);
-            job.held.push_back(name);
-            if (it != parts_.end()) {   // there (or being written by this job): one more reference
-                ++it->second.refs;
-                whole += it->second.bytes;
-                return true;
-            }
-            PartFile& p = parts_[name];
-            p.refs = 1;
-            p.mtime = basalt::platform::file_time_now();
-        }
-        h.identity = identity_;
-        h.key = key;
-        std::copy(img.geometry.begin(), img.geometry.end(), h.geometry);
-        h.layer_lo = img.layer_lo;
-        h.layer_hi = img.layer_hi;
+        uint64_t key = 0;
+        std::string name, path, tmp;
         uint64_t file_bytes = 0;
-        const std::string path = dir_ + "/" + name, tmp = temp_path(path);
-        auto unnamed = [&] {   // not written: the name goes, or a later write takes the file for there
-            std::lock_guard<std::mutex> lk(mu_);
-            parts_.erase(name);
-            job.held.pop_back();
-        };
+        int fd = -1;
         bool placed = false;
-        try {
-            placed = write_container(tmp, h, srcs, &hashes, stage, file_bytes, error) && place(tmp, path, error);
-        } catch (const std::bad_alloc&) {
-            unnamed();
-            throw;
-        }
-        if (!placed) {
-            unnamed();
-            return false;
-        }
-        wrote += file_bytes;
-        whole += file_bytes;
-        std::lock_guard<std::mutex> lk(mu_);
-        parts_[name].bytes = file_bytes;
-        return true;
     };
-    // the K/V blocks below the tail
-    job.blocks.clear();
+    std::vector<PartSpec> specs;
+    specs.reserve((size_t) nb + img.checkpoints.size());
+    job.blocks.assign((size_t) nb, 0);
+    job.check_keys.assign(img.checkpoints.size(), 0);
     const uint64_t prefix_seed = adapter_seed(img.adapter);
     Xxh64Stream prefix_stream(prefix_seed);
     for (int64_t b = 0; b < nb; ++b) {
-        Srcs srcs;
+        PartSpec sp;
+        sp.kind = 'b';
+        sp.result_idx = (size_t) b;
         const int64_t c0 = b * kBlockCells;
         prefix_stream.update(ids.data() + c0, (size_t) kBlockCells * sizeof(int32_t));
         for (size_t i = 0; i < img.kv.size(); ++i) {
@@ -691,42 +631,304 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
                 const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
                 const uint64_t base = unit * (uint64_t) (k < 4 ? c0 : c0 / ib);
                 const uint64_t n = unit * (uint64_t) (k < 4 ? kBlockCells : kBlockCells / ib);
-                add(srcs, kK + k, (uint32_t) i, n, kv.parts[(size_t) k], base);
+                add(sp.srcs, kK + k, (uint32_t) i, n, kv.parts[(size_t) k], base);
             }
         }
-        Header h;
-        std::memset(&h, 0, sizeof h);
-        h.file_kind = kBlockFile;
-        h.prefix_key = key_from_ids_hash(prefix_stream.digest(), (size_t) (c0 + kBlockCells), imgs);
-        h.n_kv = (int64_t) img.kv.size();
-        h.block_cells = kBlockCells;
-        h.position = b;
-        uint64_t key = 0;
-        if (!part('b', srcs, h, key)) return false;
-        job.blocks.push_back(key);
+        std::memset(&sp.h, 0, sizeof sp.h);
+        sp.h.file_kind = kBlockFile;
+        sp.h.prefix_key = key_from_ids_hash(prefix_stream.digest(), (size_t) (c0 + kBlockCells), imgs);
+        sp.h.n_kv = (int64_t) img.kv.size();
+        sp.h.block_cells = kBlockCells;
+        sp.h.position = b;
+        specs.push_back(std::move(sp));
     }
-    // the checkpoints' states
-    job.check_keys.clear();
     Xxh64Stream ck_stream(prefix_seed);
     size_t ck_hashed = 0;
-    for (const ConversationCheckpoint* c : img.checkpoints) {
-        Srcs srcs;
-        add_state(srcs, state_bytes(*c), 0);
-        Header h;
-        std::memset(&h, 0, sizeof h);
-        h.file_kind = kStateFile;
+    for (size_t j = 0; j < img.checkpoints.size(); ++j) {
+        const ConversationCheckpoint* c = img.checkpoints[j];
+        PartSpec sp;
+        sp.kind = 's';
+        sp.result_idx = j;
+        add_state(sp.srcs, state_bytes(*c), 0);
+        std::memset(&sp.h, 0, sizeof sp.h);
+        sp.h.file_kind = kStateFile;
         if (c->ids.size() >= ck_hashed) {
             ck_stream.update(ids.data() + ck_hashed, (c->ids.size() - ck_hashed) * sizeof(int32_t));
             ck_hashed = c->ids.size();
-            h.prefix_key = key_from_ids_hash(ck_stream.digest(), ck_hashed, imgs);
+            sp.h.prefix_key = key_from_ids_hash(ck_stream.digest(), ck_hashed, imgs);
         } else {
-            h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.adapter);
+            sp.h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.adapter);
         }
-        h.n_ids = 0;
-        h.position = (int64_t) c->ids.size();
-        uint64_t key = 0;
-        if (!part('s', srcs, h, key)) return false;
-        job.check_keys.push_back(key);
+        sp.h.n_ids = 0;
+        sp.h.position = (int64_t) c->ids.size();
+        specs.push_back(std::move(sp));
+    }
+    std::vector<PartSpec*> to_write;
+    std::vector<std::string> in_job_dups;
+    struct PartsGuard {
+        ConversationStore& st;
+        std::vector<PartSpec*>& list;
+        ~PartsGuard() {
+            for (PartSpec* sp : list) {
+                if (sp->fd >= 0) {
+                    basalt::platform::close_fd(sp->fd);
+                    sp->fd = -1;
+                }
+            }
+            bool any_unplaced = false;
+            for (PartSpec* sp : list) {
+                if (!sp->placed) {
+                    any_unplaced = true;
+                    try { basalt::platform::remove_file(sp->tmp); } catch (const std::bad_alloc&) {}
+                }
+            }
+            if (any_unplaced) {
+                std::lock_guard<std::mutex> lk(st.mu_);
+                for (PartSpec* sp : list)
+                    if (!sp->placed) st.parts_.erase(sp->name);
+            }
+        }
+    } parts_guard{*this, to_write};
+    constexpr size_t kMaxOpenParts = 64;
+    constexpr size_t kPartWorkers = 4;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t max_threads = hw > 1u ? std::min<size_t>(hw, kPartWorkers) : 1;
+    std::vector<std::unique_ptr<Aligned>> extra_stages;
+    if (background && specs.size() > 1 && max_threads > 1) {
+        const size_t want = std::min(max_threads, specs.size());
+        extra_stages.reserve(want - 1);
+        for (size_t t = 1; t < want; ++t) {
+            auto buf = std::make_unique<Aligned>(kStage);
+            if (!buf->p) break;
+            extra_stages.push_back(std::move(buf));
+        }
+    }
+    if (background && specs.size() > 1 && !extra_stages.empty()) {
+        const size_t active_threads = 1 + extra_stages.size();
+        std::atomic<size_t> next{0};
+        std::atomic<bool> failed{false}, oom{false};
+        auto hash_work = [&](Aligned& buf) {
+            try {
+                for (;;) {
+                    if (failed.load(std::memory_order_relaxed)) break;
+                    const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= specs.size()) break;
+                    PartSpec& sp = specs[i];
+                    number_blocks(sp.srcs);
+                    if (!hash_srcs(sp.srcs, buf, sp.hashes, /*parallel=*/false)) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    sp.key = content_key(table_of(sp.srcs), sp.hashes, sp.h.prefix_key);
+                }
+            } catch (const std::bad_alloc&) {
+                oom.store(true, std::memory_order_relaxed);
+                failed.store(true, std::memory_order_relaxed);
+            }
+        };
+        {
+            struct Pool {
+                std::vector<std::thread> threads;
+                ~Pool() {
+                    for (std::thread& t : threads)
+                        if (t.joinable()) t.join();
+                }
+            } pool;
+            try {
+                pool.threads.reserve(active_threads - 1);
+                for (size_t t = 1; t < active_threads; ++t)
+                    pool.threads.emplace_back(hash_work, std::ref(*extra_stages[t - 1]));
+            } catch (const std::system_error&) {
+            } catch (const std::bad_alloc&) {
+            }
+            hash_work(stage);
+        }
+        if (oom.load(std::memory_order_relaxed)) throw std::bad_alloc();
+        if (failed.load(std::memory_order_relaxed)) {
+            error = "cannot read the state to write";
+            return false;
+        }
+    } else {
+        for (PartSpec& sp : specs) {
+            number_blocks(sp.srcs);
+            if (!hash_srcs(sp.srcs, stage, sp.hashes)) {
+                error = "cannot read the state to write";
+                return false;
+            }
+            sp.key = content_key(table_of(sp.srcs), sp.hashes, sp.h.prefix_key);
+        }
+    }
+    for (PartSpec& sp : specs) {
+        (sp.kind == 'b' ? job.blocks : job.check_keys)[sp.result_idx] = sp.key;
+        sp.name = part_name(identity_, sp.kind, sp.key);
+        bool is_new = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = parts_.find(sp.name);
+            job.held.push_back(sp.name);
+            if (it != parts_.end()) {
+                ++it->second.refs;
+                if (it->second.bytes > 0) whole += it->second.bytes;
+                else in_job_dups.push_back(sp.name);
+            } else {
+                PartFile& p = parts_[sp.name];
+                p.refs = 1;
+                p.mtime = basalt::platform::file_time_now();
+                is_new = true;
+            }
+        }
+        if (is_new) {
+            sp.h.identity = identity_;
+            sp.h.key = sp.key;
+            std::copy(img.geometry.begin(), img.geometry.end(), sp.h.geometry);
+            sp.h.layer_lo = img.layer_lo;
+            sp.h.layer_hi = img.layer_hi;
+            sp.path = dir_ + "/" + sp.name;
+            sp.tmp = temp_path(sp.path);
+            to_write.push_back(&sp);
+        }
+    }
+    // Process new part files in bounded batches so open file descriptors stay well below OS limits while
+    // overlapping writes (up to 4 workers in background mode) and coalescing fdatasync calls before rename.
+    for (size_t off = 0; off < to_write.size(); off += kMaxOpenParts) {
+        const size_t count = std::min(kMaxOpenParts, to_write.size() - off);
+        // 1) Write payload + metadata to .tmp files without per-file fdatasync yet.
+        if (background && count > 1 && !extra_stages.empty()) {
+            const size_t active_threads = std::min(1 + extra_stages.size(), count);
+            std::atomic<size_t> next{0};
+            std::atomic<bool> failed{false}, oom{false};
+            std::mutex err_mu;
+            std::string first_err;
+            auto work = [&](Aligned& buf) {
+                try {
+                    for (;;) {
+                        if (failed.load(std::memory_order_relaxed)) break;
+                        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= count) break;
+                        PartSpec* sp = to_write[off + i];
+                        std::string local_err;
+                        if (!write_container(sp->tmp, sp->h, sp->srcs, &sp->hashes, buf, sp->file_bytes, local_err,
+                                             /*sync=*/false, &sp->fd)) {
+                            if (!failed.exchange(true)) {
+                                std::lock_guard<std::mutex> lk(err_mu);
+                                first_err = std::move(local_err);
+                            }
+                            break;
+                        }
+                    }
+                } catch (const std::bad_alloc&) {
+                    oom.store(true, std::memory_order_relaxed);
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            };
+            {
+                struct Pool {
+                    std::vector<std::thread> threads;
+                    ~Pool() {
+                        for (std::thread& t : threads)
+                            if (t.joinable()) t.join();
+                    }
+                } pool;
+                try {
+                    pool.threads.reserve(active_threads - 1);
+                    for (size_t t = 1; t < active_threads; ++t)
+                        pool.threads.emplace_back(work, std::ref(*extra_stages[t - 1]));
+                } catch (const std::system_error&) {
+                } catch (const std::bad_alloc&) {
+                }
+                work(stage);
+            }
+            if (oom.load(std::memory_order_relaxed)) throw std::bad_alloc();
+            if (failed.load(std::memory_order_relaxed)) {
+                error = std::move(first_err);
+                return false;
+            }
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                PartSpec* sp = to_write[off + i];
+                if (!write_container(sp->tmp, sp->h, sp->srcs, &sp->hashes, stage, sp->file_bytes, error,
+                                     /*sync=*/false, &sp->fd))
+                    return false;
+            }
+        }
+        // 2) Sync and close all part fds in this batch (in parallel when multiple parts were written).
+        if (count > 1 && max_threads > 1) {
+            const size_t n_threads = std::min(max_threads, count);
+            std::atomic<size_t> next{0};
+            std::atomic<bool> failed{false};
+            std::mutex err_mu;
+            std::string first_err;
+            auto sync_work = [&] {
+                for (;;) {
+                    const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= count) break;
+                    PartSpec* sp = to_write[off + i];
+                    const int fd = sp->fd;
+                    sp->fd = -1;
+                    bool ok_sync = false;
+                    if (fd >= 0) {
+                        ok_sync = !failed.load(std::memory_order_relaxed) && basalt::platform::sync_fd(fd);
+                        basalt::platform::close_fd(fd);
+                    }
+                    if (!ok_sync && !failed.exchange(true)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = "cannot write " + sp->tmp;
+                    }
+                }
+            };
+            {
+                struct Pool {
+                    std::vector<std::thread> threads;
+                    ~Pool() {
+                        for (std::thread& t : threads)
+                            if (t.joinable()) t.join();
+                    }
+                } pool;
+                try {
+                    pool.threads.reserve(n_threads - 1);
+                    for (size_t t = 1; t < n_threads; ++t) pool.threads.emplace_back(sync_work);
+                } catch (const std::system_error&) {
+                } catch (const std::bad_alloc&) {
+                }
+                sync_work();
+            }
+            if (failed.load(std::memory_order_relaxed)) {
+                error = std::move(first_err);
+                return false;
+            }
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                PartSpec* sp = to_write[off + i];
+                const int fd = sp->fd;
+                sp->fd = -1;
+                const bool ok_sync = fd >= 0 && basalt::platform::sync_fd(fd);
+                if (fd >= 0) basalt::platform::close_fd(fd);
+                if (!ok_sync) {
+                    error = "cannot write " + sp->tmp;
+                    return false;
+                }
+            }
+        }
+        // 3) Rename every durable part into place and record its final byte size.
+        for (size_t i = 0; i < count; ++i) {
+            PartSpec* sp = to_write[off + i];
+            if (!place(sp->tmp, sp->path, error)) return false;
+            sp->placed = true;
+            wrote += sp->file_bytes;
+            whole += sp->file_bytes;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t i = 0; i < count; ++i) {
+                PartSpec* sp = to_write[off + i];
+                parts_[sp->name].bytes = sp->file_bytes;
+            }
+        }
+    }
+    if (!in_job_dups.empty()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const std::string& dup : in_job_dups)
+            if (auto it = parts_.find(dup); it != parts_.end()) whole += it->second.bytes;
     }
     // the conversation file: tokens, pictures, the live state, the checkpoints, the K/V shapes and its tail
     Srcs srcs;
@@ -782,7 +984,9 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     h.n_blocks = nb;
     uint64_t conv_bytes = 0;
     const std::string path = dir_ + "/" + job.name, tmp = temp_path(path);
-    if (!write_container(tmp, h, srcs, nullptr, stage, conv_bytes, error)) return false;
+    if (!write_container(tmp, h, srcs, nullptr, stage, conv_bytes, error, /*sync=*/true, nullptr, &job.head, &job.table))
+        return false;
+    job.file_bytes = conv_bytes;
     if (staged) {
         *staged = tmp;
     } else {   // placed under the directory's lock: another process's removal sees it or does not run meanwhile

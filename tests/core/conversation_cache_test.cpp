@@ -304,6 +304,48 @@ int run_conversation_cache_test() {
         check(cache.segment_pool().bytes() == 0, "cache clear releases pooled segments");
     }
     {
+        // Tiered RAM cache recycling: make_room and drop_superseded recycle full 16 MiB segments
+        // within the budget while keeping take_freed() and prefault_bytes() accounting exact.
+        constexpr size_t segment = ConversationBuffer::segment_bytes;
+        auto full_img = [&](int32_t id, size_t n_segs, size_t tail_bytes = 0) {
+            auto parked = image({id});
+            parked.kv.emplace_back().k.resize_for_overwrite(n_segs * segment + tail_bytes);
+            return parked;
+        };
+        auto first = full_img(10, 1, 17);
+        uint8_t* orig_ptr = nullptr;
+        first.kv[0].k.visit(0, 1, [&](uint8_t* p, size_t, size_t) { orig_ptr = p; return true; });
+        const size_t first_bytes = first.bytes();
+        const size_t budget = first_bytes + segment / 2;
+        ConversationCache cache(budget, 4);
+        check(cache.put(std::move(first)), "tiered cache admits initial image");
+        check(cache.take_freed() == 0, "putting frees nothing");
+        // make_room evicts `first` and recycles its full 16 MiB segment for the incoming replacement.
+        check(cache.make_room(first_bytes, 0, 0, segment), "make_room succeeds with recycling");
+        check(cache.size() == 0 && cache.segment_pool().bytes() == segment && cache.prefault_bytes() == segment,
+              "tiered make_room moves full segment into segment_pool and counts it in prefault_bytes");
+        check(cache.bytes() + cache.prefault_bytes() <= budget, "tiered recycled pool stays within budget");
+        check(cache.take_freed() == first_bytes - segment,
+              "tiered take_freed excludes the recycled full segment and counts only un-recycled bytes");
+        ConversationBuffer reused;
+        reused.resize_for_overwrite(segment, &cache.segment_pool());
+        uint8_t* reused_ptr = nullptr;
+        reused.visit(0, 1, [&](uint8_t* p, size_t, size_t) { reused_ptr = p; return true; });
+        check(reused_ptr == orig_ptr && cache.segment_pool().bytes() == 0 && cache.prefault_bytes() == 0,
+              "replacement capture reuses the exact warm segment address without re-faulting");
+        // drop_superseded in tiered mode also recycles full segments.
+        auto sup = full_img(11, 1, 32);
+        sup.checkpoints.push_back(sup.live);
+        const size_t sup_bytes = sup.bytes();
+        check(cache.put(std::move(sup)), "tiered cache admits superseded candidate");
+        check(cache.drop_superseded({11}, {}, {}, 0, segment) == 1, "tiered drop_superseded drops old copy");
+        check(cache.segment_pool().bytes() == segment && cache.take_freed() == sup_bytes - segment,
+              "tiered drop_superseded recycles full segment with exact freed accounting");
+        cache.clear();
+        check(cache.segment_pool().bytes() == 0 && cache.prefault_bytes() == 0,
+              "tiered clear empties recycled pool");
+    }
+    {
         ConversationBuffer bytes;
         const size_t first = ConversationBuffer::segment_bytes + 17;
         const size_t peak = bytes.allocation_peak(first);
