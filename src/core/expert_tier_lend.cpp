@@ -520,10 +520,31 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
         return false;
     }
     if (lent_bytes_) {
+        settle();
+        if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
+        const uint64_t tail_bytes = lent_bytes_;
+        uint8_t* tail_ptr = cache_.device_slot(0) + (cache_.mapped_bytes() - tail_bytes);
         ++backing_epoch_;
         lent_bytes_ = 0;
         count_live();
-        if (restore_lent && !restore(false, defer_peer)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        if (restore_lent && s_.refill_beside_windows && !reads_.is_open() && base_cap_.empty() && ext_cap_.empty() &&
+            peers_.empty() && homes_.main == 0) {
+            if (const cudaError_t ce = cudaMemsetAsync(tail_ptr, 0, (size_t) tail_bytes, copy_stream_); ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier base reclaim zero: %s", cudaGetErrorString(ce));
+                tier_failed_ = true;
+                err = s_.name + ": failed to clear returned VRAM expert slots";
+                return false;
+            }
+            refill_ = recalled();
+            ext_loan_zero_pending_ = true;
+            if (!finish_bulk()) {
+                err = s_.name + ": failed to clear returned VRAM expert slots";
+                return false;
+            }
+        } else if (restore_lent && !restore(false, defer_peer)) {
+            err = s_.name + ": failed to restore the VRAM expert tier";
+            return false;
+        }
         return true;
     }
     if (ext_lent_bytes_) {
@@ -675,14 +696,17 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
 }
 
 void ExpertTier::refill(int n) {
-    if (!refill_ || tier_failed_ || ext_per_layer_ <= 0 || ext_lent_bytes_ > 0 || recall_.empty()) return;
+    if (!refill_ || tier_failed_ || lent_bytes_ > 0 || lent_per_layer_ > 0 || ext_lent_bytes_ > 0 ||
+        (per_layer_ <= 0 && ext_per_layer_ <= 0) || recall_.empty())
+        return;
+    if (!base_ready()) return;
     const int64_t nb = base_slots();
     const auto owned = [&](int l, int e) {   // resident, or on its way to a slot
         if (res_[(size_t) l * n_expert_ + e] >= 0) return true;
         const auto in = [&](int64_t lo, int64_t c) {
             return std::find(owner_.begin() + lo, owner_.begin() + lo + c, e) != owner_.begin() + lo + c;
         };
-        return in(base_lo_[(size_t) l], live_n(l)) || in(nb + ext_lo(l), ext_live_n(l));
+        return in(base_lo_[(size_t) l], live_n(l)) || (ext_per_layer_ > 0 && in(nb + ext_lo(l), ext_live_n(l)));
     };
     n -= (int) queue_.size();
     // One expert a layer and round, so that every layer's most recently used come first. A layer is done when it has no
