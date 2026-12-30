@@ -30,6 +30,11 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
     for (int i = 1; i < n; ++i) {
         const cudaStream_t si = ss[(size_t) i]->batch_stream();
         if (si == st) continue;
+        if (const cudaEvent_t ev = ss[(size_t) i]->batch_sync_event()) {
+            if (cudaEventRecord(ev, si) != cudaSuccess || cudaStreamWaitEvent(st, ev, 0) != cudaSuccess)
+                return {Status::Error, who + ": a session's stream sync failed"};
+            continue;
+        }
         core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // one per sync, not the loop
         if (cudaStreamSynchronize(si) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
     }

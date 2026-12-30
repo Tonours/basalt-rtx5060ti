@@ -794,7 +794,8 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const core::OnDevice on(device_of(c));
         const uint64_t per_slot = one_conv(c);
         const uint64_t max_need = per_slot > 0 && active_slots > UINT64_MAX / per_slot ? UINT64_MAX : active_slots * per_slot;
-        const uint64_t budget = cap_kv_pool_budget(pool_room(c), max_need);
+        const uint64_t room = pool_room(c);
+        const uint64_t budget = cards > 1 ? cap_kv_pool_budget(room, max_need) : room;
         const core::KvFloorPlan one{1, ctx_, [&, c](int64_t p) { return floor_shapes_[(size_t) c].plan.conv(p) + kSessionGraphs; }};
         if (std::string e = core::kv_pool_context_refusal(cards > 1 ? floor_shapes_[(size_t) c].label : "", one, budget); !e.empty())
             return {model::Status::Error, e};
