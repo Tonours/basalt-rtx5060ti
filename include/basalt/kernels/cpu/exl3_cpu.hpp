@@ -205,6 +205,9 @@ void stq_up_relu2_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, con
                        float* const* ff, int r0, int r1);
 /// Finishes pre-Hadamard gateless PAIR1 up rows in `u_buf` (output Hadamard * svh_u + capped squared ReLU in place).
 void stq_up_finish_relu2(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* u_buf);
+/// Finishes 128-element blocks [b0, b1) of pre-Hadamard gateless PAIR1 up rows in `u_buf` (parallel block finish).
+void stq_up_finish_relu2_blocks(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* u_buf,
+                                int b0, int b1);
 /// For an expert whose down projection is STQ too: stq_gu_finish_swiglu with ff = g_buf, then the down projection's
 /// stq_prep of ff into d_act, over the 128-row blocks [b0, b1) of the intermediate only. A block needs only its own gate
 /// and up rows, and the values are those of the whole-expert calls.
@@ -250,6 +253,8 @@ void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, in
 void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);
+void finish_relu2_avx2(float* v, const uint8_t* svh_f16, int r0, int r1, float cap);
+void relu2_cap_avx2(float* v, int r0, int r1, float cap);
 void prep_avx512(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_avx512(float* v, const uint8_t* svh_f16, int r0, int r1);
 void prep_stq_neon(const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a);

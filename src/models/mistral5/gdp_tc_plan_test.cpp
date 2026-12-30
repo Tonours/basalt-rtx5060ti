@@ -228,6 +228,72 @@ int main() {
         // Unaligned loan_pool with Loan -> Owned keeps after_fork <= fp.untouched and 256B aligned.
         run_chain(false, xq_off + ex_n + 137, 0, tc_own, ScanForkMode::Loan, GdpTcMode::Owned,
                   "Loan+Owned unaligned");
+
+        // Chunk step-down (128 -> 64 -> 32 -> 16) when loan slack is 8..61 MiB (< 128 chunks).
+        const auto own_fn = [](uint64_t b) { return basalt::core::cuda_malloc_bytes(b); };
+        const uint64_t b128 = gdp_tc_strip_bytes(H, 128);
+        const uint64_t b64 = gdp_tc_strip_bytes(H, 64);
+        const uint64_t b32 = gdp_tc_strip_bytes(H, 32);
+        const uint64_t b16 = gdp_tc_strip_bytes(H, 16);
+        const uint64_t a128 = scan_fork_align256(b128);
+        const uint64_t a64 = scan_fork_align256(b64);
+        const uint64_t a32 = scan_fork_align256(b32);
+        const uint64_t a16 = scan_fork_align256(b16);
+
+        {
+            const GdpTcPlan tp = plan_gdp_tc_stepdown(H, 128, a128, 0, own_fn);
+            expect(tp.mode == GdpTcMode::Loan && tp.chunks == 128 && tp.bytes == b128, "stepdown 128 exact loan");
+        }
+        {
+            const GdpTcPlan tp = plan_gdp_tc_stepdown(H, 128, a128 - 256, 0, own_fn);
+            expect(tp.mode == GdpTcMode::Loan && tp.chunks == 64 && tp.bytes == b64 &&
+                       tp.loan_offset + tp.bytes <= a128 - 256 && (tp.loan_offset & 255u) == 0,
+                   "stepdown 128 -> 64 when 128 short");
+        }
+        {
+            const GdpTcPlan tp = plan_gdp_tc_stepdown(H, 128, a64 - 256, 0, own_fn);
+            expect(tp.mode == GdpTcMode::Loan && tp.chunks == 32 && tp.bytes == b32,
+                   "stepdown 64 -> 32 when 64 short");
+        }
+        {
+            const GdpTcPlan tp = plan_gdp_tc_stepdown(H, 128, a32 - 256, 0, own_fn);
+            expect(tp.mode == GdpTcMode::Loan && tp.chunks == 16 && tp.bytes == b16,
+                   "stepdown 32 -> 16 when 32 short");
+        }
+        {
+            const GdpTcPlan tp = plan_gdp_tc_stepdown(H, 128, a16 - 256, 0, own_fn);
+            expect(tp.mode == GdpTcMode::None && tp.chunks == 0 && tp.untouched == a16 - 256,
+                   "stepdown below 16 falls back to None with untouched loan");
+        }
+        {
+            // Non-power-of-two max_chunks (e.g. 96) tries 96, then steps to 64 -> 32 -> 16.
+            const GdpTcPlan tp96 = plan_gdp_tc_stepdown(H, 96, scan_fork_align256(gdp_tc_strip_bytes(H, 96)), 0, own_fn);
+            expect(tp96.mode == GdpTcMode::Loan && tp96.chunks == 96, "stepdown keeps max_chunks=96 when it fits");
+            const GdpTcPlan tp64 = plan_gdp_tc_stepdown(H, 96, a64 + 1024, 0, own_fn);
+            expect(tp64.mode == GdpTcMode::Loan && tp64.chunks == 64, "stepdown 96 -> 64");
+            const GdpTcPlan tp12 = plan_gdp_tc_stepdown(H, 12, scan_fork_align256(gdp_tc_strip_bytes(H, 12)), 0, own_fn);
+            expect(tp12.mode == GdpTcMode::Loan && tp12.chunks == 12, "stepdown handles max_chunks=12");
+        }
+        {
+            // Owned preferred over Loan at the same stepped-down chunk count, preserving loan_pool.
+            const uint64_t own64 = own_fn(b64);
+            const GdpTcPlan tp = plan_gdp_tc_stepdown(H, 128, a64 + 4096, own64, own_fn);
+            expect(tp.mode == GdpTcMode::Owned && tp.chunks == 64 && tp.untouched == a64 + 4096,
+                   "stepdown prefers Owned at 64 chunks over Loan");
+        }
+        {
+            // Chained scan_fork + stepdown with 20 MiB leftover loan slack -> picks 32 chunks disjoint from scan_fork.
+            const uint64_t tight_loan = xq_off + ex_n + 20 * kMiB;
+            const ScanForkPlan fp = plan_scan_fork(true, false, kXq, kEx, tight_loan, 0);
+            const uint64_t after_fork = fp.untouched & ~uint64_t(255u);
+            const GdpTcPlan tp = plan_gdp_tc_stepdown(H, 128, after_fork, 0, own_fn);
+            expect(fp.mode == ScanForkMode::Loan && tp.mode == GdpTcMode::Loan && tp.chunks == 32,
+                   "chained scan_fork + stepdown uses 32 chunks in 20 MiB slack");
+            expect(tp.loan_offset + tp.bytes <= after_fork && tp.untouched == tp.loan_offset,
+                   "stepdown loan region disjoint from scan_fork and lent_copy prefix");
+            expect(gdp_tc_usable_args(conv, kLd, ab, kAbCols, st, st, out, scr, (size_t) tp.bytes, 16384, N, H),
+                   "stepped-down 32-chunk scratch satisfies gdp_tc_usable_args");
+        }
     }
 
     if (g_fail) {

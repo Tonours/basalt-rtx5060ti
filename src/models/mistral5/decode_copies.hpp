@@ -1,4 +1,4 @@
-// src/models/mistral5/decode_copies.hpp - whole layers borrowed from RAM for sustained decode.
+// src/models/mistral5/decode_copies.hpp - whole or partial layers borrowed from RAM for sustained decode.
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
@@ -38,6 +38,7 @@ class DecodeCopies {
             const auto s = tier.locate(layer, expert);
             return DecodePlan::Source{s.dev != nullptr, s.dev ? nullptr : tier.pinned_blob(layer, expert)};
         }
+        int ranked(int layer, int r) const { return tier.ranked(layer, r); }
         bool ensure_stream(std::string& err) {
             if (!copy && cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking) != cudaSuccess) {
                 err = "cannot create the decode copy stream";
