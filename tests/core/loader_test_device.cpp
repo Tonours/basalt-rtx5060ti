@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -144,7 +145,8 @@ void device(const TestFile& f) {
             plan.add(it);
         }
         // The host run covers the same blobs in file order, unlike the device slots.
-        // A second destination for one blob and a partially covered range need their own reads.
+        // A second destination for one blob shares the device read too; a partially covered range mirrors its
+        // overlapping prefix and reads only the uncovered tail from the file.
         std::vector<uint8_t> mirror(kCount * kBlob), duplicate(kBlob), partial(kBlob + 1);
         auto host = [&](uint64_t off, std::vector<uint8_t>& dst) {
             LoadItem it;
@@ -311,7 +313,7 @@ void cards_first(const TestFile& f) {
     ram.host = h;
     plan.add(ram);
     LoadItem card = ram;
-    card.off = 4096 * 3 + 5;
+    card.off = (17u << 20) + 5;   // disjoint from `ram` so the card read does not mirror into the RAM item
     card.host = nullptr;
     card.dev = d;
     plan.add(card);
@@ -612,5 +614,116 @@ void preallocated_staging(const TestFile& f) {
         }
         check(match, "preallocated staging: Bf16High bytes match");
     }
+}
+
+// End-to-end partial mirror splitting: coalesced host items overlapping multiple device items (prefix, middle,
+// suffix, multi-chunk device reads, and 100%-mirrored items) deliver exact bytes and fire `ready` once after all
+// mirrored spans and gap host reads finish.
+void partial_mirrors(const TestFile& f) {
+    if (!has_device()) return;
+    constexpr uint64_t kBlob = 777777, kCount = 8, kBase = 12345;
+    constexpr uint64_t kBigDev = (20u << 20) + 123;
+    constexpr uint64_t kBigOff = 8u << 20;
+    void *d_blobs = nullptr, *d_big = nullptr;
+    if (cudaMalloc(&d_blobs, 5 * kBlob) != cudaSuccess || cudaMalloc(&d_big, kBigDev) != cudaSuccess) {
+        check(false, "partial mirrors: device buffers");
+        cudaFree(d_blobs);
+        cudaFree(d_big);
+        return;
+    }
+    const uint64_t gpu_blobs[5] = {7, 2, 0, 5, 3};   // prefix (0), consecutive middle (2,3), isolated middle (5), suffix (7)
+    for (int threads : {1, 4}) {
+        std::vector<uint8_t> coal_host(kCount * kBlob + 16, 0xEE);
+        std::vector<uint8_t> big_host((10u << 20) + 333 + 16, 0xEE);
+        std::vector<uint8_t> full_host(2 * kBlob + 16, 0xEE);
+        std::atomic<int> coal_ready{0}, big_ready{0}, full_ready{0};
+        std::atomic<bool> coal_ready_ok{false}, big_ready_ok{false}, full_ready_ok{false};
+
+        const uint64_t big_host_off = kBigOff + (14u << 20);   // crosses 16 MiB chunk boundary + extends past d_big
+        const uint64_t big_host_len = big_host.size() - 16;
+
+        LoadPlan plan;
+        const int file = plan.file(f.path);
+        for (uint64_t k = 0; k < 5; ++k) {
+            LoadItem d;
+            d.file = file;
+            d.off = kBase + gpu_blobs[k] * kBlob;
+            d.bytes = kBlob;
+            d.dev = (uint8_t*) d_blobs + k * kBlob;
+            plan.add(d);
+        }
+        {
+            LoadItem d;
+            d.file = file;
+            d.off = kBigOff;
+            d.bytes = kBigDev;
+            d.dev = d_big;
+            plan.add(d);
+        }
+        auto mk_ready = [&](std::atomic<int>& cnt, std::atomic<bool>& ok, const uint8_t* dst, uint64_t off, uint64_t len) {
+            return std::make_shared<std::function<void()>>([&, dst, off, len] {
+                if (std::memcmp(dst, f.bytes.data() + off, (size_t) len) == 0) ok.store(true);
+                ++cnt;
+            });
+        };
+        const auto r_coal = mk_ready(coal_ready, coal_ready_ok, coal_host.data(), kBase, kCount * kBlob);
+        for (uint64_t i = 0; i < kCount; ++i) {
+            LoadItem h;
+            h.file = file;
+            h.off = kBase + i * kBlob;
+            h.bytes = kBlob;
+            h.host = coal_host.data() + i * kBlob;
+            h.ready = r_coal;
+            plan.add(h);
+        }
+        {   // partial overlap with a multi-chunk device item + trailing gap
+            LoadItem h;
+            h.file = file;
+            h.off = big_host_off;
+            h.bytes = big_host_len;
+            h.host = big_host.data();
+            h.ready = mk_ready(big_ready, big_ready_ok, big_host.data(), big_host_off, big_host_len);
+            plan.add(h);
+        }
+        {   // 100% mirrored across blobs 2 and 3 (0 gap host reads), still fires ready once
+            LoadItem h;
+            h.file = file;
+            h.off = kBase + 2 * kBlob;
+            h.bytes = 2 * kBlob;
+            h.host = full_host.data();
+            h.ready = mk_ready(full_ready, full_ready_ok, full_host.data(), kBase + 2 * kBlob, 2 * kBlob);
+            plan.add(h);
+        }
+        check(plan.items().size() == 9, "partial mirrors: coalesced host item stays one item");
+
+        Loader loader(threads);
+        std::string err;
+        for (int pass = 1; pass <= 2; ++pass) {
+            std::fill(coal_host.begin(), coal_host.end(), 0xEE);
+            std::fill(big_host.begin(), big_host.end(), 0xEE);
+            std::fill(full_host.begin(), full_host.end(), 0xEE);
+            coal_ready_ok.store(false);
+            big_ready_ok.store(false);
+            full_ready_ok.store(false);
+            check(loader.run(plan, err), "partial mirrors: run");
+            check(coal_ready.load() == pass && coal_ready_ok.load(),
+                  "partial mirrors: coalesced host ready fires once after all mirrored + gap pieces");
+            check(big_ready.load() == pass && big_ready_ok.load(),
+                  "partial mirrors: multi-chunk mirrored + gap ready fires once after all pieces");
+            check(full_ready.load() == pass && full_ready_ok.load(),
+                  "partial mirrors: 100%-mirrored host ready fires once after all device pieces");
+            check(coal_host[kCount * kBlob] == 0xEE && big_host[big_host_len] == 0xEE && full_host[2 * kBlob] == 0xEE,
+                  "partial mirrors: host guard bytes intact");
+            std::vector<uint8_t> back(kBlob), big_back(kBigDev);
+            bool dev_ok = cudaMemcpy(big_back.data(), d_big, kBigDev, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                          std::memcmp(big_back.data(), f.bytes.data() + kBigOff, kBigDev) == 0;
+            for (uint64_t k = 0; k < 5 && dev_ok; ++k)
+                dev_ok = cudaMemcpy(back.data(), (uint8_t*) d_blobs + k * kBlob, kBlob, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                         std::memcmp(back.data(), f.bytes.data() + kBase + gpu_blobs[k] * kBlob, kBlob) == 0;
+            check(dev_ok, "partial mirrors: device bytes match");
+        }
+    }
+    cudaFree(d_blobs);
+    cudaFree(d_big);
 }
 }  // namespace loader_test

@@ -32,7 +32,9 @@ uint64_t round_up(uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
 /// `out` bytes of destination for the file bytes [0, x) of an item of `bytes` whose bar count is `count`; exact at both ends.
 uint64_t scaled(uint64_t count, uint64_t x, uint64_t bytes) {
+    if (count == 0 || x == 0) return 0;
     if (x >= bytes) return count;
+    if (count == bytes) return x;
     return (uint64_t) ((long double) count * (long double) x / (long double) bytes);
 }
 
@@ -302,43 +304,6 @@ struct Task {
     std::atomic<size_t>* remaining = nullptr;
 };
 
-// A host range may be a run of whole device reads. Share their staging buffers
-// only when they cover it exactly. Partial hits keep the original host read.
-struct Mirror {
-    uint8_t* dst = nullptr;
-    size_t item = 0;
-};
-
-std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
-    std::map<std::pair<int, uint64_t>, size_t> gpu;
-    std::vector<Mirror> result(items.size());
-    if (std::none_of(items.begin(), items.end(), [](const LoadItem& it) { return it.host && !it.from; })) return result;
-    std::vector<size_t> run;
-    for (size_t i = 0; i < items.size(); ++i) {
-        const auto& it = items[i];
-        if (it.from || it.from_device >= 0 || it.conv != Conv::Copy || it.bytes == 0 || it.off > UINT64_MAX - it.bytes) continue;
-        if (it.dev) {
-            gpu.emplace(std::make_pair(it.file, it.off), i);
-            continue;
-        }
-        if (it.count != it.bytes || it.span) continue;   // a span may not be backed yet when the device read lands
-        run.clear();
-        uint64_t offset = 0;
-        while (offset < it.bytes) {
-            const auto found = gpu.find({it.file, it.off + offset});
-            if (found == gpu.end() || result[found->second].dst) break;
-            const auto n = items[found->second].bytes;
-            if (n > it.bytes - offset) break;
-            run.push_back(found->second);
-            offset += n;
-        }
-        if (offset != it.bytes) continue;
-        result[i] = {it.host, i};
-        for (size_t j : run) result[j] = {it.host + (items[j].off - it.off), i};
-    }
-    return result;
-}
-
 // A worker's copy stream on one device, and the events that guard its two staging slots.
 struct DevState {
     cudaStream_t stream = nullptr;
@@ -346,6 +311,74 @@ struct DevState {
 };
 
 }  // namespace
+
+MirrorPlan plan_host_mirrors(const std::vector<LoadItem>& items) {
+    MirrorPlan out;
+    out.device_mirrors.resize(items.size());
+    out.host_gaps.resize(items.size());
+    out.mirrored_bytes.assign(items.size(), 0);
+    const auto copy_file_range = [](const LoadItem& it) {
+        return it.from == nullptr && it.from_device < 0 && it.conv == Conv::Copy &&
+               it.bytes > 0 && it.off <= UINT64_MAX - it.bytes;
+    };
+    const auto eligible_host = [&](const LoadItem& it) {
+        return copy_file_range(it) && it.host != nullptr && it.dev == nullptr && !it.span;
+    };
+    if (std::none_of(items.begin(), items.end(), eligible_host)) return out;
+
+    struct DevSegment { uint64_t off, end; size_t dev_item; uint64_t dev_off; };
+    std::map<int, std::vector<DevSegment>> segs_by_file;
+    for (size_t i = 0; i < items.size(); ++i)
+        if (copy_file_range(items[i]) && items[i].dev != nullptr && items[i].host == nullptr)
+            segs_by_file[items[i].file].push_back(DevSegment{items[i].off, items[i].off + items[i].bytes, i, 0});
+    if (segs_by_file.empty()) return out;
+
+    // Flatten overlapping device ranges per file into disjoint sorted segments so every mirrored host byte maps to
+    // at most one device read.
+    for (auto& [file, segs] : segs_by_file) {
+        std::sort(segs.begin(), segs.end(), [](const DevSegment& a, const DevSegment& b) {
+            return std::tie(a.off, b.end, a.dev_item) < std::tie(b.off, a.end, b.dev_item);
+        });
+        size_t keep = 0;
+        uint64_t cursor = 0;
+        for (size_t k = 0; k < segs.size(); ++k) {
+            const DevSegment d = segs[k];
+            if (d.end <= cursor) continue;
+            const uint64_t seg_off = std::max(d.off, cursor);
+            segs[keep++] = DevSegment{seg_off, d.end, d.dev_item, seg_off - d.off};
+            cursor = d.end;
+        }
+        segs.resize(keep);
+    }
+
+    for (size_t i = 0; i < items.size(); ++i) {
+        const LoadItem& it = items[i];
+        if (!eligible_host(it)) continue;
+        const auto fit = segs_by_file.find(it.file);
+        if (fit == segs_by_file.end()) continue;
+        const auto& segs = fit->second;
+        const uint64_t h_off = it.off, h_end = it.off + it.bytes;
+        auto seg = std::upper_bound(segs.begin(), segs.end(), h_off,
+                                    [](uint64_t v, const DevSegment& s) { return v < s.end; });
+        if (seg == segs.end() || seg->off >= h_end) continue;
+        uint64_t pos = h_off, mirrored = 0;
+        std::vector<HostReadRange> gaps;
+        for (; seg != segs.end() && seg->off < h_end; ++seg) {
+            const uint64_t ov_lo = std::max(pos, seg->off), ov_hi = std::min(h_end, seg->end);
+            if (ov_lo > pos) gaps.push_back(HostReadRange{pos - h_off, ov_lo - pos});
+            const uint64_t len = ov_hi - ov_lo;
+            out.device_mirrors[seg->dev_item].push_back(MirrorSpan{
+                seg->dev_off + (ov_lo - seg->off), len, ov_lo - h_off, it.host + (ov_lo - h_off), i});
+            mirrored += len;
+            pos = ov_hi;
+            if (seg->end >= h_end) break;
+        }
+        if (pos < h_end) gaps.push_back(HostReadRange{pos - h_off, h_end - pos});
+        out.mirrored_bytes[i] = mirrored;
+        out.host_gaps[i] = std::move(gaps);
+    }
+    return out;
+}
 
 struct Loader::Impl {
     int threads;
@@ -547,8 +580,9 @@ bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
     if (file_bytes < kPageCacheMinBytes) return false;
     if (extra_host_bytes > UINT64_MAX - file_bytes) return false;
     const uint64_t sum = file_bytes + extra_host_bytes;
-    if (kPageCacheMarginBytes > UINT64_MAX - sum) return false;
-    const uint64_t need = sum + kPageCacheMarginBytes;
+    const uint64_t margin = extra_host_bytes == 0 ? kVramOnlyPageCacheMarginBytes : kPageCacheMarginBytes;
+    if (margin > UINT64_MAX - sum) return false;
+    const uint64_t need = sum + margin;
     return available_bytes >= need && cgroup_limit_bytes >= need;
 }
 
@@ -635,13 +669,13 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     }
     // Keep the OS page cache active on large loads when free host memory comfortably holds both the file and
     // the host allocations with margin; otherwise use O_DIRECT so large reads never evict active memory.
-    const auto mirror = mirrors(items);
+    const MirrorPlan mirror = plan_host_mirrors(items);
     uint64_t plan_file_bytes = 0, plan_host_bytes = 0;
     for (size_t i = 0; i < items.size(); ++i) {
         const auto& it = items[i];
         if (it.from == nullptr) {
-            // A mirrored host destination still needs RAM, but its device reads already count the file bytes.
-            if (!it.host || !mirror[i].dst) plan_file_bytes += it.bytes;
+            // A mirrored host sub-range still needs RAM, but its device read already counts the file bytes.
+            plan_file_bytes += it.host != nullptr ? it.bytes - mirror.mirrored_bytes[i] : it.bytes;
             if (it.host != nullptr) plan_host_bytes += conv_out_bytes(it.conv, it.bytes);
         }
     }
@@ -661,22 +695,43 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     // per card in engine order and host reads follow them in plan order; when multiple workers run, half of them overlap
     // host reads beside the card reads so GPU H2D DMA, fresh host page faults, and per-layer completion work overlap.
     // A host mirror of a card read lands with that read, before the staging slot is reused.
+    struct ActiveMirror { MirrorSpan span; std::atomic<size_t>* remaining; };
     std::vector<Task> rounds[2], host_reads;
+    std::vector<std::vector<ActiveMirror>> dev_mirrors(items.size());
     std::map<const std::function<void()>*, std::atomic<size_t>> remaining;
     uint64_t piece = 0, out_piece = 0, device_bytes = 0;
     for (size_t i = 0; i < items.size(); ++i) {
-        if (items[i].host && mirror[i].dst) continue;   // its device tasks place and count this range
+        const LoadItem& it = items[i];
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
-        const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
-        const bool from_file = items[i].from == nullptr;
-        auto* pending = items[i].ready && from_file && items[i].host ? &remaining[items[i].ready.get()] : nullptr;
-        if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
-        std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;
-        for (uint64_t off = 0; off < items[i].bytes; off += step) {
-            tasks.push_back(Task{(uint32_t) i, off, std::min<uint64_t>(step, items[i].bytes - off), pending});
+        const uint64_t step = it.conv == Conv::Copy ? kChunk : kChunk / 4;
+        const bool from_file = it.from == nullptr;
+        auto* pending = it.ready && from_file && it.host != nullptr ? &remaining[it.ready.get()] : nullptr;
+        if (from_file && it.host != nullptr && mirror.mirrored_bytes[i] > 0) {
+            for (const HostReadRange& g : mirror.host_gaps[i])
+                for (uint64_t off = 0; off < g.len; off += step) {
+                    const uint64_t len = std::min<uint64_t>(step, g.len - off);
+                    host_reads.push_back(Task{(uint32_t) i, g.off + off, len, pending});
+                    if (pending) ++*pending;
+                    piece = std::max(piece, len);
+                }
+            continue;
+        }
+        if (from_file && it.dev != nullptr) {
+            device_bytes += it.bytes;
+            for (const MirrorSpan& sp : mirror.device_mirrors[i]) {
+                auto* m_pending = items[sp.host_item].ready ? &remaining[items[sp.host_item].ready.get()] : nullptr;
+                dev_mirrors[i].push_back(ActiveMirror{sp, m_pending});
+            }
+        }
+        std::vector<Task>& tasks = !from_file ? rounds[1] : it.dev != nullptr ? rounds[0] : host_reads;
+        for (uint64_t off = 0; off < it.bytes; off += step) {
+            const uint64_t len = std::min<uint64_t>(step, it.bytes - off);
+            tasks.push_back(Task{(uint32_t) i, off, len, pending});
             if (pending) ++*pending;
-            piece = std::max(piece, tasks.back().len);
-            if (items[i].conv != Conv::Copy) out_piece = std::max(out_piece, conv_out_bytes(items[i].conv, tasks.back().len));
+            for (const ActiveMirror& am : dev_mirrors[i])
+                if (am.remaining && off < am.span.dev_off + am.span.len && am.span.dev_off < off + len) ++*am.remaining;
+            piece = std::max(piece, len);
+            if (it.conv != Conv::Copy) out_piece = std::max(out_piece, conv_out_bytes(it.conv, len));
         }
     }
     // one card after the other, in the engine's card order (the main card, the current device, then the others by
@@ -879,10 +934,18 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 (void) cudaEventRecord(ds->ev[s], ds->stream);
                 pending[s] = true;
                 pending_dev[s] = it.device;
-                if (const auto& copy = mirror[t.item]; copy.dst) {
+                for (const ActiveMirror& am : dev_mirrors[t.item]) {
+                    const uint64_t lo = std::max(t.off, am.span.dev_off);
+                    const uint64_t hi = std::min(t.off + t.len, am.span.dev_off + am.span.len);
+                    if (lo >= hi) continue;
                     // The staged bytes stay immutable until the device copy completes.
-                    std::memcpy(copy.dst + t.off, src, (size_t) t.len);
-                    LoadProgress::placed(t.len, share_of[copy.item]);
+                    std::memcpy(am.span.dst + (lo - am.span.dev_off), src + (lo - t.off), (size_t) (hi - lo));
+                    const LoadItem& h_it = items[am.span.host_item];
+                    const uint64_t h_lo = am.span.host_off + (lo - am.span.dev_off);
+                    const uint64_t h_hi = am.span.host_off + (hi - am.span.dev_off);
+                    LoadProgress::placed(scaled(h_it.count, h_hi, h_it.bytes) - scaled(h_it.count, h_lo, h_it.bytes),
+                                         share_of[am.span.host_item]);
+                    if (am.remaining && am.remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) (*h_it.ready)();
                 }
             }
             LoadProgress::placed(scaled(it.count, t.off + t.len, it.bytes) - scaled(it.count, t.off, it.bytes),
