@@ -80,7 +80,7 @@ bool Verifier::dm_init(std::string& err) {
     // grouped kernels take on one card stays off here. 640-wide layers still join, as they do on a peer.
     const bool split = lb_ != 0 || layer_end != g.n_layers;
     // a window's rows: the same on one card and beside a peer (the peer's groups run in tiles), kDmCap entries at most
-    const int rows = (std::min)((int) kVerifyDmMaxRows, (int) (kDmCap / (std::max)((int64_t) 1, ss_->k)));
+    const int rows = dec_moe_max_rows(ss_->k);
     // A model that starts with every expert of its card in VRAM runs the zero-doorbell graph and takes the tail once
     // some leave (refresh_ar), so its tail is built here all the same; beside a peer card the experts that leave are the
     // ones the peer holds copies of, and the tail brings the head and mixer splits with it.  A stage of a layer split

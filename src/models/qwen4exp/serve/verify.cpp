@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include "graph_policy.hpp"
 #include "pool_floor_room.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -400,8 +401,8 @@ int Engine::capture_windows() {
     ver_b.graph_room = [this](uint64_t bytes, std::string& e) {
         return graph_room(bytes, e, "batch window graphs", nullptr, false);
     };
-    // every solo window width's graph is captured before READY, not by the first request that needs it
-    if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
+    // a start without slots runs solo windows on the home session; slotted servers warm slot 0's view in warm_solo_graphs
+    if (warm_home_solo_graphs(o.serve, solo(), !stages.empty()) && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }

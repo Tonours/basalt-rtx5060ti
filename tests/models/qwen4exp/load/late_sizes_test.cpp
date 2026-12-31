@@ -165,6 +165,13 @@ int main() {
     check(sized.windows == generate::window_bytes(la, 32) && sized.windows > 0, "the windows' buffers at the rows");
     check(sized.checkpoint == core::conversation_checkpoint_bytes(g, 0, g.n_layers) + core::kRunningHeadBytes, "the spare running state");
     check(sized.pin_map == core::pin_mapping_bytes(la.pinned), "the locked memory's mapping");
+    check(sized.solo_graphs == models::qwen4exp::serve::kSoloGraphBytes, "startup warms one solo graph set when slot 0 shares the session");
+    {
+        auto la_solo = la;
+        la_solo.slot0_is_solo = false;
+        check(generate::late_bytes(la_solo, 32, budget, false).solo_graphs == models::qwen4exp::serve::kSoloGraphBytes,
+              "startup warms one solo graph set without slot sharing too");
+    }
     check(generate::batch_graph_budget(32, 1ll << 40, false) == 0, "no batch windows, no graph budget");
     la.peer_prompt = 5ull << 20;
     check(generate::late_bytes(la, 32, budget, false).held() == sized.held() + la.peer_prompt,
