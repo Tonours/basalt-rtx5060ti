@@ -657,16 +657,13 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     for (size_t i = 0; i < handles.size(); ++i)
         if (!m.open(plan.files()[i], allow_direct, handles[i], err)) return false;
 
-    // two rounds: the file reads, then the copies from memory, whose sources those reads fill.  The file reads that land
-    // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the
-    // model queued its items in. A host mirror of a card read lands with that read, before the staging slot is reused.
+    // two rounds: the file reads, then the copies from memory, whose sources those reads fill.  Device reads are grouped
+    // per card in engine order and host reads follow them in plan order; when multiple workers run, half of them overlap
+    // host reads beside the card reads so GPU H2D DMA, fresh host page faults, and per-layer completion work overlap.
+    // A host mirror of a card read lands with that read, before the staging slot is reused.
     std::vector<Task> rounds[2], host_reads;
     std::map<const std::function<void()>*, std::atomic<size_t>> remaining;
     uint64_t piece = 0, out_piece = 0, device_bytes = 0;
-    size_t last_card_item = 0;   // the plan's last card read: RAM reads queued before it may run beside the card reads
-    for (size_t i = 0; i < items.size(); ++i)
-        if (items[i].from == nullptr && items[i].dev != nullptr) last_card_item = i;
-    size_t early_ram = 0;        // the tasks of those RAM reads, the first of host_reads
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].host && mirror[i].dst) continue;   // its device tasks place and count this range
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
@@ -678,7 +675,6 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         for (uint64_t off = 0; off < items[i].bytes; off += step) {
             tasks.push_back(Task{(uint32_t) i, off, std::min<uint64_t>(step, items[i].bytes - off), pending});
             if (pending) ++*pending;
-            if (&tasks == &host_reads && i < last_card_item) early_ram = host_reads.size();
             piece = std::max(piece, tasks.back().len);
             if (items[i].conv != Conv::Copy) out_piece = std::max(out_piece, conv_out_bytes(items[i].conv, tasks.back().len));
         }
@@ -772,27 +768,23 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         card_label();
     }
     if (device_tasks == 0 && !rounds[0].empty()) host_label(0);
-    // Round 0's workers: most read the cards' share first, in the sweep's order, and RAM once it is all taken.  When
-    // the plan queued RAM reads among its card reads (a tier whose experts go to RAM and to a card layer by layer), a few
-    // workers (kRamFirst, of a pool at least twice that) read those from the start: RAM reads land in fresh pages and
-    // run below the drive's speed on their own, so beside the card reads the drive stays busy and the pass takes no
-    // longer than the plan's order would, while the cards' share still completes sooner than in that order.  RAM reads
-    // queued after every card read (a RAM copy planned after the cards) wait for the cards.
-    constexpr int kRamFirst = 3;
-    const size_t early_end = device_tasks + early_ram;
-    auto take_ram = [&](bool early_only) -> size_t {   // the next RAM task, or none (rounds[0].size())
-        size_t i = ram_next.load();
-        for (;;) {
-            if (i >= rounds[0].size() || (early_only && i >= early_end)) return rounds[0].size();
-            if (ram_next.compare_exchange_weak(i, i + 1)) return i;
-        }
+    // Round 0's workers: with one worker, the cards' share lands completely before RAM reads begin (preserving
+    // single-worker stage ordering). With two or more workers, half the active workers pull from host_reads beside the
+    // card reads so GPU H2D DMA, fresh host page faults, and per-layer completion callbacks (cudaHostRegister / sparse
+    // W_down permutation) overlap from the start; once either queue empties, all workers drain the other.
+    const int r0_workers = (int) std::min<size_t>((size_t) n_workers, rounds[0].size());
+    const int ram_workers = r0_workers >= 2 ? r0_workers / 2 : 0;
+    auto take_ram = [&]() -> size_t {   // the next RAM task, or none (rounds[0].size())
+        if (ram_next.load(std::memory_order_relaxed) >= rounds[0].size()) return rounds[0].size();
+        const size_t i = ram_next.fetch_add(1, std::memory_order_relaxed);
+        return i < rounds[0].size() ? i : rounds[0].size();
     };
     auto take = [&](int wi, const std::vector<Task>& tasks, std::atomic<size_t>& next) -> size_t {
-        if (&tasks != &rounds[0] || device_tasks == 0) return next.fetch_add(1);
-        if (n_workers >= 2 * kRamFirst && wi >= n_workers - kRamFirst && next.load() < device_tasks)
-            if (const size_t i = take_ram(true); i < tasks.size()) return i;
-        if (const size_t i = next.fetch_add(1); i < device_tasks) return i;
-        return take_ram(false);
+        if (&tasks != &rounds[0] || device_tasks == 0) return next.fetch_add(1, std::memory_order_relaxed);
+        if (ram_workers > 0 && wi >= r0_workers - ram_workers && next.load(std::memory_order_relaxed) < device_tasks)
+            if (const size_t i = take_ram(); i < tasks.size()) return i;
+        if (const size_t i = next.fetch_add(1, std::memory_order_relaxed); i < device_tasks) return i;
+        return take_ram();
     };
     std::atomic<bool> failed{false};
     std::mutex fail_mu;
@@ -835,7 +827,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             if (ti >= tasks.size() || failed.load()) break;
             const Task& t = tasks[ti];
             const LoadItem& it = items[t.item];
-            if (&tasks == &rounds[0] && ti >= device_tasks && device_left.load() == 0) host_label(ti);
+            if (&tasks == &rounds[0] && ti >= device_tasks && device_left.load(std::memory_order_acquire) == 0)
+                host_label(ti);
             const uint64_t out_off = conv_out_bytes(it.conv, t.off);
             const uint64_t out_len = conv_out_bytes(it.conv, t.len);
             const uint64_t pos = it.off + t.off;
@@ -896,7 +889,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                                  share_of[t.item]);
             if (&tasks == &rounds[0] && ti < device_tasks) {
                 card_placed(it.device);
-                if (device_left.fetch_sub(1) == 1) device_done();
+                if (device_left.fetch_sub(1, std::memory_order_acq_rel) == 1) device_done();
             }
         }
 
