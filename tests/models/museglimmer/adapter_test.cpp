@@ -64,6 +64,8 @@ int main(int argc, char** argv) {
     check(tf.think_to == "self", "a message to self holds the thinking");
     check(a->reply_form().answer_header == " to=user<|message|>", "a JSON answer is held from the answer's message on");
     check(a->max_slots() > 1, "slots");
+    check(mg::prompt_fold_window(false) == mg::kRows && mg::prompt_fold_window(true) == 1,
+          "short prompts fold up to kRows rows into decode windows except under --reproducible");
     {
         program::CommonOptions o;   // no pack: no drafter, so --spec falls back to plain decode
         o.spec = 16, o.spec_given = true;

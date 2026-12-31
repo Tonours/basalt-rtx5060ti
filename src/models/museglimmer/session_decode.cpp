@@ -337,9 +337,11 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     mirrored_ = 0;
     view_ = &v;
+    const bool any_head = std::any_of(v.head, v.head + v.n, [](int h) { return h > 0; });
+    const int head = any_head ? v.w.rows : 0;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
-    else body(v.w.rows, v.w.rows, sh_->blog, false, 0, sh_->batch_vhead, sh_->batch_vhead_greedy);
+    if (m_.cut().split()) ok = split_window(v.w.rows, head, sh_->blog, 0, err);
+    else body(v.w.rows, head, sh_->blog, false, 0, sh_->batch_vhead, sh_->batch_vhead_greedy);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
     return ok;

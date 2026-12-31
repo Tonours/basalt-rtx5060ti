@@ -289,6 +289,10 @@ public:
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every, g_.chunk); }
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
     int prefill_beside_rows() const override { return 1; }
+    int prompt_fold_window() const override { return museglimmer::prompt_fold_window(m_.flags().reproducible); }
+    int prompt_fold_rows() const override { return kRows; }
+    int64_t prompt_fold_read_limit() const override { return kRows; }
+    bool prompt_fold_headless() const override { return true; }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
     int64_t beside_step_tokens() const override { return m_.pack().stq_trunk() ? 256 : model::kStepTokens; }

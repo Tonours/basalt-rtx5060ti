@@ -267,7 +267,7 @@ void SessionRequest::pass_blocks(bool rows) {
 // near the prompt's end: the cut would leave a short part of its own, as at the turn's checkpoint.
 void SessionRequest::limit_parts() {
     const int64_t lag = rt_.session().checkpoint_lag_rows();
-    if (!rt_.session().prefill_pictures_as_text() || rt_.session().prompt_fold_window() > 1 || rt_.session().prefill_yieldable()) return;
+    if (!rt_.session().prefill_pictures_as_text() || lag <= 0 || rt_.session().prefill_yieldable()) return;
     int64_t* late = late_media_;
     for (int64_t* cut : {&media_prefix_at, &media_at})
         if (*cut != turn_at && lag_turn_checkpoint(*cut, *cut, n - 1, lag)) *late++ = std::exchange(*cut, -1);
@@ -281,7 +281,7 @@ Flow SessionRequest::read_to(int64_t to) {
     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
     // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
     int64_t ck_to = part_checkpoint(to) ? to : -1;
-    if (rt_.session().prompt_fold_window() <= 1 && !rt_.session().prefill_yieldable() &&
+    if (!rt_.session().prefill_yieldable() &&
         lag_turn_checkpoint(to, turn_at, n - 1, rt_.session().checkpoint_lag_rows())) {
         ck_to = turn_at;
         to = n - 1;
@@ -918,7 +918,7 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         d.tokens = ids32.data() + at;
         d.n_tokens = keep;
         d.pos = at;
-        d.next_token = &pick;
+        d.next_token = s->prompt_fold_headless() ? nullptr : &pick;
         mark_first_phase(FirstTokenTiming::Other);
         basalt::model::Result r = s->decode_window(d);
         mark_first_phase(FirstTokenTiming::Windows);
