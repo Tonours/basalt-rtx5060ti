@@ -256,7 +256,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
 // depend on the rows beside it and the launch is bitwise one a segment, so each ring holds what its session's own commit of
 // the segment writes. The rows' positions [R][3] were staged by batch_stage; batch_take notes each ring's new end.
 void Session::batch_commit(const model::BatchView& v, float* dacc_o, void* dact_o, float* dk_o, float* dv_o, int32_t* cpos_o,
-                           const int32_t* io_o, const wg::Workspace* ws_o) {
+                           const int32_t* io_o, const wg::Workspace* ws_o, const StqDecodeScratch* stq_o) {
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
     DraftScratch& d = sh_->draft;
@@ -267,6 +267,7 @@ void Session::batch_commit(const model::BatchView& v, float* dacc_o, void* dact_
     int32_t* cpos = cpos_o ? cpos_o : d.cpos;
     const int32_t* io = io_o ? io_o : x_->io;
     const wg::Workspace& ws = ws_o ? *ws_o : sh_->ws;
+    const StqDecodeScratch& stq = stq_o ? *stq_o : sh_->stq;
     const cudaStream_t s = v.stream;
     const int R = v.w.rows, E = g_.n_embd;
     if (dg.stq && !dacc_o) {
@@ -278,11 +279,11 @@ void Session::batch_commit(const model::BatchView& v, float* dacc_o, void* dact_
             to.cell0_dev[i] = io + x_->R + to.segs.row0[i];   // the segment's first position (stage)
             ds[i] = static_cast<Session*>(v.ss[i])->ds_.get();
         }
-        stq_context_layers(w, g_, d, sh_->stq, dacc, to, ds, R, s);
+        stq_context_layers(w, g_, d, stq, dacc, to, ds, R, s);
         return;
     }
     wg::norm_pack(dacc, w.hidden_norm, dg.eps, E, R, dact, nullptr, s);
-    DraftOps ops{w, g_, dact, nullptr, ws, sh_->stq, s};
+    DraftOps ops{w, g_, dact, nullptr, ws, stq, s};
     const spec::dflash2::Shape sh = draft_shape(g_);
     kernels::PrepSegs ps{};
     ps.n = v.n;

@@ -53,6 +53,7 @@ struct DraftWeights {
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
     DraftHead head;                                       ///< the factor of the model's head over a block's rows, if the pack holds it
     std::vector<DraftLayer> layers;
+    bool has_stq = false;
     uint64_t bytes = 0;
 };
 

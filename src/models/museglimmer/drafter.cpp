@@ -52,9 +52,9 @@ void Session::drafter_tap(int j, const float* x, int rows) {
 }
 
 void Session::drafter_tap_into(int j, const float* x, int rows, void* act, float* dacc, float* tmp, const wg::Workspace& ws,
-                               cudaStream_t st) {
+                               cudaStream_t st, const StqDecodeScratch* stq_o) {
     if (!m_.has_drafter()) return;
-    tap_into(m_.drafter(), j, x, rows, g_.n_embd, act, dacc, tmp, ws, x_->stq, st);
+    tap_into(m_.drafter(), j, x, rows, g_.n_embd, act, dacc, tmp, ws, stq_o ? *stq_o : x_->stq, st);
 }
 
 // The later card runs no projection in the split. Its activation holds the last tap and its matrix holds the rest.

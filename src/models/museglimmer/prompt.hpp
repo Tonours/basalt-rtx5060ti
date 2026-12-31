@@ -110,7 +110,7 @@ private:
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
     /// Project the rows in x_f32 (when non-null, FP32 directly for STQ) or packed in dact_ and add to the tap sum.
-    void project_tap(int j, int rows, float* sum, cudaStream_t st, const float* x_f32 = nullptr);
+    void project_tap(int j, int rows, float* sum, cudaStream_t st);
     void* saved_tap(int j) const;
     size_t stage_bytes_ = 0;
     int64_t coded_end_ = 0;            // a global layer's NVFP4 cache is attended as stored up to here, through fp16 past it
