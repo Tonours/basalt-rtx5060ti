@@ -341,8 +341,18 @@ int main(int argc, char** argv) {
             req.sessions = 1;
             req.draft = true;
             req.spec = mg::kRows;
+            req.gpus.cards.resize(2);
+            req.gpus.cards[0].device = 0;
+            req.gpus.cards[1].device = 1;
             check(mg::verify_rows(p, req, false) == mg::kLookupRows,
                   "NVFP4 trunk + STQ drafter keeps full 64-row lookup window");
+            for (int s : {2, 3, 4}) {
+                req.sessions = s;
+                check(mg::verify_rows(p, req, false) == 2 * mg::kRows &&
+                          mg::verify_rows(p, req, true) == mg::kRows,
+                      "NVFP4 trunk + STQ drafter keeps 32-row lookup on one card and 16-row on split for multi-slot");
+            }
+            req.sessions = 1;
             mg::DraftSlab slab;
             check(mg::make_draft_slab(p, slab) && slab.offsets.size() == 14 && slab.slab_bytes > 0,
                   "make_draft_slab packs all 14 STQ drafter tensors into one slab");
@@ -402,10 +412,18 @@ int main(int argc, char** argv) {
             check(p.has_stq && p.stq_trunk() && p.stq_drafter() && !p.drafter_blas,
                   "STQ trunk + STQ drafter sets both trunk and drafter flags");
             model::LoadRequest req;
-            req.sessions = 1;
             req.draft = true;
             req.spec = mg::kRows;
-            check(mg::verify_rows(p, req, false) == 2 * mg::kRows, "STQ trunk + STQ drafter keeps 32-row lookup window");
+            req.gpus.cards.resize(2);
+            req.gpus.cards[0].device = 0;
+            req.gpus.cards[1].device = 1;
+            for (int s : {1, 2, 3, 4}) {
+                req.sessions = s;
+                check(mg::verify_rows(p, req, false) == 2 * mg::kRows,
+                      "STQ trunk + STQ drafter keeps 32-row lookup window on one card across sessions 1..4");
+                check(mg::verify_rows(p, req, true) == (s == 1 ? mg::kLookupRows : mg::kRows),
+                      "STQ trunk + STQ drafter split uses 64-row lookup alone and 16-row for multi-slot");
+            }
         }
         // 4. Mixed context drafter (one non-STQ fc) keeps drafter_blas = true
         {

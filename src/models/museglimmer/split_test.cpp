@@ -65,7 +65,18 @@ int main() {
         check(rows() == kRows, "MXFP8 stays narrow");
         pack.mx8 = false, pack.has_stq = true;
         check(rows() == kLookupRows, "STQ uses wide lookup on a pair");
+        for (int s : {1, 2, 3, 4}) {
+            req.sessions = s;
+            check(verify_rows(pack, req, false) == 2 * kRows, "single-card STQ keeps 32-row lookup across slot counts");
+            if (s > 1) check(rows() == kRows, "multi-slot STQ split keeps the neural width");
+        }
         pack.has_stq = false;
+        for (int s : {1, 2, 3, 4}) {
+            req.sessions = s;
+            check(verify_rows(pack, req, false) == (s == 1 ? kLookupRows : 2 * kRows),
+                  "single-card NVFP4 uses full lookup alone and 32-row lookup across multi-slot counts");
+        }
+        req.sessions = 1;
         req.gpus.cards.resize(3);
         check(rows() == kRows, "a longer split stays narrow");
 
