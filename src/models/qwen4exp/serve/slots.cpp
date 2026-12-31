@@ -153,7 +153,7 @@ Result Engine::privatize_slot(int b, int64_t pos, bool trim_tail) {
         const uint64_t need = basalt::core::session_kv_privatize_bytes(u, pos);
         const int64_t fresh = std::max<int64_t>(0, (int64_t) need - pool_floor_free((int) k));
         if (fresh > 0 && kv_floor > 0 &&
-            !graph_room_side(kv_side((int) k), (uint64_t) fresh, e, "copy-on-write KV prefix", &u, pool_headroom())) {
+            !graph_room_side(kv_side((int) k), (uint64_t) fresh, e, "copy-on-write KV prefix", &u, pool_headroom((int) k))) {
             if (k > 0) regrow_due_ = true;
             return {kv_short ? Status::Refused : Status::Error, e};
         }
@@ -474,7 +474,7 @@ uint64_t Engine::slot_room_wanted(int b, int64_t positions) {
 }
 
 int64_t Engine::room_above_reserve(int side) const {
-    return std::max<int64_t>(0, read_kv_vram_room(side, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom()));
+    return std::max<int64_t>(0, read_kv_vram_room(side, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom(side)));
 }
 
 

@@ -64,6 +64,19 @@ uint64_t batch_first_bytes(bool slot_windows, int rows, uint64_t graph_budget, i
     return b;
 }
 
+uint64_t elastic_first_use_bytes(bool slot_windows, int rows, uint64_t graph_budget, int batch, uint64_t ring_set, uint64_t gran) {
+    if (batch < 2) return 0;
+    uint64_t b = 0;
+    const uint64_t graphs =
+        (uint64_t) basalt::core::Verifier::batch_graph_count(rows) * basalt::core::Verifier::kBatchGraphBytes;
+    if (slot_windows && graphs > graph_budget) b += graphs - graph_budget;
+    if (ring_set > 0) {
+        gran = std::max<uint64_t>(gran, 1);
+        b += (ring_set + gran - 1) / gran * gran * (uint64_t) (batch - 1);
+    }
+    return b;
+}
+
 uint64_t tensor_runtime_bytes(const LateAsk& a, int rows, uint64_t graphs, int batch, uint64_t ring_set,
                               uint64_t gran, int64_t room) {
     const auto late = late_bytes(a, rows, graphs, false);

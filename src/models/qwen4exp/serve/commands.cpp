@@ -187,6 +187,7 @@ Engine::~Engine() {
         if (ver.fold_check_failed()) basalt::log::error("basalt batch", "gdn fold: %s", fs.c_str());
         else basalt::log::info("basalt batch", "gdn fold: %s", fs.c_str());
     }
+    if (loan_return_.state.is_regrow()) loan_return_.state.request_cancel();
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
     {

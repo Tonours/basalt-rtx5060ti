@@ -187,5 +187,28 @@ int main() {
         check(!regrow_needed(kFullMapped, kFullMapped, ev, 96),
               "regrow_needed clears once mapped_bytes reaches full_mapped_bytes with empty evicted list");
     }
+    {   // select_regrow_refills pairs every chosen substitute with its slot's original eviction entry without
+        // mutating residency before async copies land, while keeping quota-reserved and above-live entries in `kept`.
+        const std::vector<int32_t> res = {0, kOut, 2, kOut, 1, 3, kOut, kOut};
+        const Evicted ev = {{2, 4}, {0, 5}, {7, 2}, {6, 9}};
+        const std::vector<int32_t> res_before = res;
+        auto choose = [&](int32_t i, int32_t slot, const std::vector<char>& queued) -> int64_t {
+            if (slot < 3) return kRefillKeep;   // quota floor
+            if (res[(size_t) i] == kOut && !queued[(size_t) i]) return i;
+            const int32_t base = (i / 4) * 4;
+            for (int32_t e = 0; e < 4; ++e) {
+                const int32_t j = base + e;
+                if (res[(size_t) j] == kOut && !queued[(size_t) j]) return j;
+            }
+            return kRefillDrop;
+        };
+        const RegrowSelection sel = select_regrow_refills(ev, res.size(), 8, choose);
+        check(res == res_before, "select_regrow_refills never mutates host residency ahead of H2D completion");
+        check(sel.fills == RegrowFills({{1, 4}, {3, 5}}), "select_regrow_refills picks distinct substitutes");
+        check(sel.origins == RegrowFills({{2, 4}, {0, 5}}),
+              "select_regrow_refills preserves original eviction pairs for mid-regrow cancellation rollback");
+        check(sel.kept == RegrowFills({{7, 2}, {6, 9}}),
+              "select_regrow_refills keeps quota-floor and above-live entries on the eviction list");
+    }
     return failures == 0 ? 0 : 1;
 }

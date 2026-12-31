@@ -28,10 +28,14 @@ bool Engine::round_begin(int running, std::string& e) {
     // round ranks: ranking around the loan-protected experts would pick different victims than the synchronous refill's
     // restored residency. A lone active slot on a multi-slot server overlaps the return with its decode windows (while
     // still surfacing any latched copy failure immediately).
-    if ((loan_return_.residency_pending ||
-         (o.batch > 1 &&
-          (!loan_return_.failed.empty() || ((running > 1 || !reading_claims.empty()) && loan_return_.state.active())))) &&
-        !finish_loan_return(true, e)) return false;
+    if (loan_return_.state.is_regrow()) {
+        if (!finish_loan_return(false, e)) return false;
+    } else if ((loan_return_.residency_pending ||
+                (o.batch > 1 &&
+                 (!loan_return_.failed.empty() || ((running > 1 || !reading_claims.empty()) && loan_return_.state.active())))) &&
+               !finish_loan_return(true, e)) {
+        return false;
+    }
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;
         if (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs) ++bt_drain_upkeep;
@@ -326,10 +330,11 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
     }
     // A multi-slot round waits for the whole publication, never routing around a missing expert; a lone active slot
     // on a multi-slot server overlaps the return with its decode windows when the CPU path covers misses.
-    const bool wait_loan =
-        (o.batch > 1 && (n > 1 || slots_running_ > 1 || !reading_claims.empty() || !loan_return_.failed.empty())) ||
-        !ver.loan_cpu_misses(R);
+    const bool wait_loan = !loan_return_.state.is_regrow() &&
+        ((o.batch > 1 && (n > 1 || slots_running_ > 1 || !reading_claims.empty() || !loan_return_.failed.empty())) ||
+         !ver.loan_cpu_misses(R));
     if (!finish_loan_return(wait_loan, e)) return false;
+    if (!w.piped && loan_return_.state.active()) loan_return_.state.begin_window(drive.d.usage);
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
@@ -356,7 +361,10 @@ bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
         if (rang && drive.d.failed) ch.v0->fold_revoke_window();   // the verifier confirmed a window whose pool failed
         return false;
     }
-    if (loan_return_.state.active()) ++loan_return_.windows;
+    if (loan_return_.state.active()) {
+        if (!w.piped) loan_return_.state.end_window(drive.d.usage);
+        ++loan_return_.windows;
+    }
     const int R = w.R;
     const int n = w.n;
     ch.rows = R;

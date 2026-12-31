@@ -450,6 +450,134 @@ int main() {
         CHECK(!own_buffers_fit(1000, 0, 1001));   // one byte over, with no reserve
         CHECK(!own_buffers_fit(0, 0, 1));         // nothing free and no reserve
     }
+    // Async elastic-KV regrow state machine invariants:
+    //  1) order_regrow_return orders hottest live-routed experts first, then profile rank, then expert id;
+    //  2) neither residency (host_res) nor slot_of (on_published / xcache.restore) advertises an expert before its
+    //     batch event reports Landed;
+    //  3) on_published is idempotent across upload retries;
+    //  4) mid-regrow cancellation (new KV shrink or prompt loan) stops unclaimed batches, joins the worker, publishes
+    //     only the landed prefix, and returns every unlanded slot's original eviction pair even after end_window
+    //     reordering and substitute expert selection;
+    //  5) mid-regrow copy failure returns failed + remaining unlanded origins without corrupting tables.
+    {
+        std::vector<LentEntry> ordered{{2, 12}, {4, 14}, {1, 11}, {0, 10}, {3, 13}};
+        order_regrow_return(ordered, {0.0f, 2.5f, 2.5f, 1.0f}, {1, 3, 0, 2});
+        const std::vector<LentEntry> want_order{{2, 12}, {1, 11}, {3, 13}, {0, 10}, {4, 14}};
+        CHECK(ordered == want_order);
+
+        constexpr int32_t kCount = (int32_t) (3 * kLoanReturnBatch + 5);
+        std::vector<LentEntry> fills, origins;
+        std::vector<uint8_t> weights((size_t) (2 * kCount));
+        std::vector<const uint8_t*> blobs((size_t) (2 * kCount), nullptr);
+        for (int32_t i = 0; i < kCount; ++i) {
+            const int32_t slot = 100 + i;
+            // Even entries refill with a substitute expert (i + kCount) while origins still hold original expert i.
+            const int32_t pick = (i % 2 == 0) ? (i + kCount) : i;
+            fills.emplace_back(pick, slot);
+            origins.emplace_back(i, slot);
+            weights[(size_t) pick] = (uint8_t) ((i * 7 + 3) & 0xff);
+            blobs[(size_t) pick] = &weights[(size_t) pick];
+        }
+
+        LoanReturnState state;
+        state.begin_regrow(fills, origins, blobs.size());
+        CHECK(state.active() && state.is_regrow() && !state.cancelled());
+
+        std::vector<int32_t> residency(blobs.size(), -1);
+        std::vector<int32_t> cache_slot_of(blobs.size(), -1);
+        std::vector<int32_t> restore_calls(blobs.size(), 0);
+        std::vector<int32_t> vram_bytes(200 + kCount, -1);
+
+        auto fill_fn = [&](int32_t expert, int32_t slot, const uint8_t* blob) {
+            CHECK(blob == &weights[(size_t) expert]);
+            // Neither residency nor cache_slot_of may advertise the expert while its H2D copy is running.
+            CHECK(residency[(size_t) expert] == -1 && cache_slot_of[(size_t) expert] == -1);
+            vram_bytes[(size_t) slot] = *blob;
+            return true;
+        };
+        auto on_pub = [&](const std::vector<LentEntry>& entries, size_t pub, size_t land) {
+            for (size_t i = pub; i < land; ++i) {
+                const auto [ex, sl] = entries[i];
+                // Slot bytes must already be in VRAM before slot_of is restored.
+                CHECK(vram_bytes[(size_t) sl] == weights[(size_t) ex]);
+                cache_slot_of[(size_t) ex] = sl;
+                ++restore_calls[(size_t) ex];
+            }
+        };
+
+        // Worker copies batch 0 and batch 1; only batch 0's CUDA event has landed so far.
+        CHECK(state.copy_batch(blobs, fill_fn));
+        FakeLoanEvents ev{{LoanEvent::Landed, LoanEvent::Pending, LoanEvent::Pending, LoanEvent::Pending}};
+        std::vector<LentEntry> unlanded;
+        int upload_tries = 0;
+        CHECK(!state.finish(false, ev, residency, [&] { ++upload_tries; return true; }, on_pub, &unlanded));
+        CHECK(unlanded.empty() && upload_tries == 1 && ev.joins == 0);
+        for (size_t i = 0; i < fills.size(); ++i) {
+            const auto [ex, sl] = fills[i];
+            if (i < kLoanReturnBatch) {
+                CHECK(residency[(size_t) ex] == sl && cache_slot_of[(size_t) ex] == sl && restore_calls[(size_t) ex] == 1);
+            } else {
+                CHECK(residency[(size_t) ex] == -1 && cache_slot_of[(size_t) ex] == -1 && restore_calls[(size_t) ex] == 0);
+            }
+        }
+
+        // Claim batch 1 while a decode window routes an expert near the end of the unclaimed suffix, reordering the tail.
+        std::vector<float> usage(blobs.size(), 0.0f);
+        state.begin_window(usage);
+        CHECK(state.copy_batch(blobs, fill_fn));
+        const int32_t hot_tail_pick = fills.back().first;
+        usage[(size_t) hot_tail_pick] += 4.0f;
+        state.end_window(usage);
+        CHECK(state.entries[2 * kLoanReturnBatch].first == hot_tail_pick);
+
+        // Now a new KV shrink / prefill loan arrives: request_cancel() prevents claiming batch 2 or batch 3.
+        state.request_cancel();
+        CHECK(state.cancelled());
+        CHECK(!state.copy_batch(blobs, fill_fn));
+
+        // Batch 1 finishes on the stream before join returns; simulate a transient first upload failure to verify
+        // on_published idempotence, then complete cancellation rollback.
+        ev.batches[1] = LoanEvent::Landed;
+        int cancel_uploads = 0;
+        const auto landed_on_cancel = state.finish(
+            true, ev, residency, [&] { return ++cancel_uploads >= 2; }, on_pub, &unlanded);
+        CHECK(landed_on_cancel == 2 * kLoanReturnBatch);
+        CHECK(!state.active() && !state.is_regrow() && !state.cancelled() && ev.joins >= 1);
+        CHECK(unlanded.size() == fills.size() - 2 * kLoanReturnBatch);
+
+        // Every landed expert was restored into cache_slot_of exactly once; every unlanded slot stayed unadvertised
+        // and returned its ORIGINAL evicted expert (not the substitute) to vram_evicted, with zero lost slots.
+        std::vector<int> seen_slot((size_t) kCount, 0);
+        for (size_t i = 0; i < 2 * kLoanReturnBatch; ++i) {
+            const auto [ex, sl] = fills[i];
+            CHECK(residency[(size_t) ex] == sl && cache_slot_of[(size_t) ex] == sl && restore_calls[(size_t) ex] == 1);
+            ++seen_slot[(size_t) (sl - 100)];
+        }
+        for (const auto& [orig_ex, sl] : unlanded) {
+            const int32_t idx = sl - 100;
+            CHECK(idx >= (int32_t) (2 * kLoanReturnBatch) && idx < kCount);
+            CHECK(orig_ex == idx);   // original evicted expert preserved across substitute pick + end_window reorder
+            const int32_t sub_pick = fills[(size_t) idx].first;
+            CHECK(residency[(size_t) sub_pick] == -1 && cache_slot_of[(size_t) sub_pick] == -1);
+            ++seen_slot[(size_t) idx];
+        }
+        for (int s : seen_slot) CHECK(s == 1);
+
+        // Mid-regrow copy failure on batch 1: batch 0 publishes, batch 1+ return to unlanded_origins for retry.
+        state.begin_regrow(fills, origins, blobs.size());
+        residency.assign(blobs.size(), -1);
+        cache_slot_of.assign(blobs.size(), -1);
+        restore_calls.assign(blobs.size(), 0);
+        unlanded.clear();
+        FakeLoanEvents fail_ev{{LoanEvent::Landed, LoanEvent::Failed, LoanEvent::Pending, LoanEvent::Pending}};
+        CHECK(state.finish(false, fail_ev, residency, [] { return true; }, on_pub, &unlanded) == kLoanReturnBatch);
+        CHECK(!state.active() && fail_ev.joins == 1 && unlanded.size() == fills.size() - kLoanReturnBatch);
+        for (size_t i = 0; i < kLoanReturnBatch; ++i)
+            CHECK(residency[(size_t) fills[i].first] == fills[i].second &&
+                  cache_slot_of[(size_t) fills[i].first] == fills[i].second);
+        for (size_t i = kLoanReturnBatch; i < fills.size(); ++i)
+            CHECK(residency[(size_t) fills[i].first] == -1 && cache_slot_of[(size_t) fills[i].first] == -1);
+    }
     if (g_fail == 0) std::printf("loan_moves_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }

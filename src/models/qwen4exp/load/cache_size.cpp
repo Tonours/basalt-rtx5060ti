@@ -308,7 +308,16 @@ int cache_size(Context& context) {
                     pf.loan_slot_cap = (int64_t) ((need + cache_slot_bytes - 1) / cache_slot_bytes);
                 }
             }
-            pf.kv_tail_bytes = kv_unbacked;
+            const uint64_t vmm_gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+            const uint64_t elastic_first = (kv_floor > 0 && kv_unbacked > 0)
+                ? elastic_first_use_bytes(slot_windows, rows, (uint64_t) o.window_graph_bytes, o.batch,
+                                          batch_windows && *context.df_on ? context.dflash2->ring_set_bytes() : 0, vmm_gran)
+                : 0;
+            pf.kv_tail_bytes = kv_unbacked > 0
+                ? (uint64_t) basalt::program::kv_tail_bytes((int64_t) (kv_unbacked + elastic_first), reserve_b,
+                                                            slot_windows ? (int64_t) serve::kGraphHeadroom : 0,
+                                                            (int64_t) vmm_gran)
+                : 0;
             pf.peer_exclusive = o.peer_exclusive;
             pf.peer_room = (uint64_t) peer_room_bytes;
             pf.resident_budget = o.resident_budget;
@@ -562,11 +571,18 @@ int cache_size(Context& context) {
     }
     // the elastic KV: what the sessions' unbacked cells would take is the cache's tail, lent back to them on demand,
     // with the reserve and the window graphs' headroom a grow keeps free (what loads after the cache may take them)
-    if (kv_floor > 0) {
+    if (kv_floor > 0 && kv_unbacked > 0) {
         const bool windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+        const int plan_rows = o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
+        const bool batch_df = o.serve && o.batch >= 2 && slot0_is_solo && *context.df_on;
+        const uint64_t tail_gran_u = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const uint64_t elastic_first = o.serve
+            ? elastic_first_use_bytes(windows, plan_rows, (uint64_t) std::max<int64_t>(0, o.window_graph_bytes),
+                                      o.batch, batch_df ? context.dflash2->ring_set_bytes() : 0, tail_gran_u)
+            : 0;
         xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
-            (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
-            (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
+            (int64_t) (kv_unbacked + elastic_first), (int64_t) o.vram_reserve_mib << 20,
+            windows ? (int64_t) serve::kGraphHeadroom : 0, (int64_t) tail_gran_u));
     }
     if (o.expert_cache > 0) {
         // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left
@@ -656,12 +672,21 @@ int cache_size(Context& context) {
                                  "page file lets it use more of the free VRAM",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
     }
-    // the slots wholly or partly under the KV's part of the elastic tail: the ones a full context takes back (the rest
-    // of the tail pays for the reserve and headroom only when VRAM is short, so its experts are planned as held)
-    const int64_t tail_gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-    const int64_t kv_part = std::min<int64_t>(xcache.elastic_bytes(), (int64_t) kv_unbacked / tail_gran * tail_gran);
-    const int64_t kv_tail_slots = xcache.valid() && kv_part > 0
-        ? xcache.full_slots() - xcache.slots_within(xcache.full_bytes() - kv_part) : 0;
+    // Maximum VRAM-resident expert slots that elastic KV and on-demand runtime headroom can reclaim across the
+    // segmented tail, bounded by the cache's minimum working prompt-loan floor.
+    int64_t min_loan_slots = 0;
+    if (!tp_on && o.serve && o.prefill_chunk > 0 && pf_borrow && xcache.valid() && xcache.full_slots() > 0) {
+        const int64_t min_chunk = o.prefill_auto ? 256 : explicit_loan_floor(o.prefill_chunk);
+        min_loan_slots = serve_loans::cache_slots_for(xcache, basalt::prefill::Prefill::bytes_needed(g, ss, min_chunk));
+    }
+    const int64_t min_kv_cache_slots =
+        elastic_kv_min_cache_slots(xcache.full_slots(), min_loan_slots, o.prefill_auto, kMaxLendPct);
+    const int64_t kv_tail_slots = (xcache.valid() && xcache.segmented())
+        ? max_kv_lend_slots(xcache.full_slots(), xcache.full_mapped_bytes(), xcache.elastic_bytes(),
+                            min_kv_cache_slots,
+                            [&](int64_t pos) { return xcache.seg_start_below(pos); },
+                            [&](int64_t keep) { return xcache.slots_after_shrink(keep); })
+        : 0;
     if (kv_tail_slots > 0)
         basalt::log::info("basalt generate", "elastic KV: %lld cells backed per session, the other %.2f GiB of KV are "
                              "the expert cache's last %lld slots until a request needs them",
