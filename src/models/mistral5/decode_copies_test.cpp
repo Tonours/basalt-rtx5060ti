@@ -46,6 +46,7 @@ struct FakeBackend {
     bool sync_free_ok = true;
     int resident_per_layer = 400;   // 112 missing experts per layer -> 3 batches (48 + 48 + 16)
     bool unpinned_draft = false;
+    bool reverse_rank = false;
 
     uint8_t dummy_ram[kLayers] = {};
     std::vector<uint8_t> device_backing;
@@ -81,6 +82,8 @@ struct FakeBackend {
         if (unpinned_draft && layer == DecodePlan::kDraft && expert == resident_per_layer) return {false, nullptr};
         return {false, &dummy_ram[layer]};
     }
+
+    int ranked(int, int r) const { return reverse_rank ? (kExperts - 1 - r) : r; }
 
     bool ensure_stream(std::string& err) {
         if (!stream_ok) {
@@ -283,8 +286,8 @@ void test_single_slot_activation_and_publish() {
     FakeBackend bk;
     bk.resident_per_layer = 400;   // 112 missing experts per layer (~357 MiB/layer)
     const uint64_t layer_bytes = 112ull * kBlob + kPad;
-    // Leave room for exactly 2 layers (draft 28 and routed layer 1) above floor + 512 MiB guard.
-    bk.free_vram = bk.floor + kDecodeCopiesGuard + 2 * layer_bytes + 16 * kMiB;
+    // Leave room for exactly 2 whole layers (draft 28 and routed layer 1) above floor + guard (less than 1 extra blob).
+    bk.free_vram = bk.floor + kDecodeCopiesGuard + 2 * layer_bytes + kBlob - 1;
 
     DecodeCopiesState st;
     st.enable(kBlob, kPad);
@@ -446,18 +449,19 @@ void test_multislot_reclaim_on_kv_growth() {
         return false;
     };
 
-    // Case A: small KV growth (64 MiB) fits inside the 512 MiB guard without touching idle_kept or DecodeCopies.
+    // Case A: small KV growth (64 MiB) fits inside the 192 MiB guard without touching idle_kept or DecodeCopies.
     CHECK(ensure_kv(64 * kMiB, false), "small KV growth fits in guard");
     CHECK(st.active() && idle_kept_bytes == 200 * kMiB, "neither idle_kept nor copies disturbed");
 
-    // Case B: 550 MiB KV growth exceeds remaining 448 MiB guard, but reclaiming empty idle_kept (200 MiB) covers it.
-    CHECK(ensure_kv(550 * kMiB, false), "idle_kept reclamation covers medium KV growth");
+    // Case B: KV growth exceeding remaining guard (128 MiB) is covered by reclaiming empty idle_kept (200 MiB).
+    const uint64_t med_kv = (kDecodeCopiesGuard - 64 * kMiB) + 100 * kMiB;
+    CHECK(ensure_kv(med_kv, false), "idle_kept reclamation covers medium KV growth");
     CHECK(idle_kept_bytes == 0 && st.active(), "empty idle_kept reclaimed before destroying warm DecodeCopies");
 
-    // Case C: 400 MiB KV growth exceeds remaining 98 MiB guard -> releases DecodeCopies cleanly.
+    // Case C: 300 MiB KV growth exceeds remaining 100 MiB headroom -> releases DecodeCopies cleanly.
     const uint64_t epoch_before = st.epoch();
     const int syncs_before = bk.sync_free_calls;
-    CHECK(ensure_kv(400 * kMiB, false), "heavy KV growth releases DecodeCopies and succeeds");
+    CHECK(ensure_kv(300 * kMiB, false), "heavy KV growth releases DecodeCopies and succeeds");
     CHECK(!st.active() && st.size() == 0 && st.data() == nullptr && st.ready() == 0 && !st.held(DecodePlan::kDraft),
           "DecodeCopies fully released on KV pressure");
     CHECK(bk.sync_free_calls == syncs_before + 1, "stream sync + free invoked exactly once");
@@ -564,8 +568,8 @@ void test_tight_vram_rearm_and_oom() {
     FakeBackend bk;
     bk.resident_per_layer = 400;
     const uint64_t layer_bytes = 112ull * kBlob + kPad;
-    // 5 concurrent heavy slots leave VRAM tight: below floor + guard + 1 layer.
-    bk.free_vram = bk.floor + kDecodeCopiesGuard + layer_bytes - 1;
+    // 5 concurrent heavy slots leave VRAM tight: below floor + guard + 1 expert + pad.
+    bk.free_vram = bk.floor + kDecodeCopiesGuard + kBlob + kPad - 1;
 
     DecodeCopiesState st;
     st.enable(kBlob, kPad);
@@ -720,6 +724,83 @@ void test_error_paths() {
     }
 }
 
+void test_partial_layer_packing_and_reclaim() {
+    CHECK(kDecodeCopiesGuard == (192ull << 20), "guard tightened to 192 MiB");
+
+    // Case 1: room smaller than 1 whole MTP layer packs partial MTP in profile rank order.
+    FakeBackend bk;
+    bk.floor = 128 * kMiB;
+    bk.resident_per_layer = 300;   // 212 missing experts per layer (~676 MiB/layer)
+    bk.reverse_rank = true;        // top-ranked cold experts are 511, 510, ...
+    const uint64_t initial_free = 710 * kMiB;   // matches basalt serve's 710 MiB idle VRAM
+    bk.free_vram = initial_free;
+    const uint64_t room = decode_copies_room(initial_free, bk.floor, false, 0);
+    CHECK(room == (710 - 128 - 192) * kMiB, "390 MiB borrowable from 710 MiB free");
+    const size_t expected_n = (size_t) ((room - kPad) / kBlob);
+    CHECK(expected_n > 100 && expected_n < 212, "partial MTP packs >100 cold experts");
+
+    DecodeCopiesState st;
+    st.enable(kBlob, kPad);
+    TableHarness tab;
+    tab.rebuild(bk, st);
+    CHECK(tab.draft_ram_step0(), "MTP starts below 75% resident (300/512)");
+    std::string err;
+
+    for (int w = 0; w < DecodePlan::kDelay; ++w) CHECK(tab.begin_window(bk, st, true, err), "partial warmup");
+    CHECK(st.active() && st.reserved() == (1u << DecodePlan::kDraft), "partial draft layer activated");
+    CHECK(st.size() == expected_n * kBlob + kPad, "exact allocation for partial layer + pad");
+    CHECK(bk.last_log_experts == expected_n, "logged expert count matches partial layer");
+    CHECK(bk.free_vram == initial_free - st.size(), "free VRAM accounts for exact allocation");
+
+    while (st.pending()) {
+        CHECK(st.submit(bk, err), "submit partial batch");
+        CHECK(tab.begin_window(bk, st, true, err), "advance partial batch");
+    }
+    CHECK(st.ready() == (1u << DecodePlan::kDraft) && bk.pad_calls == 1, "partial draft published with pad");
+    // Top-ranked cold experts (511 down to 512 - expected_n) are mapped; uncopied cold expert 300 stays null.
+    CHECK(st.get(DecodePlan::kDraft, 511) == st.data(), "highest-ranked cold expert at base");
+    CHECK(st.get(DecodePlan::kDraft, 512 - (int) expected_n) == st.data() + (expected_n - 1) * kBlob,
+          "last packed cold expert at expected offset");
+    CHECK(st.get(DecodePlan::kDraft, 300) == nullptr, "uncopied cold expert remains null (CPU fallback)");
+    CHECK(tab.mtp_on_card == 300 + (int) expected_n && !tab.draft_ram_step0(),
+          "partial MTP lifts residency above 75% and flips draft_ram_step0");
+
+    // Reclaim on prompt begin returns 100% of VRAM and scrubs all pointers from d_tab.
+    const uint8_t* ptr = st.data();
+    const uint64_t bytes = st.size();
+    CHECK(tab.release_copies(bk, st, err), "reclaim partial layer cleanly");
+    CHECK(!st.active() && st.size() == 0 && bk.free_vram == initial_free, "zero VRAM leak after partial reclaim");
+    CHECK(!tab.has_pointer_in_range(ptr, bytes) && tab.mtp_on_card == 300 && tab.draft_ram_step0(),
+          "d_tab scrubbed and mtp_on_card restored");
+
+    // Case 2: full draft layer + leftover room packs partial layer 1.
+    FakeBackend bk2;
+    bk2.resident_per_layer = 500;   // 12 missing per layer
+    bk2.reverse_rank = true;
+    const uint64_t full_l = 12ull * kBlob + kPad;
+    const uint64_t partial_l1 = 5ull * kBlob + kPad;
+    const uint64_t start_free = bk2.floor + kDecodeCopiesGuard + full_l + partial_l1 + (kBlob - 1);
+    bk2.free_vram = start_free;
+    DecodeCopiesState st2;
+    st2.enable(kBlob, kPad);
+    TableHarness tab2;
+    tab2.rebuild(bk2, st2);
+    for (int w = 0; w < DecodePlan::kDelay; ++w) CHECK(tab2.begin_window(bk2, st2, true, err), "warmup full+partial");
+    CHECK(st2.active() && st2.reserved() == ((1u << DecodePlan::kDraft) | (1u << 1)) &&
+              st2.size() == full_l + partial_l1 && bk2.last_log_experts == 17,
+          "full draft + 5 experts of layer 1 packed");
+    while (st2.pending()) {
+        CHECK(st2.submit(bk2, err), "submit full+partial");
+        CHECK(tab2.begin_window(bk2, st2, true, err), "advance full+partial");
+    }
+    CHECK(st2.ready() == ((1u << DecodePlan::kDraft) | (1u << 1)) && bk2.pad_calls == 2 && st2.epoch() == 2,
+          "both full draft and partial layer 1 published");
+    CHECK(st2.get(1, 511) == st2.data() + full_l && st2.get(1, 507) == st2.data() + full_l + 4 * kBlob &&
+              st2.get(1, 506) == nullptr,
+          "layer 1 partial experts placed after draft pad in rank order");
+    CHECK(tab2.release_copies(bk2, st2, err) && bk2.free_vram == start_free, "full+partial reclaim leaks 0 bytes");
+}
+
 }  // namespace
 
 int main() {
@@ -733,6 +814,7 @@ int main() {
     test_tight_vram_rearm_and_oom();
     test_epoch_and_graph_invalidation();
     test_error_paths();
+    test_partial_layer_packing_and_reclaim();
     std::printf(g_fail ? "mistral5_decode_copies_test: FAIL (%d)\n" : "mistral5_decode_copies_test: PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

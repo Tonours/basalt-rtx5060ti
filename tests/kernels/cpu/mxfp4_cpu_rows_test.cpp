@@ -568,6 +568,18 @@ int check_sparse_down(int H, int FF) {
                         q8_rel = std::max(q8_rel, eq / std::max(1e-3, std::abs(ref)));
                         if (!std::isfinite(v) || ef > 1e-4 + 1e-4 * std::abs(ref)) ++bad_sp;
                     }
+                if (!wide) {
+                    cpu::Mxfp4SparsePlan plan;
+                    cpu::mxfp4_256_sparse_down_plan(ffp + off, nt, FF, plan);
+                    std::vector<std::vector<float>> planned(nt, std::vector<float>(H, -99.f));
+                    float* pout[T];
+                    for (int t = 0; t < nt; ++t) pout[t] = planned[t].data();
+                    for (int r = 0; r < H; r += 64)
+                        cpu::mxfp4_256_sparse_down_rows_planned(w_perm.data(), H, FF, ffp + off, nt, pout, r,
+                                                                std::min(H, r + 64), plan);
+                    for (int t = 0; t < nt; ++t)
+                        if (std::memcmp(pout[t], dn_out[t], (size_t) H * sizeof(float)) != 0) ++bad_sp;
+                }
                 if (wide) {
                     std::vector<std::vector<float>> narrow(nt, std::vector<float>(H));
                     float* out[T];

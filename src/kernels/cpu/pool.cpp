@@ -655,11 +655,13 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     bool any_exl3 = exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type) ||
                     exl3_supported(f.d_type) || stq_pair_supported(f.d_type);
     bool any_stq = stq_pair_supported(f.gu_type) || stq_pair_supported(f.d_type);
-    for (int e = 0; (!any_exl3 || !any_stq) && e < nb; ++e)
+    bool any_sparse = f.sparse_down;
+    for (int e = 0; (!any_exl3 || !any_stq || !any_sparse) && e < nb; ++e)
         if (jobs[e].fmt) {
             any_exl3 = any_exl3 || exl3_supported(jobs[e].fmt->gu_type) || stq_pair_supported(jobs[e].fmt->gu_type) ||
                        exl3_supported(jobs[e].fmt->d_type) || stq_pair_supported(jobs[e].fmt->d_type);
             any_stq = any_stq || stq_pair_supported(jobs[e].fmt->gu_type) || stq_pair_supported(jobs[e].fmt->d_type);
+            any_sparse = any_sparse || jobs[e].fmt->sparse_down;
         }
     const int threads = active_.load(std::memory_order_relaxed) + 1;
     // ALU-bound STQ/EXL3 on hybrid P+E cores benefits from finer work-stealing slices so P-cores absorb more
@@ -722,6 +724,14 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
             }
         }
     }
+    if (any_sparse && !cpu_avx512_novbmi_ok() && cpu_avx2_ok()) {
+        if ((int) sparse_plan_.size() < nb) {
+            sparse_plan_.reserve((size_t) nb);
+            while (sparse_plan_.size() < (size_t) nb)
+                sparse_plan_.emplace_back(std::make_unique<Mxfp4SparsePlan>());
+        }
+        for (int e = 0; e < nb; ++e) sparse_plan_[(size_t) e]->nt = 0;
+    }
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
@@ -746,6 +756,21 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
             for (int b = 0; b < (int) f.n_ff / kExl3Had; ++b)
                 fb.rows_left[b].store(2 * kExl3Had, std::memory_order_relaxed);
             for (int b = 0; b < (int) f.n_embd / kExl3Had; ++b) fb.out_left[b].store(kExl3Had, std::memory_order_relaxed);
+        }
+    }
+    fused_stq_relu2_ = !fused_stq_ && nb > 0 && n_groups_ == 0 && f.relu2_cap > 0.f && f.n_ff % kExl3Had == 0 &&
+                       f.n_ff <= kNativeMaxFF && stq_pair_supported(f.gu_type);
+    for (int e = 0; fused_stq_relu2_ && e < nb; ++e) {
+        const NativeFmt& jf = jobs[e].fmt ? *jobs[e].fmt : f;
+        fused_stq_relu2_ = jf.relu2_cap > 0.f && stq_pair_supported(jf.gu_type) &&
+                           jf.n_ff == f.n_ff && jf.n_embd == f.n_embd;
+    }
+    if (fused_stq_relu2_) {
+        for (int e = 0; e < nb; ++e) {
+            FusedBlocks& fb = fused_blocks_[(size_t) e];
+            fb.blocks_left.store((int) f.n_ff / kExl3Had, std::memory_order_relaxed);
+            for (int b = 0; b < (int) f.n_ff / kExl3Had; ++b)
+                fb.rows_left[b].store(kExl3Had, std::memory_order_relaxed);
         }
     }
     return nb * (fused_gu_parts_ + fused_d_parts_);

@@ -404,7 +404,8 @@ struct TierExperts::Impl {
                 core::ExpertTier::Lookup lk;
                 if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
                 if (DecodePlan::has(log_copies, l))
-                    for (int i = 0; i < nu; ++i) copy_hits += lk.dev[i] == nullptr;
+                    for (int i = 0; i < nu; ++i)
+                        copy_hits += lk.dev[i] == nullptr && copies.get(l, uniq[(size_t) i]) != nullptr;
                 if (!copies.held(l)) tier->promote(l, lk);
                 tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
                 return true;

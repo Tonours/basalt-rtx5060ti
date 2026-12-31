@@ -128,6 +128,9 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
         static const bool avx512 = cpu_avx512_novbmi_ok();
         if (avx512) mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        else if ((size_t) e < sparse_plan_.size())
+            mxfp4_256_sparse_down_rows_planned(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1,
+                                               *sparse_plan_[(size_t) e]);
         else mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
         return;
     }
@@ -167,6 +170,44 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
 }
 
 void ExpertPool::gu_rows_done(int e, int r0, int r1, int which) {
+    if (fused_stq_relu2_) {
+        // Finish each 128-row Hadamard block + AVX2 capped ReLU2 in parallel as soon as its up slices land.
+        FusedBlocks& fb = fused_blocks_[(size_t) e];
+        r0 = (r0 + 31) & ~31;
+        r1 = (r1 + 31) & ~31;
+        for (int b = r0 / kExl3Had; b * kExl3Had < r1; ++b) {
+            const int rows = (std::min)(r1, (b + 1) * kExl3Had) - (std::max)(r0, b * kExl3Had);
+            if (fb.rows_left[b].fetch_sub(rows, std::memory_order_acq_rel) != rows) continue;
+            const ExpertJobMulti& j = mjobs_[e];
+            const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
+            SplitBufMulti& sb = split_multi_[(size_t) e];
+            const Exl3Isa isa = exl3_isa();
+            float* up[MAXT];
+            for (int t = 0; t < j.nt; ++t) up[t] = sb.ff[t];
+            stq_up_finish_relu2_blocks(isa, jf, j.blob, j.nt, up, b, b + 1);
+            if (stq_pair_supported(jf.d_type)) {
+                const int ne = (int) jf.n_embd, nf = (int) jf.n_ff;
+                const uint8_t* suh_d = j.blob + jf.bytes - jf.tail + 2 * (size_t) (ne + nf);
+                Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
+                for (int t = 0; t < j.nt; ++t) stq_prep_blocks(isa, sb.ff[t], suh_d, b, b + 1, eb.d_act[t]);
+            }
+            if (fb.blocks_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                if (jf.sparse_down) {
+                    static const bool avx512 = cpu_avx512_novbmi_ok();
+                    static const bool avx2 = cpu_avx2_ok();
+                    if (!avx512 && avx2 && (size_t) e < sparse_plan_.size()) {
+                        const float* ff[MAXT];
+                        for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+                        mxfp4_256_sparse_down_plan(ff, j.nt, (int) jf.n_ff, *sparse_plan_[(size_t) e]);
+                    }
+                } else if (!stq_pair_supported(jf.d_type)) {
+                    for (int t = 0; t < j.nt; ++t) native_quant_h(jf, sb.ff[t], sb.hq[t]);
+                }
+                fused_[(size_t) e].ready.store(1, std::memory_order_release);
+            }
+        }
+        return;
+    }
     if (!fused_stq_) {
         FusedExpert& fe = fused_[(size_t) e];
         if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -221,7 +262,16 @@ void ExpertPool::native_quantize(int e) {
         float* up[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) up[t] = sb.ff[t];
         stq_up_finish_relu2(isa, jf, mjobs_[e].blob, mjobs_[e].nt, up);
-        if (jf.sparse_down) return;
+        if (jf.sparse_down) {
+            static const bool avx512 = cpu_avx512_novbmi_ok();
+            static const bool avx2 = cpu_avx2_ok();
+            if (!avx512 && avx2 && (size_t) e < sparse_plan_.size()) {
+                const float* ff[MAXT];
+                for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+                mxfp4_256_sparse_down_plan(ff, mjobs_[e].nt, (int) jf.n_ff, *sparse_plan_[(size_t) e]);
+            }
+            return;
+        }
         if (stq_pair_supported(jf.d_type)) {
             const int ne = (int) jf.n_embd, nf = (int) jf.n_ff;
             const uint8_t* suh_d = mjobs_[e].blob + jf.bytes - jf.tail + 2 * (size_t) (ne + nf);
@@ -232,7 +282,16 @@ void ExpertPool::native_quantize(int e) {
         for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(jf, sb.ff[t], sb.hq[t]);
         return;
     }
-    if (jf.sparse_down) return;
+    if (jf.sparse_down) {
+        static const bool avx512 = cpu_avx512_novbmi_ok();
+        static const bool avx2 = cpu_avx2_ok();
+        if (!avx512 && avx2 && (size_t) e < sparse_plan_.size()) {
+            const float* ff[MAXT];
+            for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+            mxfp4_256_sparse_down_plan(ff, mjobs_[e].nt, (int) jf.n_ff, *sparse_plan_[(size_t) e]);
+        }
+        return;
+    }
     if (exl3_supported(jf.gu_type) || stq_pair_supported(jf.gu_type)) {
         const Exl3Isa isa = exl3_isa();
         float* gp[MAXT];

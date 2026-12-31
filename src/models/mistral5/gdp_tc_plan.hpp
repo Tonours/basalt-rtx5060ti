@@ -61,6 +61,7 @@ enum class GdpTcMode {
 
 struct GdpTcPlan {
     GdpTcMode mode = GdpTcMode::None;
+    int chunks = 0;               // chosen chunk count when planned via step-down (0 if unspecified/None)
     uint64_t bytes = 0;           // strip scratch byte size
     uint64_t aligned_bytes = 0;   // 256-byte aligned size when carving from loan tail
     uint64_t loan_used = 0;       // bytes carved from the aligned tail of loan_pool
@@ -88,6 +89,29 @@ inline GdpTcPlan plan_gdp_tc(uint64_t scratch_bytes, uint64_t own_bytes, uint64_
         out.loan_used = take;
         out.loan_offset = pool_end - take;
         out.untouched = out.loan_offset;
+    }
+    return out;
+}
+
+/// Plans strip scratch placement with smooth chunk step-down (`max_chunks -> 64 -> 32 -> 16`) when neither
+/// spare VRAM nor `loan_pool` fits `max_chunks`. `own_fn(bytes)` rounds `bytes` up to device allocation granularity.
+template <class OwnFn>
+inline GdpTcPlan plan_gdp_tc_stepdown(int heads, int max_chunks, uint64_t loan_pool, uint64_t spare, OwnFn&& own_fn) {
+    GdpTcPlan out;
+    out.untouched = loan_pool;
+    if (heads <= 0 || max_chunks < kGdpTcMinChunks) return out;
+    const int steps[4] = {max_chunks, 64, 32, 16};
+    int prev = max_chunks + 1;
+    for (int c : steps) {
+        if (c < kGdpTcMinChunks || c >= prev) continue;
+        prev = c;
+        const uint64_t b = gdp_tc_strip_bytes(heads, c);
+        if (!b) continue;
+        GdpTcPlan tp = plan_gdp_tc(b, own_fn(b), loan_pool, spare);
+        if (tp.mode != GdpTcMode::None) {
+            tp.chunks = c;
+            return tp;
+        }
     }
     return out;
 }
