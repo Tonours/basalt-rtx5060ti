@@ -7,6 +7,7 @@ target_link_libraries(museglimmer_stq_mxfp8 PUBLIC prefill_fp4 ${_gpu_runtime_ta
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
   src/models/museglimmer/kernels/attn_fp4.cu src/models/museglimmer/kernels/attn_win.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/attn_prompt_fp4.cu
+  src/models/museglimmer/kernels/attn_prompt_fp8_swa.cu
   src/models/museglimmer/kernels/glue.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
   src/models/museglimmer/kernels/stq_dense_ws_spec.cu src/models/museglimmer/kernels/stq_dense_rows.cu

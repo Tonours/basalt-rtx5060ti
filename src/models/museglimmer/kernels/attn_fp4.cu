@@ -23,7 +23,8 @@ namespace {
 namespace bk = basalt::kernels;
 
 constexpr int HD = kHeadDim;
-constexpr int kRowsBlock = 8;                                // rows a block takes, a warp each
+constexpr int kRowsBlock = 8;                                // warps per block (256 threads); RG=8 takes 1 row/warp
+constexpr int kRowsBlock16 = 16;                             // wide block: 8 warps x 2 rows/warp = 16 rows/block (256 threads)
 constexpr int kTile = 64, kGroups = kTile / 8;               // keys a tile, and a product's 8 columns in it
 constexpr int kRawRow = HD / 2 + 16;                         // bytes of a staged row: its codes, then two heads' scales
 constexpr int kValRow = 2 * (HD + 8);                        // bytes of a decoded row, padded: ldmatrix without bank conflicts
@@ -31,6 +32,13 @@ constexpr int kRaw = kTile * kRawRow, kVal = kTile * kValRow;
 constexpr int kKeyTiles = 3, kRawTiles = 2, kValTiles = 3;   // staged keys, staged values, decoded values
 constexpr int kTiles = (kKeyTiles + kRawTiles) * kRaw + kValTiles * kVal;
 constexpr int kSmem = kTiles + (int) sizeof(int[kRowsBlock]);   // the tiles, then last_cell's
+// RG=16 SMEM layout: 2 key tiles (10 KiB) + 1 raw tile (5 KiB) + 2 val tiles (34 KiB) + 16-row Q codes (48 KiB) + last_cell
+constexpr int kKeyTiles16 = 2, kRawTiles16 = 1, kValTiles16 = 2;
+constexpr int kTiles16 = (kKeyTiles16 + kRawTiles16) * kRaw + kValTiles16 * kVal;   // 50176 B
+constexpr int kQsmBytes16 = kRowsBlock16 * kTerms * 2 * 32 * 16;                    // 49152 B (48 KiB)
+constexpr int kLastAt16 = kTiles16 + kQsmBytes16;                                   // 99328 B
+constexpr int kSmem16 = kLastAt16 + (int) sizeof(int[kRowsBlock]);                  // 99360 B (97.03 KiB)
+static_assert(kTiles16 % 16 == 0 && kSmem16 <= 99 * 1024, "RG=16 NVFP4 decode block fits within dynamic shared memory");
 constexpr float kShift = 2.f;                                // the weights carry 2^-2: a tile's 64 of them times any cached value stay in fp16
 constexpr Cut kCut = cut_of(KvType::N4, 0);
 using Rows = TileRows<kRawRow, kValRow>;
@@ -242,6 +250,203 @@ __global__ void __launch_bounds__(32 * kRowsBlock, 1) attn_fp4_kernel(Fp4Args a)
     if (on) store_chunk(run, a.out, part_ml(a.rows, a.n_head), (size_t) r * a.n_head + h * kMaxGroup + g, ch, t);
 }
 
+template <int Off>
+__device__ __forceinline__ void lds4(uint32_t (&r)[4], unsigned p) {
+    asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4 + %5];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(p), "n"(Off));
+}
+template <int Off>
+__device__ __forceinline__ void sts4(unsigned p, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    asm volatile("st.shared.v4.b32 [%0 + %1], {%2,%3,%4,%5};"
+                 ::"r"(p), "n"(Off), "r"(r0), "r"(r1), "r"(r2), "r"(r3));
+}
+
+__device__ __forceinline__ void load_query_smem(uint32_t (&q_scale)[kTerms][2], float (&q_unit)[2], unsigned qsm_row,
+                                                const uint32_t* w) {
+    uint32_t v[kTermWords];
+#pragma unroll
+    for (int i = 0; i < kTermWords; i += 4) {
+        const uint4 x = *reinterpret_cast<const uint4*>(w + i);
+        v[i] = x.x, v[i + 1] = x.y, v[i + 2] = x.z, v[i + 3] = x.w;
+    }
+    for_seq<2>([&]<int s>() {
+        for_seq<kTerms>([&]<int m>() {
+            sts4<(s * kTerms + m) * 512>(qsm_row, v[8 * m + 4 * s], v[8 * m + 4 * s + 1], v[8 * m + 4 * s + 2],
+                                         v[8 * m + 4 * s + 3]);
+            q_scale[m][s] = v[8 * kTerms + 2 * m + s];
+        });
+    });
+#pragma unroll
+    for (int e = 0; e < 2; ++e) q_unit[e] = __uint_as_float(v[10 * kTerms + e]) * kLog2e;
+}
+
+template <class At>
+__device__ __forceinline__ void score_smem(float (&s)[kGroups][4], const uint32_t (&q_scale)[kTerms][2], unsigned qsm_row,
+                                           const At& at) {
+#pragma unroll
+    for (int n = 0; n < kGroups; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
+    uint32_t z[kGroups][2];
+    for_seq<kGroups>([&]<int n>() { at.template scales<n>(z[n]); });
+    for_seq<2>([&]<int step>() {
+        unsigned b[4][4];
+        for_seq<4>([&]<int k>() { at.template keys<k, step>(b[k]); });
+        for_seq<kTerms>([&]<int m>() {
+            uint32_t a4[4];
+            lds4<(step * kTerms + m) * 512>(a4, qsm_row);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                mma_nvfp4(s[2 * k], a4, b[k][0], b[k][1], q_scale[m][step], z[2 * k][step]);
+                mma_nvfp4(s[2 * k + 1], a4, b[k][2], b[k][3], q_scale[m][step], z[2 * k + 1][step]);
+            }
+        });
+    });
+}
+
+// Wide RG=16 kernel: 8 warps (256 threads) handle up to 16 rows (2 rows per warp), halving KV DRAM reads on T>=16
+// windows while keeping 255 regs/thread headroom by staging Q codes in SMEM (48 KiB; total SMEM 97.03 KiB <= 99 KiB).
+__global__ void __launch_bounds__(32 * kRowsBlock, 1) attn_fp4_kernel_rg16(Fp4Args a) {
+    extern __shared__ __align__(16) uint8_t sm[];
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int gi = blockIdx.x, ch = blockIdx.y, h = blockIdx.z, r0 = a.g.r0[gi], rn = a.g.rn[gi];
+
+    int kmin = INT_MAX, kmax = -1;
+    int wlo[2] = {0, 0}, whi[2] = {-1, -1};
+#pragma unroll 1
+    for (int j = 0; j < rn; ++j) {
+        const Split sp = split_of(a.pos[r0 + j], 0, kCut);
+        const int at = ch * sp.len;
+        if (at >= sp.n) continue;
+        const int lo = sp.lo + at, hi = sp.lo + min(at + sp.len, sp.n) - 1;
+        kmin = min(kmin, lo), kmax = max(kmax, hi);
+        if (j == warp) wlo[0] = lo, whi[0] = hi;
+        if (j == warp + kRowsBlock) wlo[1] = lo, whi[1] = hi;
+    }
+    if (kmax < 0) return;
+
+    const bool on[2] = {whi[0] >= 0, whi[1] >= 0};
+    const int r[2] = {warp < rn ? r0 + warp : r0, warp + kRowsBlock < rn ? r0 + warp + kRowsBlock : r0};
+    const int t0 = kmin / kTile, t1 = kmax / kTile;
+    const int w0[2] = {wlo[0] / kTile, wlo[1] / kTile};
+    const int w1[2] = {whi[0] / kTile, whi[1] / kTile};
+    const int32_t* tree[2] = {a.tree ? a.tree + (size_t) r[0] * kTreeSlots : nullptr,
+                              a.tree ? a.tree + (size_t) r[1] * kTreeSlots : nullptr};
+    const int own = tree[0] ? tree[0][0] / kTile : INT_MAX;
+    const int s1 = min(t1, own - 1);
+    const int ws1[2] = {min(w1[0], own - 1), min(w1[1], own - 1)};
+
+    const SegKv c = a.kv.c[a.g.seg[gi]];
+    const unsigned base = smem_base(sm);
+    Stage st;
+    st.keys = base, st.raw = st.keys + kKeyTiles16 * kRaw, st.vals = st.raw + kRawTiles16 * kRaw;
+    const int codes = a.n_kv * (HD / 2), zat = codes + (h >> 1) * 16;
+    st.k = static_cast<const uint8_t*>(c.k) + h * (HD / 2), st.v = static_cast<const uint8_t*>(c.v) + h * (HD / 2);
+    st.kz = static_cast<const uint8_t*>(c.k) + zat, st.vz = static_cast<const uint8_t*>(c.v) + zat;
+    const uint32_t cell = (uint32_t) kv_cell_bytes(KvType::N4, a.n_kv, HD);
+    st.ks = c.cs ? (uint32_t) c.cs : cell, st.vs = c.vcs ? (uint32_t) c.vcs : cell;
+    st.h = h, st.tid = tid;
+
+    if (t0 <= s1) {
+        st.load(t0, 0, 0, kmin, kmax);
+        cp_commit();
+    }
+
+    uint32_t q_scale[2][kTerms][2];
+    float q_unit[2][2];
+    const unsigned qsm_row[2] = {base + kTiles16 + (warp * (kTerms * 2 * 32) + lane) * 16,
+                                 base + kTiles16 + ((warp + kRowsBlock) * (kTerms * 2 * 32) + lane) * 16};
+    for_seq<2>([&]<int p>() {
+        load_query_smem(q_scale[p], q_unit[p], qsm_row[p], a.q + term_offset(r[p], h, a.n_head) + lane * kTermWords);
+    });
+
+    Running run[2];
+    clear(run[0]);
+    clear(run[1]);
+    float s[kGroups][4], old[2];
+    const int krow = (lane & 7) + ((lane >> 4) << 3), vrow = lane & 15;
+    const unsigned kbyte = 16 * ((lane >> 3) & 1), zbyte = HD / 2 + 8 * (h & 1), vbyte = 16 * (lane >> 4);
+
+    if (t0 <= s1) {
+        cp_wait<0>();
+        __syncthreads();
+        st.decode(0, 0);
+        __syncthreads();
+        unsigned buf = 0;
+#pragma unroll 1
+        for (int tile = t0; tile <= s1; ++tile) {
+            if (tile < s1) {
+                st.load(tile + 1, buf ^ 1, 0, kmin, kmax);
+                cp_commit();
+            }
+            for_seq<2>([&]<int p>() {
+                if (!on[p] || tile < w0[p] || tile > ws1[p]) return;
+                score_smem(s, q_scale[p], qsm_row[p],
+                           Rows{st.key_tile(buf) + krow * kRawRow + kbyte, st.key_tile(buf) + g * kRawRow + zbyte, 0u});
+                if (tile == w1[p]) mask(s, tile * kTile, t, ChunkKeys{kmin, kmax, wlo[p], whi[p]});
+                soften(s, old, run[p], q_unit[p], kShift);
+                mix(s, old, run[p], Rows{0u, 0u, st.val_tile(buf) + vrow * kValRow + vbyte});
+            });
+            if (tile < s1) {
+                cp_wait<0>();
+                __syncthreads();
+                st.decode(0, buf ^ 1);
+                __syncthreads();
+            }
+            buf ^= 1;
+        }
+    }
+
+    if (own <= t1) {
+        const int first = own * kTile;
+        int my_max = __reduce_max_sync(0xffffffffu, (int) tree_cell(tree[0], min(tree[0][0] + lane, a.pos[r[0]])));
+        if (warp + kRowsBlock < rn)
+            my_max = max(my_max, __reduce_max_sync(0xffffffffu, (int) tree_cell(tree[1], min(tree[1][0] + lane, a.pos[r[1]]))));
+        int* of_warp = reinterpret_cast<int*>(sm + kLastAt16);
+        of_warp[warp] = my_max;
+        __syncthreads();
+        const int last = tree_reduce<kRowsBlock>([&](int w) { return of_warp[w]; }, [](int x, int y) { return max(x, y); });
+        const bool two = last >= first + kTile;
+        st.load(own, 0, 0, first, last);
+        cp_commit();
+        cp_wait<0>();
+        __syncthreads();
+        st.decode(0, 0);
+        if (two) {
+            __syncthreads();
+            st.load(own + 1, 1, 0, first, last);
+            cp_commit();
+            cp_wait<0>();
+            __syncthreads();
+            st.decode(0, 1);
+        }
+        __syncthreads();
+        for_seq<2>([&]<int p>() {
+            if (!on[p]) return;
+#pragma unroll 1
+            for (int tile = max(w0[p], own); tile <= w1[p]; ++tile) {
+                const auto slot = [&](int key) { return (int) tree_cell(tree[p], min(tile * kTile + key, whi[p])) - first; };
+                OwnRows<kGroups> at;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    at.k[k] = st.keys + slot(16 * k + krow) * kRawRow + kbyte;
+                    at.v[k] = st.vals + slot(16 * k + vrow) * kValRow + vbyte;
+                }
+#pragma unroll
+                for (int n = 0; n < kGroups; ++n) at.z[n] = st.keys + slot(8 * n + g) * kRawRow + zbyte;
+                score_smem(s, q_scale[p], qsm_row[p], at);
+                if (tile == w1[p]) mask(s, tile * kTile, t, ChunkKeys{kmin, kmax, wlo[p], whi[p]});
+                soften(s, old, run[p], q_unit[p], kShift);
+                mix(s, old, run[p], at);
+            }
+        });
+    }
+
+    for_seq<2>([&]<int p>() {
+        if (on[p]) store_chunk(run[p], a.out, part_ml(a.rows, a.n_head), (size_t) r[p] * a.n_head + h * kMaxGroup + g, ch, t);
+    });
+}
+
 }  // namespace
 
 void attn_chunks_fp4(const Attn& d, int rows, cudaStream_t st) {
@@ -251,9 +456,27 @@ void attn_chunks_fp4(const Attn& d, int rows, cudaStream_t st) {
     Fp4Args a;
     a.q = reinterpret_cast<const uint32_t*>(d.q), a.pos = d.pos, a.tree = d.tree, a.out = d.scratch;
     a.rows = rows, a.n_head = d.sh.n_head, a.n_kv = d.sh.n_kv, a.kv = d.kv;
-    const dim3 grid((unsigned) row_groups(d.kv, rows, kRowsBlock, a.g), (unsigned) chunk_bound(d.max_keys, kCut), d.first_group ? 1u : (unsigned) d.sh.n_kv);
-    cudaFuncSetAttribute(attn_fp4_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-    bk::launch_pdl(attn_fp4_kernel, grid, dim3(32 * kRowsBlock), (size_t) kSmem, st, a);
+    int max_seg = 0;
+    const int nseg = d.kv.at.n > 0 ? d.kv.at.n : 1;
+    for (int s = 0; s < nseg; ++s) {
+        const int b = d.kv.at.n > 0 ? d.kv.at.row0[s] : 0;
+        const int e = d.kv.at.n > 0 ? d.kv.at.row0[s + 1] : rows;
+        if (e - b > max_seg) max_seg = e - b;
+    }
+    const int chunks = chunk_bound(d.max_keys, kCut);
+    const int n_kv_grid = d.first_group ? 1 : d.sh.n_kv;
+    // Enable RG=16 when segments exceed 8 rows and chunks*kv_heads fills all 36 SMs (18*2=36 at max_keys>=1152),
+    // halving KV DRAM reads on 16-row trees and 32/64-row batches without underfilling short-context grids.
+    const bool use_rg16 = max_seg > kRowsBlock && d.max_keys >= 1152 && (n_kv_grid >= 2 || d.max_keys >= 16384);
+    if (use_rg16) {
+        const dim3 grid((unsigned) row_groups(d.kv, rows, kRowsBlock16, a.g), (unsigned) chunks, (unsigned) n_kv_grid);
+        cudaFuncSetAttribute(attn_fp4_kernel_rg16, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem16);
+        bk::launch_pdl(attn_fp4_kernel_rg16, grid, dim3(32 * kRowsBlock), (size_t) kSmem16, st, a);
+    } else {
+        const dim3 grid((unsigned) row_groups(d.kv, rows, kRowsBlock, a.g), (unsigned) chunks, (unsigned) n_kv_grid);
+        cudaFuncSetAttribute(attn_fp4_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        bk::launch_pdl(attn_fp4_kernel, grid, dim3(32 * kRowsBlock), (size_t) kSmem, st, a);
+    }
     check("attn_chunks_fp4");
 }
 
