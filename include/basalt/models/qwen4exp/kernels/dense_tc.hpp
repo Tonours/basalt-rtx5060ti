@@ -61,8 +61,8 @@ struct DenseSkMmaPlan {
 DenseSkMmaPlan dense_sk_mma_plan(int n_in, int ncols, int n_out0, int n_out1, const void* x, int sms,
                                  bool discrete = false) noexcept;
 /// One half (0: query rows, 1: gate rows) of an int8-row head-paired projection (heads of 512 rows: 256 query, 256
-/// gate) at n_in = 2048, ncols 1..8, 16-byte aligned w and x_q8_1; matches dense_sk bit for bit.  blocks: grid limit
-/// (0: one CTA per 16-row tile for half 0, the gate SM share for half 1).
+/// gate) at n_in = 2048, ncols 1..32, 16-byte aligned w and x_q8_1; matches dense_sk bit for bit.  blocks: grid limit
+/// for ncols <= 8 (0: one CTA per 16-row tile for half 0, the gate SM share for half 1).
 void dense_sk_half(const void* w, float* y, int n_out, const void* x_q8_1, int n_in, int ncols, int half, int blocks,
                    void* stream);
 
