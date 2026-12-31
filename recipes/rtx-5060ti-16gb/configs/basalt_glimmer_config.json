@@ -7,7 +7,7 @@
       "max-context": 262144,
       "kv": "nvfp4",
       "vram-reserve-mib": 256,
-      "max-running": 2,
+      "max-running": 3,
       "spec": 16,
       "vision": "dynamic",
       "media-cache": true,

@@ -1,132 +1,153 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" role="img" aria-label="Tonours/basalt-rtx5060ti vs Basalt Community Benchmarks">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 568" width="960" height="568" role="img" aria-label="Tonours/basalt-rtx5060ti vs Basalt Community Benchmarks (793 Runs)">
 <style>text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }</style>
-<rect width="960" height="560" rx="14" fill="#ffffff"/>
-<text x="24" y="34" fill="#1f2328" font-size="18" font-weight="700">This Fork vs Basalt v0.12.0 Community (395 Official Runs)</text>
-<text x="24" y="54" fill="#656d76" font-size="12">Source: upstream docs/community/runs/ (v0.12.0) · Single RTX 5060 Ti 16 GB (180 W) + Ryzen 7 5700X DDR4 PCIe 4.0</text>
+<rect width="960" height="568" rx="14" fill="#ffffff"/>
+<text x="24" y="34" fill="#1f2328" font-size="18" font-weight="700">This Fork vs Basalt Community (793 Official Runs on origin/main)</text>
+<text x="24" y="54" fill="#57606a" font-size="12">Source: upstream docs/community/runs/ (d7cbd8344) · Single RTX 5060 Ti 16 GB (180 W) + Ryzen 7 5700X DDR4 PCIe 4.0</text>
 <rect x="24" y="66" width="11" height="11" rx="2.5" fill="#2563eb"/>
-<text x="40" y="76" fill="#1f2328" font-size="11" font-weight="700">This fork (1x 5060 Ti)</text>
-<rect x="192" y="66" width="11" height="11" rx="2.5" fill="#d97706"/>
-<text x="208" y="76" fill="#656d76" font-size="11">Top community 5060 Ti / 5070 Ti</text>
-<rect x="415" y="66" width="11" height="11" rx="2.5" fill="#7c3aed"/>
-<text x="431" y="76" fill="#656d76" font-size="11">2x 5060 Ti / RTX 5080 / 285K DDR5</text>
-<rect x="650" y="66" width="11" height="11" rx="2.5" fill="#8c959f"/>
-<text x="666" y="76" fill="#656d76" font-size="11">Community median / 2x 5060 Ti NVFP4</text>
-<rect x="24" y="90" width="912" height="142" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
-<text x="40" y="114" fill="#1f2328" font-size="13.5" font-weight="700">Qwen4-35B-A3B (299 community runs)</text>
-<text x="920" y="114" fill="#1a7f37" font-size="11.5" font-weight="700" text-anchor="end">#1 / 40 on 1x RTX 5060 Ti across all 5 metrics</text>
-<text x="40" y="134" fill="#656d76" font-size="10.5" font-weight="700">pp64K (t/s)</text>
-<text x="182" y="154" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (opt10)</text>
-<rect x="190" y="144" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="144" width="166.4" height="12" rx="3" fill="#2563eb"/>
-<text x="384" y="154" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">12,524</text>
-<text x="434" y="154" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">+13.6%</text>
-<text x="182" y="174" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top 1x 5060 Ti</text>
-<rect x="190" y="164" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="164" width="146.5" height="12" rx="3" fill="#d97706"/>
-<text x="384" y="174" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">11,026</text>
-<text x="182" y="194" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top 2x 5060 Ti (32G)</text>
-<rect x="190" y="184" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="184" width="149.8" height="12" rx="3" fill="#7c3aed"/>
-<text x="384" y="194" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">11,272</text>
-<text x="182" y="214" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Median 1x 5060 Ti</text>
-<rect x="190" y="204" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="204" width="111.2" height="12" rx="3" fill="#8c959f"/>
-<text x="384" y="214" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">8,371</text>
-<text x="488" y="134" fill="#656d76" font-size="10.5" font-weight="700">tg struct (tok/s)</text>
-<text x="630" y="154" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (opt10)</text>
-<rect x="638" y="144" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="144" width="161.5" height="12" rx="3" fill="#2563eb"/>
-<text x="832" y="154" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">868.2</text>
-<text x="882" y="154" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">+66%</text>
-<text x="630" y="174" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top 2x 5060 Ti (32G)</text>
-<rect x="638" y="164" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="164" width="149.1" height="12" rx="3" fill="#7c3aed"/>
-<text x="832" y="174" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">801.6</text>
-<text x="630" y="194" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top 1x 5060 Ti</text>
-<rect x="638" y="184" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="184" width="97.3" height="12" rx="3" fill="#d97706"/>
-<text x="832" y="194" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">522.9</text>
-<text x="630" y="214" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Median 1x 5060 Ti</text>
-<rect x="638" y="204" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="204" width="76.1" height="12" rx="3" fill="#8c959f"/>
-<text x="832" y="214" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">409.3</text>
-<rect x="24" y="242" width="912" height="142" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
-<text x="40" y="266" fill="#1f2328" font-size="13.5" font-weight="700">Muse Glimmer 1.5 30B (39 community runs)</text>
-<text x="920" y="266" fill="#1a7f37" font-size="11.5" font-weight="700" text-anchor="end">#1 / 11 all 16 GB desktop GPUs in prefill (+36% vs RTX 5080)</text>
-<text x="40" y="286" fill="#656d76" font-size="10.5" font-weight="700">pp16K (t/s)</text>
-<text x="182" y="306" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (v18)</text>
-<rect x="190" y="296" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="296" width="171.6" height="12" rx="3" fill="#2563eb"/>
-<text x="384" y="306" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">4,981</text>
-<text x="434" y="306" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">+36%</text>
-<text x="182" y="326" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top RTX 5080 16G</text>
-<rect x="190" y="316" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="316" width="126.1" height="12" rx="3" fill="#7c3aed"/>
-<text x="384" y="326" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">3,661</text>
-<text x="182" y="346" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top RTX 5070 Ti 16G</text>
-<rect x="190" y="336" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="336" width="123.9" height="12" rx="3" fill="#d97706"/>
-<text x="384" y="346" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">3,599</text>
-<text x="182" y="366" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top 2x 5060 Ti NVFP4</text>
-<rect x="190" y="356" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="356" width="113.4" height="12" rx="3" fill="#8c959f"/>
-<text x="384" y="366" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">3,291</text>
-<text x="488" y="286" fill="#656d76" font-size="10.5" font-weight="700">tg struct (tok/s)</text>
-<text x="630" y="306" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top RTX 5070 Ti 16G</text>
-<rect x="638" y="296" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="296" width="174.0" height="12" rx="3" fill="#d97706"/>
-<text x="832" y="306" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">897.9</text>
-<text x="630" y="326" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (v18)</text>
-<rect x="638" y="316" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="316" width="137.4" height="12" rx="3" fill="#2563eb"/>
-<text x="832" y="326" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">709.2</text>
-<text x="882" y="326" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">#2/11</text>
-<text x="630" y="346" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top RTX 5080 16G</text>
-<rect x="638" y="336" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="336" width="132.3" height="12" rx="3" fill="#7c3aed"/>
-<text x="832" y="346" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">682.6</text>
-<text x="630" y="366" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top 2x 5060 Ti NVFP4</text>
-<rect x="638" y="356" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="356" width="63.8" height="12" rx="3" fill="#8c959f"/>
-<text x="832" y="366" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">329.4</text>
-<rect x="24" y="394" width="912" height="142" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
-<text x="40" y="418" fill="#1f2328" font-size="13.5" font-weight="700">Mistral 5 Nano 95B (57 community runs)</text>
-<text x="920" y="418" fill="#1a7f37" font-size="11.5" font-weight="700" text-anchor="end">#1 / 9 on 1x 5060 Ti in pp64K · #1 PCIe 4.0 / DDR4 rig</text>
-<text x="40" y="438" fill="#656d76" font-size="10.5" font-weight="700">pp64K (t/s)</text>
-<text x="182" y="458" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (opt23)</text>
-<rect x="190" y="448" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="448" width="166.8" height="12" rx="3" fill="#2563eb"/>
-<text x="384" y="458" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">6,277</text>
-<text x="434" y="458" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">+12.1%</text>
-<text x="182" y="478" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top 1x 5060 Ti (9900X)</text>
-<rect x="190" y="468" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="468" width="148.8" height="12" rx="3" fill="#d97706"/>
-<text x="384" y="478" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">5,601</text>
-<text x="182" y="498" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Top 2x 5060 Ti (32G)</text>
-<rect x="190" y="488" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="488" width="114.0" height="12" rx="3" fill="#7c3aed"/>
-<text x="384" y="498" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">4,292</text>
-<text x="182" y="518" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Median 1x 5060 Ti</text>
-<rect x="190" y="508" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="190" y="508" width="104.6" height="12" rx="3" fill="#8c959f"/>
-<text x="384" y="518" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">3,937</text>
-<text x="488" y="438" fill="#656d76" font-size="10.5" font-weight="700">tg struct (tok/s)</text>
-<text x="630" y="458" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">1x 5060 Ti (9900X DDR5)</text>
-<rect x="638" y="448" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="448" width="173.1" height="12" rx="3" fill="#d97706"/>
-<text x="832" y="458" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">577.1</text>
-<text x="630" y="478" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">1x 5060 Ti (285K DDR5)</text>
-<rect x="638" y="468" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="468" width="141.0" height="12" rx="3" fill="#7c3aed"/>
-<text x="832" y="478" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">470.1</text>
-<text x="630" y="498" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (5700X DDR4)</text>
-<rect x="638" y="488" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="488" width="131.7" height="12" rx="3" fill="#2563eb"/>
-<text x="832" y="498" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">439.0*</text>
-<text x="882" y="498" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">2.7x med</text>
-<text x="630" y="518" fill="#656d76" font-size="10.5" font-weight="400" text-anchor="end">Median 1x 5060 Ti</text>
-<rect x="638" y="508" width="186" height="12" rx="3" fill="#eaeef2"/>
-<rect x="638" y="508" width="48.5" height="12" rx="3" fill="#8c959f"/>
-<text x="832" y="518" fill="#656d76" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">161.5</text>
-<text x="24" y="550" fill="#656d76" font-size="10.2">Note: Community preset uses kv=int8 (and upstream MXFP8 STQ for Glimmer); this fork uses kv=nvfp4 + W4A4 STQ + 0-spill patches. *Nano 439 t/s clean warmup (419 ABBA mean).</text>
+<text x="40" y="76" fill="#1f2328" font-size="11" font-weight="700">This fork (1x 5060 Ti, d7cbd8344+10WH)</text>
+<rect x="292" y="66" width="11" height="11" rx="2.5" fill="#d97706"/>
+<text x="308" y="76" fill="#57606a" font-size="11">Top other 1x 5060 Ti / 5070 Ti</text>
+<rect x="498" y="66" width="11" height="11" rx="2.5" fill="#7c3aed"/>
+<text x="514" y="76" fill="#57606a" font-size="11">RTX 5080 / 2x 5060 Ti / DDR5 PCIe 5.0</text>
+<rect x="748" y="66" width="11" height="11" rx="2.5" fill="#8c959f"/>
+<text x="764" y="76" fill="#57606a" font-size="11">Category median</text>
+
+<!-- Qwen4 panel -->
+<rect x="24" y="90" width="912" height="146" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="40" y="114" fill="#1f2328" font-size="13.5" font-weight="700">Qwen4-35B-A3B (309 community runs · 41 on 1x RTX 5060 Ti)</text>
+<text x="920" y="114" fill="#1a7f37" font-size="11.5" font-weight="700" text-anchor="end">#1 / 42 on 1x RTX 5060 Ti (5/5 metrics) · #10 / 139 all 16 GB GPUs in struct</text>
+<text x="40" y="134" fill="#57606a" font-size="10.5" font-weight="700">pp16K (t/s)</text>
+
+  <text x="182" y="154" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (opt14)</text>
+  <rect x="190" y="144" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="144" width="172.0" height="12" rx="3" fill="#2563eb"/>
+  <text x="384" y="154" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">12,945</text><text x="438" y="154" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">+17.0%</text>
+
+  <text x="182" y="176" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Top other 5060 Ti (5.0)</text>
+  <rect x="190" y="166" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="166" width="147.0" height="12" rx="3" fill="#d97706"/>
+  <text x="384" y="176" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">11,066</text>
+
+  <text x="182" y="198" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Median 5070 Ti (55)</text>
+  <rect x="190" y="188" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="188" width="138.6" height="12" rx="3" fill="#7c3aed"/>
+  <text x="384" y="198" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">10,429</text>
+
+  <text x="182" y="220" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Median 1x 5060 Ti</text>
+  <rect x="190" y="210" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="210" width="99.6" height="12" rx="3" fill="#8c959f"/>
+  <text x="384" y="220" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace"> 7,495</text>
+<text x="500" y="134" fill="#57606a" font-size="10.5" font-weight="700">tg struct (t/s)</text>
+
+  <text x="640" y="154" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (opt14)</text>
+  <rect x="648" y="144" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="144" width="164.5" height="12" rx="3" fill="#2563eb"/>
+  <text x="842" y="154" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">884.4</text><text x="896" y="154" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">+69.1%</text>
+
+  <text x="640" y="176" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Median RTX 5080 (47)</text>
+  <rect x="648" y="166" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="166" width="144.3" height="12" rx="3" fill="#7c3aed"/>
+  <text x="842" y="176" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">775.8</text>
+
+  <text x="640" y="198" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Median 5070 Ti (55)</text>
+  <rect x="648" y="188" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="188" width="132.1" height="12" rx="3" fill="#d97706"/>
+  <text x="842" y="198" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">710.3</text>
+
+  <text x="640" y="220" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Top other 5060 Ti</text>
+  <rect x="648" y="210" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="210" width="97.3" height="12" rx="3" fill="#8c959f"/>
+  <text x="842" y="220" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">522.9</text>
+
+<rect x="24" y="248" width="912" height="146" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="40" y="272" fill="#1f2328" font-size="13.5" font-weight="700">Muse Glimmer 1.5 30B (44 community runs · 12 on 16 GB GPUs)</text>
+<text x="920" y="272" fill="#1a7f37" font-size="11.5" font-weight="700" text-anchor="end">#1 / 13 all 16 GB GPUs in prefill (+23% vs top RTX 5080) · #4 / 13 in struct</text>
+<text x="40" y="292" fill="#57606a" font-size="10.5" font-weight="700">pp16K (t/s)</text>
+
+  <text x="182" y="312" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (v22 W4A4)</text>
+  <rect x="190" y="302" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="302" width="176.3" height="12" rx="3" fill="#2563eb"/>
+  <text x="384" y="312" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">5,213</text><text x="438" y="312" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">+23.3%</text>
+
+  <text x="182" y="334" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Top RTX 5080 (4)</text>
+  <rect x="190" y="324" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="324" width="143.0" height="12" rx="3" fill="#7c3aed"/>
+  <text x="384" y="334" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">4,228</text>
+
+  <text x="182" y="356" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Top RTX 5070 Ti (8)</text>
+  <rect x="190" y="346" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="346" width="125.9" height="12" rx="3" fill="#d97706"/>
+  <text x="384" y="356" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">3,724</text>
+
+  <text x="182" y="378" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Top 2x 5060 Ti (2)</text>
+  <rect x="190" y="368" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="368" width="111.3" height="12" rx="3" fill="#8c959f"/>
+  <text x="384" y="378" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">3,291</text>
+<text x="500" y="292" fill="#57606a" font-size="10.5" font-weight="700">tg struct (t/s)</text>
+
+  <text x="640" y="312" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Top RTX 5080</text>
+  <rect x="648" y="302" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="302" width="180.1" height="12" rx="3" fill="#7c3aed"/>
+  <text x="842" y="312" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">1,017</text>
+
+  <text x="640" y="334" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (v22)</text>
+  <rect x="648" y="324" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="324" width="126.1" height="12" rx="3" fill="#2563eb"/>
+  <text x="842" y="334" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace"> 712</text><text x="896" y="334" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">+7.7% med</text>
+
+  <text x="640" y="356" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Median 16 GB GPUs</text>
+  <rect x="648" y="346" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="346" width="117.0" height="12" rx="3" fill="#8c959f"/>
+  <text x="842" y="356" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace"> 661</text>
+
+  <text x="640" y="378" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Top 2x 5060 Ti NVFP4</text>
+  <rect x="648" y="368" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="368" width="58.4" height="12" rx="3" fill="#d97706"/>
+  <text x="842" y="378" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace"> 329</text>
+
+<rect x="24" y="406" width="912" height="146" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+<text x="40" y="430" fill="#1f2328" font-size="13.5" font-weight="700">Mistral 5 Nano 95B-A7B (62 community runs · 9 on 1x RTX 5060 Ti)</text>
+<text x="920" y="430" fill="#1a7f37" font-size="11.5" font-weight="700" text-anchor="end">#1 / 10 on 1x 5060 Ti in pp64K (+4.3% vs PCIe 5.0) · #1 on PCIe 4.0 / DDR4</text>
+<text x="40" y="450" fill="#57606a" font-size="10.5" font-weight="700">pp64K (t/s)</text>
+
+  <text x="182" y="470" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (opt28 4.0)</text>
+  <rect x="190" y="460" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="460" width="173.3" height="12" rx="3" fill="#2563eb"/>
+  <text x="384" y="470" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">6,057</text><text x="438" y="470" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">+4.3%</text>
+
+  <text x="182" y="492" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Top 5060 Ti (PCIe 5.0)</text>
+  <rect x="190" y="482" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="482" width="166.1" height="12" rx="3" fill="#7c3aed"/>
+  <text x="384" y="492" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">5,806</text>
+
+  <text x="182" y="514" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">2nd PCIe 4.0 / DDR4</text>
+  <rect x="190" y="504" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="504" width="158.0" height="12" rx="3" fill="#d97706"/>
+  <text x="384" y="514" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">5,522</text>
+
+  <text x="182" y="536" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Median 1x 5060 Ti</text>
+  <rect x="190" y="526" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="190" y="526" width="153.2" height="12" rx="3" fill="#8c959f"/>
+  <text x="384" y="536" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">5,354</text>
+<text x="500" y="450" fill="#57606a" font-size="10.5" font-weight="700">tg conv (t/s)</text>
+
+  <text x="640" y="470" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Top 5060 Ti (DDR5 90G)</text>
+  <rect x="648" y="460" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="460" width="173.6" height="12" rx="3" fill="#7c3aed"/>
+  <text x="842" y="470" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">130.7</text>
+
+  <text x="640" y="492" fill="#1f2328" font-size="10.5" font-weight="700" text-anchor="end">This fork (DDR4 38G)</text>
+  <rect x="648" y="482" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="482" width="143.2" height="12" rx="3" fill="#2563eb"/>
+  <text x="842" y="492" fill="#1f2328" font-size="10.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">107.8</text><text x="896" y="492" fill="#1a7f37" font-size="10" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">#1 DDR4</text>
+
+  <text x="640" y="514" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">2nd PCIe 4.0 / DDR4</text>
+  <rect x="648" y="504" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="504" width="125.5" height="12" rx="3" fill="#d97706"/>
+  <text x="842" y="514" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace"> 94.5</text>
+
+  <text x="640" y="536" fill="#57606a" font-size="10.5" font-weight="400" text-anchor="end">Median 1x 5060 Ti</text>
+  <rect x="648" y="526" width="186" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="648" y="526" width="102.2" height="12" rx="3" fill="#8c959f"/>
+  <text x="842" y="536" fill="#57606a" font-size="10.5" font-weight="400" font-family="ui-monospace,SFMono-Regular,Menlo,monospace"> 76.9</text>
 </svg>

@@ -8,12 +8,12 @@ Conflicts=basalt-glimmer.service basalt-qwen4.service
 LimitMEMLOCK=infinity
 CPUWeight=300
 IOWeight=300
-WorkingDirectory=%h/basalt/nano-opt23
+WorkingDirectory=%h/basalt/nano-opt28
 Environment=LD_LIBRARY_PATH=%h/basalt/src/.venv/lib/python3.12/site-packages/nvidia/cu13/lib
 Environment=PYTHONDONTWRITEBYTECODE=1
 # Do NOT enable GLIBC_TUNABLES=glibc.malloc.hugetlb=1 on 40+ GiB RAM hybrid models (causes kernel THP compaction stalls).
 UnsetEnvironment=GLIBC_TUNABLES
-ExecStart=%h/basalt/nano-opt23/bin/basalt serve --config %h/basalt/basalt_nano_config.json --api-key-file %h/basalt/api-key.txt --expert-profile %h/basalt/profiles/mtp-weighted.prof --pool-workers 8
+ExecStart=%h/basalt/nano-opt28/bin/basalt serve --config %h/basalt/basalt_nano_config.json --api-key-file %h/basalt/api-key.txt --expert-profile %h/basalt/profiles/mtp-weighted.prof --pool-workers 8
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=20

@@ -18,18 +18,20 @@ Sanitized configs, systemd units, OS tuning, and paired ABBA benchmarks for **Mu
 
 ## 2. Optimized Branches in This Fork
 
-| Branch | Target Model | Key Verified Changes | Parity Suites |
+All three branches are rebased onto upstream `jesdga95/basalt` `d7cbd8344` (+124 post-10WH commits) plus all 9 merged `10WH (10x Win Hunt)` PRs (`Risk: Low`):
+
+| Branch | Target Model | Key Verified Changes | Verification |
 |---|---|---|---|
-| **[`glimmer-opt-v18`](../../tree/glimmer-opt-v18)** (`7479c5c56`) | **Muse Glimmer 1.5 30B** | **Basalt `v0.12.0`** (`f3f0a0d9d`) + 3 clean commits: full `v17` STQ-W4A4 stack, 12-warp `attn_prompt_fp4`, `L2::128B+evict_first`, `head_screen.exact`, solo `draft_commit` graph, `+234 MiB` free VRAM & full `524K` KV | **11/11 PASS** |
-| **[`nano-opt23`](../../tree/nano-opt23)** (`175c5d010`) | **Mistral 5 Nano 95B-A7B** | **Basalt `v0.12.0`** (`f3f0a0d9d`) + 5 clean commits: STQ-PAIR1 MTP + 16-lane AVX2 PAIR1, 1-bit Hadamard verify head, `sparse_down`, `kPassChunks=4` single-pass 64K, `v0.12.0` prefill/TC-GDP (`+5.9%` `pp32768`) | **11/11 PASS** |
-| **[`qwen4-opt10`](../../tree/qwen4-opt10)** (`fdec916c2`) | **Qwen4-35B-A3B** | **Basalt `v0.12.0`** (`f3f0a0d9d`) + 2 clean commits: `BASALT_HOST_TUNE=znver3` + plain-AVX2 `nvfp4_avx2_rows.inc` `kMaxT=4` biased `+12` (`-90%` YMM spills) + `STACK:0` on `kv_post_seg_kernel` and 30 GDN `rec_block` layers + `max-running=2`, `vram-reserve-mib=384` (`6,602` GPU experts) | **51/51 PASS** |
+| **[`glimmer-opt-v22`](../../tree/glimmer-opt-v22)** (`f9a44b4ff`) | **Muse Glimmer 1.5 30B** | Upstream `d7cbd8344` (`#3449` direct cross-slot KV copy `-55%` TTFT, parked-restore room wait) + `DraftSlab` (`-32 MiB` VRAM) + 10WH PRs `#2/#4/#5/#8` (MXFP8 SWA prefill, `RG=16`, W4A4 STQ, `mr=3..4` packed drafts) | **6/6 tests + BF16 KLD gate PASS** |
+| **[`qwen4-opt14`](../../tree/qwen4-opt14)** (`06ff26e8f`) | **Qwen4-35B-A3B** | Upstream `d7cbd8344` (`e390f8860` fused single-GPU router/shared gate, `b3e85a126` NVFP4 DFlash 2 spare-row verify, `eb703d591`) + 10WH PRs `#2/#3/#5/#7/#9` (batch GDN/QSA fusion `-16.5% ms/w`, 32-col `i8p_vhead`, 0-spill AVX2/CUDA, `BASALT_HOST_TUNE=znver3`) | **3/3 parity PASS** |
+| **[`nano-opt28`](../../tree/nano-opt28)** (`74922f92d`) | **Mistral 5 Nano 95B-A7B** | Upstream `d7cbd8344` (`8d458785a` lone-slot 16-row copies on `mr>=2`, `7b156b7cd`) + 10WH PRs `#1/#2/#5/#6/#7` (`kPassChunks=4`, `DecodeCopies` +172 MTP, AVX2 streaming `W_down` `0.00 s` stall, `finish_reads` guard) | **5/5 unit/parity PASS** |
 
 ---
 
-## 3. Paired ABBA Results Summary (`basalt-bench --seed 42`, 180 W)
+## 3. Final Benchmarks Summary (`basalt-bench --seed 42`, 180 W)
 
-See the [root README](../../README.md) for the complete hardware table, live coding telemetry, Nest-LLM references, and installation steps.
+See the [root README](../../README.md) for the complete hardware table, live coding telemetry, community rankings (793 official runs), and installation steps.
 
-- **Muse Glimmer 1.5 (`glimmer-opt-v18` vs `v17`, warmed-up ABBA)**: `pp16384` `4,981.0`, `pp32768` `4,783.0`, `pp65536` `4,393.5`, `conv` `150.4` (`+0.80%`), `prose` `117.1`, `struct` `709.2`, **`+234 MiB` free VRAM (`2,145 MiB`)**, full `524,288` KV positions.
-- **Mistral 5 Nano (`nano-opt23` vs `opt22`, paired ABBA)**: `pp16384` `4,284.0`, `pp32768` `6,602.5` (**`+5.9%`**), `pp65536` `6,276.5`, `conv` `102.5` (`107` clean), `prose` `109.5` (`120` clean), `struct` `419.0` (`439` clean, `dl 15.98`).
-- **Qwen4-35B-A3B (`qwen4-opt10` vs `f616ea7a65`, cold paired ABBA)**: `pp16384` `12,284.3` eng / `10,862.3` wall (`+3.83% / +3.26%`), `pp32768` `12,665.5`, `pp65536` `12,524.3`, `struct` `868.2` (`+9.66%` / `-9.40% ms/w`), `prose` `226.0` (`+5.81%`), `conv` `9.70 ms/w` (`-3.99% ms/w`), `grammar` `10.85 ms/w` (`-5.63% ms/w`).
+- **Muse Glimmer 1.5 (`glimmer-opt-v22`, `max-running: 3`)**: `pp16384` `5,213`, `pp65536` `4,582`, `pp131072` `3,903`, solo `conv` `162.4` / `prose` `121.4` / `struct` `711.9`, `4x` conc `conv 356.0` / `prose 288.6` / **`struct 802.5 t/s`**, `14,023 MiB` VRAM (`1,879 MiB` free).
+- **Qwen4-35B-A3B (`qwen4-opt14`)**: `pp16384` **`12,945`**, `pp65536` `12,836`, `pp131072` `12,619`, solo `conv` **`321.3`** / `prose` `241.9` / `struct` **`884.4`** / `grammar` **`329.7`**, `4x` conc **`15.44 ms/w`** (`-16.5%`).
+- **Mistral 5 Nano (`nano-opt28`, `0%` SSD)**: `pp16384` **`4,142`** (`+13.4%`), `pp65536` `6,057`, solo `conv` **`107.8`** / `prose` `112.3` / `struct` **`409.9`**, `2x` conc `134.7 t/s` (`TTFT 0.845 s`, `-15%`).
