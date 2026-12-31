@@ -172,6 +172,107 @@ class ControlCancelTest(unittest.TestCase):
                     eng.proc.kill.assert_called_once()
                 self.assertEqual(eng.slot_busy, [False])
 
+    def test_wake_event_wakes_batch_slot_loop_immediately(self):
+        from serve.engine.process_control import _WAKE
+        for which in ("cancel", "stop_soon"):
+            with self.subTest(which=which):
+                eng = ProcessEngine("unused", [], lazy=True)
+                eng.proc = mock.Mock(stdin=io.StringIO())
+                eng.proc.poll.return_value = None
+                eng.ended, eng.gen, eng.silence_s = False, 1, 0.0
+                eng.batch = 2
+                eng.info = {"continuous": True, "slot_context": 4096}
+                eng.max_context = 4096
+                eng.lines = queue.Queue()
+                eng.slot_q = [queue.Queue(), queue.Queue()]
+                eng.slot_busy = [False, False]
+                eng.slot_held = [0, 0]
+                eng.slot_epoch = [0, 0]
+                eng.slot_used = [0.0, 0.0]
+                eng.slot_drafts = [None, None]
+                eng.slot_order = [0, 1]
+                eng.slot_owner = {}
+                eng.slot_thread = [None, None]
+                eng._yielded = None
+                eng._may_go_solo = lambda *a, **k: False
+                eng.prompt_permits = {}
+                eng.prompt_lock = threading.Lock()
+                eng.wlock = threading.Lock()
+                eng.batch_progress = 0.0
+                sent = []
+                bstop_at = []
+                admitted = threading.Event()
+
+                def fake_send(msg, target=None):
+                    sent.append(msg)
+                    if msg.startswith("PMATCH "):
+                        eng.lines.put("PMATCH 1 0:0 0:0")
+                    elif msg.startswith("BGEN "):
+                        slot = int(msg.split()[1])
+                        eng.lines.put("DONE 0 3 1.0 0.0 length 0 0 0")
+                        eng.lines.put(f"BADM {slot} 2")
+                        # Include a stray _WAKE ahead of real traffic to ensure it is skipped cleanly.
+                        eng.slot_q[slot].put(_WAKE)
+                        admitted.set()
+                    elif msg.startswith("BSTOP "):
+                        bstop_at.append(time.monotonic())
+                        slot = int(msg.split()[1])
+                        eng.slot_q[slot].put(f"BDONE {slot} 0 cancel 1.0")
+
+                eng._send = fake_send
+                eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, len(ids), 1)
+                eng._free_prompt = lambda held: None
+                cancel = WakeEvent()
+                stop_soon = WakeEvent() if which == "stop_soon" else None
+                trigger = stop_soon if which == "stop_soon" else cancel
+                t_fire = []
+
+                def fire():
+                    admitted.wait(2.0)
+                    time.sleep(0.02)
+                    t_fire.append(time.monotonic())
+                    trigger.set()
+
+                th = threading.Thread(target=fire, daemon=True)
+                th.start()
+                list(eng.generate_batched([1, 2, 3], 16, {}, cancel, stop_soon=stop_soon))
+                th.join(2.0)
+                self.assertEqual(len(bstop_at), 1, sent)
+                self.assertLess(bstop_at[0] - t_fire[0], 0.1)
+
+    def test_release_slot_when_done_wakes_immediately_and_skips_stray_wake(self):
+        from serve.engine.process_control import _WAKE
+        eng = ProcessEngine("unused", [], lazy=True)
+        eng.proc = mock.Mock(stdin=io.StringIO())
+        eng.proc.poll.return_value = None
+        eng.ended, eng.gen, eng.silence_s = False, 1, 10.0
+        eng.batch_progress = time.monotonic()
+        eng.wlock = threading.Lock()
+        eng.slot_q, eng.slot_busy = [queue.Queue()], [True]
+        eng.slot_held, eng.slot_epoch = [0], [0]
+        eng.slot_drafts = [None]
+        eng._send = lambda msg, target=None: None
+        # Stray _WAKE before cancel must be ignored rather than crashing on .startswith().
+        eng.slot_q[0].put(_WAKE)
+        cancel = WakeEvent()
+        t_fire = []
+
+        def fire():
+            time.sleep(0.02)
+            t_fire.append(time.monotonic())
+            cancel.set()
+
+        th = threading.Thread(target=fire, daemon=True)
+        th.start()
+        res = eng._release_slot_when_done(0, wait_s=0.0, cancel=cancel)
+        elapsed = time.monotonic() - t_fire[0]
+        th.join(2.0)
+        self.assertIsNone(res)
+        self.assertLess(elapsed, 0.1)
+        # Unblock the background drain thread cleanly.
+        eng.slot_q[0].put(_WAKE)
+        eng.slot_q[0].put("BDONE 0 0 cancel 1.0")
+
 
 if __name__ == "__main__":
     unittest.main()
