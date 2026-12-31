@@ -99,10 +99,28 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     const DraftGeometry& d = g.draft;
     auto w = std::make_unique<DraftWeights>();
     w->g = d;
+    w->has_stq = d.stq;
     const uint64_t before = weight_bytes_;
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
+    DraftSlab dslab;
+    uint8_t* slab_base = nullptr;
+    if (make_draft_slab(pack_, dslab)) {
+        slab_base = static_cast<uint8_t*>(device_buf(dslab.slab_bytes));
+        if (!slab_base) {
+            err = "out of device memory loading drafter STQ slab";
+            return false;
+        }
+    }
+    const auto draft_proj = [&](const std::string& name, int64_t rows, int64_t K, Mat& nv, StqMat& stq) {
+        if (slab_base) {
+            auto it = dslab.offsets.find(name + ".weight");
+            if (it != dslab.offsets.end())
+                return proj_mat_into_dev(name, rows, K, reads, file, slab_base + it->second, dslab.slab_bytes - it->second, nv, stq, err);
+        }
+        return proj_mat(name, rows, K, reads, file, nv, stq, err);
+    };
     for (int j = 0; j < kTaps; ++j)
-        if (!proj_mat("dflash.fc." + std::to_string(j), E, E, reads, file, w->fc[j], w->stq_fc[j], err)) return false;
+        if (!draft_proj("dflash.fc." + std::to_string(j), E, E, w->fc[j], w->stq_fc[j])) return false;
     if (!(w->hidden_norm = f32_of_bf16("dflash.hidden_norm.weight", E, err)) || !(w->norm = f32_of_bf16("dflash.norm.weight", E, err)) ||
         !(w->sel_h = bf16_as_stored("dflash.selector.hidden.weight", d.rank, E, reads, file, err)) ||
         !(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
@@ -119,19 +137,19 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
             return t && t->rate_n > 0;
         };
         const auto conv = [&](const std::string& name, const uint16_t*& as_stored, StqMat& stq) {
-            if (stored_stq(name)) return proj_mat(b + name, dyn, E, reads, file, none, stq, err);
+            if (stored_stq(name)) return draft_proj(b + name, dyn, E, none, stq);
             return (as_stored = bf16_as_stored(b + name + ".weight", dyn, E, reads, file, err)) != nullptr;
         };
         if (stored_stq("attn_qkv")) {
-            if (!proj_mat(b + "attn_qkv", qd + 2 * kd, E, reads, file, none, L.stq_qkv, err)) return false;
+            if (!draft_proj(b + "attn_qkv", qd + 2 * kd, E, none, L.stq_qkv)) return false;
         } else if (!mat(b + "attn_q", qd, E, reads, file, L.q, err) || !mat(b + "attn_k", kd, E, reads, file, L.k, err) ||
                    !mat(b + "attn_v", kd, E, reads, file, L.v, err)) {
             return false;
         }
-        if (!proj_mat(b + "attn_output", E, qd, reads, file, L.o, L.stq_o, err) ||
-            !proj_mat(b + "ffn_gate", d.n_ff, E, reads, file, L.gate, L.stq_gate, err) ||
-            !proj_mat(b + "ffn_up", d.n_ff, E, reads, file, L.up, L.stq_up, err) ||
-            !proj_mat(b + "ffn_down", E, d.n_ff, reads, file, L.down, L.stq_down, err) || !conv("attn_conv", L.conv_a, L.stq_conv_a) ||
+        if (!draft_proj(b + "attn_output", E, qd, L.o, L.stq_o) ||
+            !draft_proj(b + "ffn_gate", d.n_ff, E, L.gate, L.stq_gate) ||
+            !draft_proj(b + "ffn_up", d.n_ff, E, L.up, L.stq_up) ||
+            !draft_proj(b + "ffn_down", E, d.n_ff, L.down, L.stq_down) || !conv("attn_conv", L.conv_a, L.stq_conv_a) ||
             !conv("ffn_conv", L.conv_f, L.stq_conv_f))
             return false;
         if (!L.stq_gate.blob != !L.stq_up.blob) {

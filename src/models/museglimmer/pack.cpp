@@ -276,8 +276,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
-    p.drafter_blas = true;
-    if (p.has_stq_drafter && p.geo.draft.layers > 0) {
+    g.draft.stq = drafter_is_stq(p);
+    p.drafter_blas = !g.draft.stq;
+    if (p.drafter_blas && p.has_stq_drafter && p.geo.draft.layers > 0) {
         bool all_ctx_stq = true;
         int n_tmp = 0;
         for (int j = 0; all_ctx_stq && j < kTaps; ++j) {
@@ -292,7 +293,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         p.drafter_blas = !all_ctx_stq;
     }
-    g.draft.stq = drafter_is_stq(p);
     if (!text_table(p, err)) {
         err = path + ": " + err;
         return false;

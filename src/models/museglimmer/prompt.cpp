@@ -107,6 +107,15 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.inv_down = c.take<float>(C * (F / 128));
             // Keep u_gu separate from mlp_ (stq_.spare): fused STQ prefill holds the attention output in spare across MLP.
             stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
+        } else if (!has_stq && hi_in_one <= qp_bytes) {
+            stq_ = StqPromptScratch{};
+            stq_.max_rows = (int) C;
+            stq_.max_e = max_e;
+            stq_.max_f = max_e;
+            stq_.hi_in = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at) : nullptr;
+            stq_.attn_pool_bytes = attn_pool_bytes;
+            stq_.mlp_pool_bytes = attn_pool_bytes;
+            stq_.inv_in = c.take<float>(C * (size_t) (max_e / 128));
         } else {
             uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
             stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
@@ -116,11 +125,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        if (!g.draft.stq) {
+        if (!g.draft.stq && drafter_blas) {
             // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead on non-STQ
             // single-card runs. On fused STQ runs qp_ already holds the next layer's prepped hi_in before taps run.
             Carve dead{c.base, qp_at};
-            Carve& d = !split && !has_stq && Carve{nullptr, qp_at}.drafter_end(E, C) <= qp_at + attn_pool_bytes ? dead : c;
+            Carve& d = !split && !has_stq && !need_stq_draft && Carve{nullptr, qp_at}.drafter_end(E, C) <= qp_at + attn_pool_bytes ? dead : c;
             wb_ = d.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
             blas_ws_ = d.take<uint8_t>(kBlasWorkspace);
             dact_ = d.take<uint16_t>(C * E);
@@ -191,34 +200,22 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     }
     int dev = 0;
     cudaGetDevice(&dev);
-    const bool later = use_draft && m.cut().split() && dev != m.device();   // [split] a later card: its taps go to the main card's path
-    if (use_draft && !m.geo().draft.stq) {
+    later_split_ = use_draft && m.cut().split() && dev != m.device();   // [split] a later card: its taps go to the main card's path
+    if (use_draft && !m.geo().draft.stq && m.pack().drafter_blas) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             err = "cannot open cuBLAS for the prompt path";
             return false;
         }
         blas_ = h;
-        if (later) {   // its products take the main card's algorithms
+        if (later_split_) {   // [split] a later card: its products take the main card's algorithms
             main_bits_ = std::make_unique<MainCardBlas>();
             if (!main_bits_->init(m.device(), err)) return false;
         }
-        if (m.pack().drafter_blas) {
-            cublasHandle_t h = nullptr;
-            if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
-                err = "cannot open cuBLAS for the prompt path";
-                return false;
-            }
-            blas_ = h;
-            if (later_split_) {   // [split] a later card: its products take the main card's algorithms
-                main_bits_ = std::make_unique<MainCardBlas>();
-                if (!main_bits_->init(m.device(), err)) return false;
-            }
-            cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
-            cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
-        }
+        cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+        cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
     }
-    if (later) {
+    if (later_split_) {
         bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
         const core::OnDevice on(m.device());
         ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;

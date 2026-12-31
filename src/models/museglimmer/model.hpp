@@ -45,7 +45,7 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
         return kRows;
     if (!(req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.mx8))
         return kRows;
-    if (pack.has_stq) return !split && req.sessions <= 2 ? 2 * kRows : kRows;
+    if (pack.stq_trunk()) return split ? (req.sessions <= 1 ? kLookupRows : kRows) : (req.sessions <= 2 ? 2 * kRows : kRows);
     return req.sessions <= 1 ? kLookupRows : kRows;
 }
 
