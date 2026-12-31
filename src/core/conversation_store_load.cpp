@@ -200,7 +200,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     std::vector<ConversationImageKey> all_imgs, imgs;
     std::vector<int64_t> checks;
     std::vector<uint64_t> check_keys, blocks;
-    std::vector<uint8_t> kinds;
+    std::vector<uint8_t> kinds, anchors;
     {
         std::lock_guard<std::mutex> lk(mu_);
         Entry* ep = m.tokens > 0 ? find_entry_locked(m) : nullptr;
@@ -217,6 +217,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         checks = e.checks;
         check_keys = e.check_keys;
         kinds = e.sources;
+        anchors = e.anchors;
         blocks = e.blocks;
         if (!job) {
             hold.name = name;   // first: a copy that throws leaves nothing counted
@@ -236,8 +237,12 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         KvSizes sizes;
         const int64_t n_ids = (int64_t) src.live.ids.size();
         std::vector<int64_t> lens;
-        for (const auto& c : src.checkpoints) lens.push_back((int64_t) c.ids.size());
-        const Cut cut = plan_cut(lens, P);
+        std::vector<uint8_t> anc;
+        for (const auto& c : src.checkpoints) {
+            lens.push_back((int64_t) c.ids.size());
+            anc.push_back(c.anchor ? 1 : 0);
+        }
+        const Cut cut = plan_cut(lens, P, anc);
         if (P != n_ids && cut.live < 0) { error = "conversation store: no state at the match"; return false; }
         const ConversationCheckpoint& state = cut.live < 0 ? src.live : src.checkpoints[(size_t) cut.live];
         auto copy_state = [&](const ConversationCheckpoint& from, ConversationCheckpoint& to) {
@@ -253,11 +258,17 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
             root.used = 0;
             img.checkpoints.push_back(std::move(root));
         }
+        if (cut.anchor >= 0) {
+            ConversationCheckpoint anchor = src.checkpoints[(size_t) cut.anchor];
+            anchor.used = 0;
+            img.checkpoints.push_back(std::move(anchor));
+        }
         if (cut.live >= 0) {
             ConversationCheckpoint at;
             at.ids = img.live.ids;
             at.imgs = img.live.imgs;
             at.source = state.source;
+            at.anchor = state.anchor;
             copy_state(state, at);
             img.checkpoints.push_back(std::move(at));
         }
@@ -300,7 +311,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     }
     // the files of the read: the conversation's, then each block and state file it needs
     std::vector<Opened> opened;
-    opened.reserve(3 + blocks.size());   // no reallocation: parts point into the tables
+    opened.reserve(4 + blocks.size());   // no reallocation: parts point into the tables
     auto fail = [&](const std::string& why, size_t bad) {
         for (auto& f : opened) f.rf->close();
         error = "conversation store: " + name + ": " + why;
@@ -324,7 +335,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     if (!open_file(name, kConversationFile, head.key)) return fail(error, SIZE_MAX);
     const Header h = opened[0].h;
     if (std::memcmp(&h, &head, sizeof h) != 0) return fail("changed on disk", SIZE_MAX);
-    const Cut cut = plan_cut(checks, P);
+    const Cut cut = plan_cut(checks, P, anchors);
     if (P != h.n_ids && cut.live < 0) return fail("no state at the match", SIZE_MAX);
     std::copy(std::begin(h.geometry), std::end(h.geometry), img.geometry.begin());
     img.layer_lo = h.layer_lo;
@@ -343,11 +354,15 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         }
         return true;
     };
-    // the root, and the state at the match: the live one, and a checkpoint of the chain too
-    ConversationCheckpoint root, at;
+    // the root, any pre-thinking turn anchor, and the state at the match: the live one, and a checkpoint of the chain too
+    ConversationCheckpoint root, anchor, at;
     if (cut.root >= 0) {
         root.ids.assign(ids.begin(), ids.begin() + checks[(size_t) cut.root]);
         root.imgs = imgs_below(imgs, checks[(size_t) cut.root]);
+    }
+    if (cut.anchor >= 0) {
+        anchor.ids.assign(ids.begin(), ids.begin() + checks[(size_t) cut.anchor]);
+        anchor.imgs = imgs_below(imgs, checks[(size_t) cut.anchor]);
     }
     std::vector<Part> parts;
     auto state_field = [](ConversationCheckpoint& c, uint32_t kind) -> CheckpointBytes& {
@@ -390,6 +405,11 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         if (!open_part('s', check_keys[(size_t) cut.root], checks[(size_t) cut.root], checks[(size_t) cut.root]))
             return fail(error, opened.size() - 1);
         if (!read_state(opened.size() - 1, 0, root)) return fail("duplicate state section", opened.size() - 1);
+    }
+    if (cut.anchor >= 0) {
+        if (!open_part('s', check_keys[(size_t) cut.anchor], checks[(size_t) cut.anchor], checks[(size_t) cut.anchor]))
+            return fail(error, opened.size() - 1);
+        if (!read_state(opened.size() - 1, 0, anchor)) return fail("duplicate state section", opened.size() - 1);
     }
     // the K/V: each layer's shapes and rates, then its bytes from the blocks below the tail and from the tail
     const int64_t ib = std::max<int64_t>(1, row_cells_);
@@ -549,9 +569,17 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         return j >= 0 && (size_t) j < kinds.size() ? (ConversationCheckpoint::Source) kinds[(size_t) j]
                                                       : ConversationCheckpoint::kTurnEnd;
     };
+    auto anchor_of = [&](int j) {
+        return j >= 0 && (size_t) j < anchors.size() && anchors[(size_t) j] != 0;
+    };
     root.source = source_of(cut.root);
+    root.anchor = anchor_of(cut.root);
+    anchor.source = source_of(cut.anchor);
+    anchor.anchor = anchor_of(cut.anchor);
     at.source = source_of(cut.live);
+    at.anchor = anchor_of(cut.live);
     if (cut.root >= 0) img.checkpoints.push_back(std::move(root));
+    if (cut.anchor >= 0) img.checkpoints.push_back(std::move(anchor));
     if (cut.live >= 0) {
         at.ids = img.live.ids;
         at.imgs = img.live.imgs;

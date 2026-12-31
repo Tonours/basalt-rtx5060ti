@@ -43,6 +43,7 @@ ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Conversat
         if (!whole) { out.rest.push_back(std::move(c)); continue; }
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part = std::move(c.stage_parts[k]);
+            part.source = c.source; part.anchor = c.anchor;
             part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.stage_parts.clear();
             out.parts[k].push_back(std::move(part));
         }
@@ -392,7 +393,7 @@ bool ConversationCache::covers(const SavedConversation& image, const std::vector
     if (!live_key(image.live) && !std::any_of(image.checkpoints.begin(), image.checkpoints.end(), live_key)) return false;
     return std::all_of(checkpoints.begin(), checkpoints.end(), [&](const ConversationCheckpoint& wanted) {
         return std::any_of(image.checkpoints.begin(), image.checkpoints.end(), [&](const ConversationCheckpoint& c) {
-            return c.source == wanted.source && c.ids == wanted.ids && c.imgs == wanted.imgs;
+            return c.source == wanted.source && (!wanted.anchor || c.anchor) && c.ids == wanted.ids && c.imgs == wanted.imgs;
         });
     });
 }

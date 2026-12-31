@@ -46,8 +46,8 @@ struct ConversationCheckpoint {
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     /// The turn end where the chain's latest run of exact continuations began (a request that resumed from a
     /// checkpoint, or read from the start): a template that keeps a turn's reasoning while tool calls go on and drops
-    /// it once the next user message comes renders that next turn's history the same only up to here.  A slot keeps it
-    /// beside its root and latest turn ends.  Not stored by the disk tier.
+    /// it once the next user message comes renders that next turn's history the same only up to here.  Retained beside
+    /// the root and latest turn ends in RAM and on disk.
     bool anchor = false;
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.

@@ -505,13 +505,17 @@ bool SessionRuntime::copy_to_slot(int b, const std::vector<int32_t>&, std::strin
 }
 
 /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.
-bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt) {
+bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt,
+                                   bool anchor) {
     // a session with no running state (running_bytes() == 0, adapter.hpp) has nothing to checkpoint;
     // skip it the way reserve_checkpoints() already does, instead of failing the request with the
     // adapter's "this model keeps no checkpoint"
     if (o.prompt_cache <= 0 || to < 1 || session().running_bytes() == 0) return true;
     ckd_finish();   // the save before this one lands first; one that failed has left the chain
-    if (touch_check(to, source)) return true;
+    if (touch_check(to, source)) {
+        if (anchor) mark_turn_anchor(checks, to);
+        return true;
+    }
     const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
     ConvCheckpoint c;
     if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c)) {
@@ -519,6 +523,10 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
         note_state_refused("a prompt-cache checkpoint", err);
         err.clear();
         return true;
+    }
+    if (anchor && source == ConvCheckpoint::kTurnEnd) {
+        for (ConvCheckpoint& k : checks) k.anchor = false;
+        c.anchor = true;
     }
     keep_check(std::move(c));
     return true;
