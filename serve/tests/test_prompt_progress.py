@@ -185,6 +185,7 @@ class EngineLines(unittest.TestCase):
         eng.progress = eng.prefill_tok_s_mean = None
         eng._last_done = None
         eng._parse_done = lambda line: None
+        eng.CONTROL_BEAT_S = 0.0
         return eng
 
     def test_resume_and_pp_lines(self):
@@ -203,6 +204,7 @@ class EngineLines(unittest.TestCase):
             with self.subTest(command=command):
                 eng = _bare_process_engine(batch=2)
                 eng.info["continuous"] = continuous
+                eng.CONTROL_BEAT_S = 0.0
                 eng._note_live("PL 1 4 10 100.0")
                 seen = []
 
@@ -218,19 +220,19 @@ class EngineLines(unittest.TestCase):
                     elif cmd.startswith(command + " "):
                         seen.append((command, eng.progress, eng.prefill_tok_s_mean))
                         eng.lines.put("PL 2 3 10 200.0")
-                        if continuous:
-                            eng.lines.put("BADM 0 1")
-                            eng.slot_q[0].put("BT 0 65")
-                            eng.slot_q[0].put("BDONE 0 1 length 1.0 0 0 1")
-                        else:
-                            eng.lines.put("T 65")
-                            eng.lines.put("DONE 1 3 1.0 1.0 length 0 0 0")
 
                 eng._hold_prompt, eng._send = hold, send
                 gen = eng.generate_batched([1, 2, 3], 2, {}, threading.Event())
                 self.assertIsNone(next(gen))
                 self.assertEqual(seen, [("hold", (1, 4), 100.0), (command, None, None)])
                 self.assertEqual((eng.progress, eng.prefill_tok_s_mean), ((2, 3), 200.0))
+                if continuous:
+                    eng.lines.put("BADM 0 1")
+                    eng.slot_q[0].put("BT 0 65")
+                    eng.slot_q[0].put("BDONE 0 1 length 1.0 0 0 1")
+                else:
+                    eng.lines.put("T 65")
+                    eng.lines.put("DONE 1 3 1.0 1.0 length 0 0 0")
                 self.assertEqual(next(gen), 65)
                 decoding = eng.progress, eng.prefill_tok_s_mean
                 self.assertEqual(list(gen), [])
@@ -241,8 +243,10 @@ class EngineLines(unittest.TestCase):
     def test_completed_reader_is_not_reported_during_next_prompt_hold(self):
         eng = _bare_process_engine(batch=2, max_context=8192)
         eng.info["continuous"] = True
+        eng.CONTROL_BEAT_S = 0.0
         svc = Service(eng, ByteTokenizer(), ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         held = []
+        active_slot = [0]
 
         def hold(ids, embeddings, expected_gen=None):
             self.assertEqual(expected_gen, eng.gen)
@@ -254,11 +258,8 @@ class EngineLines(unittest.TestCase):
             if cmd.startswith("PMATCH "):
                 eng.lines.put("PMATCH 1 0:0 0:0")
             elif cmd.startswith("BGEN "):
-                slot = int(cmd.split()[1])
+                slot = active_slot[0] = int(cmd.split()[1])
                 eng.lines.put(f"PL {n} {n} 2000 {n / 2}")
-                eng.lines.put(f"BADM {slot} 1")
-                eng.slot_q[slot].put(f"BT {slot} 65")
-                eng.slot_q[slot].put(f"BDONE {slot} 1 length 1.0 0 0 1")
 
         eng._hold_prompt, eng._send = hold, send
         for n in (6000, 5000):
@@ -266,6 +267,10 @@ class EngineLines(unittest.TestCase):
             gen = eng.generate_batched([1] * n, 2, {}, threading.Event())
             self.assertIsNone(next(gen))
             self.assertEqual(svc._prefill_tok_s_mean(), n / 2)
+            slot = active_slot[0]
+            eng.lines.put(f"BADM {slot} 1")
+            eng.slot_q[slot].put(f"BT {slot} 65")
+            eng.slot_q[slot].put(f"BDONE {slot} 1 length 1.0 0 0 1")
             self.assertEqual(list(gen), [65])
             svc.live_reqs.clear()
         self.assertEqual(held, [("prefill", 6000, None, None), ("prefill", 5000, None, None)])
@@ -320,6 +325,7 @@ class EngineLines(unittest.TestCase):
 
         eng = _bare_process_engine(batch=2)
         eng.info["continuous"] = True
+        eng.CONTROL_BEAT_S = 0.0
         eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, len(ids), eng.gen)
         eng._meet = lambda handle, born: ([0, 0], set())
         svc = Service(eng, ByteTokenizer(), ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
@@ -329,15 +335,24 @@ class EngineLines(unittest.TestCase):
             "DONE 0 800 120 0 cancel 0 0 100 0 0 0 0 0 400 0 0 100", "BADM 0 0",
             "RESUME 500 800 4", "PL 650 800 35 4300", "YIELDED 0 650",
             "DONE 0 800 50 0 cancel 0 0 500 0 0 0 0 0 150 0 0 35", "BADM 0 0",
-            "RESUME 550 800 4", "PP 600 800 15 3300", "PP 800 800 70 3500", "T 65",
-            "DONE 1 800 90 1 stop 0 0 550 0 0 0 0 0 250 0 0 70", "BADM 0 0",
+            "RESUME 550 800 4", "PP 600 800 15 3300",
         ):
             eng.lines.put(line)
         prefix_reads = []
         eng._prefix_read = lambda held, at: prefix_reads.append(at)
         eng._shorter_waiting = lambda *args: True
         req = {"stream": True, "return_progress": True}
-        chunks = list(openai_chunks(svc, req, [84] * 800, False, [], 4, threading.Event(), include_usage=True))
+        chunks = []
+        fed_tail = False
+        for c in openai_chunks(svc, req, [84] * 800, False, [], 4, threading.Event(), include_usage=True):
+            chunks.append(c)
+            if not fed_tail and c and c.get("prompt_progress", {}).get("time_ms") == 185:
+                fed_tail = True
+                for line in (
+                    "PP 800 800 70 3500", "T 65",
+                    "DONE 1 800 90 1 stop 0 0 550 0 0 0 0 0 250 0 0 70", "BADM 0 0",
+                ):
+                    eng.lines.put(line)
         progress = [c["prompt_progress"] for c in chunks if c and "prompt_progress" in c]
         self.assertEqual([(p["cache"], p["processed"], p["time_ms"]) for p in progress],
                          [(100, 500, 100), (100, 650, 155), (100, 650, 185), (100, 800, 240)])
