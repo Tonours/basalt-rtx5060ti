@@ -133,7 +133,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kVerifySegMaxT))
                          ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra) {
-        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, v_.batch_seg_max_), cs);
+        if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segf_, (size_t) gi * gdn_floats, std::min(n, v_.segf_cap_), std::min(n, v_.batch_seg_max_), cs);
         else dec_gdn_rec(ra, n, cs);
     };
     const bool gdnf_fork = !stq_any && gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;

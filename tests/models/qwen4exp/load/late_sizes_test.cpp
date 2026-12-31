@@ -157,10 +157,11 @@ int main() {
     la.checkpoint_layers = g.n_layers;
     la.draft_bind = 3ull << 20;
     la.pinned = 40 * GiB;
+    const uint64_t counts32 = (uint64_t) core::Verifier::batch_graph_count(32);
     const uint64_t budget = generate::batch_graph_budget(32, 1ll << 40, true);
     const generate::LateBytes sized = generate::late_bytes(la, 32, budget, false), held = generate::late_bytes(la, 32, budget, true);
-    check(budget == 32ull * (22ull << 20), "the graph budget: 22 MiB for each of 32 rows' counts");
-    check(sized.batch_graphs == budget && held.batch_graphs == 32 * models::qwen4exp::serve::kBatchGraphBytes, "sized at the budget, held as taken");
+    check(budget == counts32 * (22ull << 20), "the graph budget: 22 MiB for each of 32 rows' bucketed counts");
+    check(sized.batch_graphs == budget && held.batch_graphs == counts32 * models::qwen4exp::serve::kBatchGraphBytes, "sized at the budget, held as taken");
     check(sized.windows == generate::window_bytes(la, 32) && sized.windows > 0, "the windows' buffers at the rows");
     check(sized.checkpoint == core::conversation_checkpoint_bytes(g, 0, g.n_layers) + core::kRunningHeadBytes, "the spare running state");
     check(sized.pin_map == core::pin_mapping_bytes(la.pinned), "the locked memory's mapping");
@@ -203,7 +204,7 @@ int main() {
         const auto runtime = [&](uint64_t graphs, int64_t room) {
             return generate::tensor_runtime_bytes(tp, 16, graphs, 2, 10 * mib + 1, gran, room);
         };
-        const uint64_t floor = base + (128 + 12) * mib;
+        const uint64_t floor = base + ((uint64_t) core::Verifier::batch_graph_count(16) * 8 + 12) * mib;
         check(runtime(0, 0) == floor && runtime(64 * mib, 0) == floor, "TP: top up graphs and round the ring once");
         constexpr uint64_t raw = 884752ull * 10240, aligned = 884992ull * 10240;
         const uint64_t room = floor + 30 * mib;

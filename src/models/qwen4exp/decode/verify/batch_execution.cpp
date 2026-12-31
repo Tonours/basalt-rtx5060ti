@@ -22,6 +22,8 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -279,7 +281,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             return false;
         }
     }
-    set_head_keep(0);   // the slots sample with their own parameters: every row exact
+    set_head_keep(batch_head_keep(R));
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const Clock::time_point run0 = Clock::now();
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
@@ -468,7 +470,21 @@ bool Verifier::commit_slots_end(std::string& err) {
 
 int Verifier::batch_head_keep(int S) const {
     using namespace basalt::kernels;
-    if (S <= 0 || last_cap_ > kQwenHeadKeepMaxT) return 0;
+    if (S <= 0 || head_adapted()) return 0;
+    if (tp_sync_ != nullptr) {
+        if (last_cap_ > kQwenHeadKeepMaxT) return 0;
+    } else {
+        if (head_ == nullptr || !head_->loaded()) return 0;
+        if (head_->i8p() != nullptr) {
+            if (last_cap_ > i8p_vhead_columns()) return 0;
+        } else if (head_->planes()) {
+            if (last_cap_ > kGlueMaxT || !q80p_supported((int) g_->n_embd, last_cap_)) return 0;
+        } else {
+            return 0;
+        }
+    }
+    static_assert(kQ80pKeepMax == kI8pKeepMax && kI8pKeepMax == TpSync::kHeadMaxK,
+                  "all screened heads keep up to 64 rows a column");
     bool all_greedy = true;
     bool any_greedy = false;
     int max_k = 1;
@@ -490,7 +506,7 @@ int Verifier::batch_head_keep(int S) const {
         }
     }
     if (all_greedy) return 1;
-    if (any_greedy) return 0;   // mixed greedy + sampled: tp_head_finish only writes m_out for keep == 1 or keep == 0
+    if (any_greedy && tp_sync_ != nullptr) return 0;   // mixed greedy + sampled: tp_head_finish only writes m_out for keep == 1 or keep == 0
     return max_k;
 }
 

@@ -360,7 +360,7 @@ void reject_peer_pair_for_test(int a, int b) {
 // still stepping up from a low-power state: at the low speed a whole round is over before the link reaches its top speed,
 // and the low figure then sizes the whole session.  Rounds repeat while a round's
 // best moves by more than a tenth either way (rising: still stepping up; falling: a disturbed copy). A plateau counts
-// only after a second of rounds: a link resting at its low speed looks flat for the first rounds, and 16 rounds cap the cost.
+// only after 0.15 s of rounds (at least two 1 GiB rounds): a link resting at its low speed looks flat for the first rounds, and 16 rounds cap the cost.
 double probe_h2d_gbps(std::string* samples, const std::function<void()>& quiet) {
     constexpr size_t kBytes = kLinkProbeBytes;
     constexpr int kBursts = 4;
@@ -421,7 +421,7 @@ double probe_h2d_gbps(std::string* samples, const std::function<void()>& quiet) 
         bw = std::max(bw, round_best);
         const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - probe_t0).count();
         if (last) break;
-        if (before > 0.0 && round_best >= before * 0.90 && round_best <= before * 1.10 && elapsed_s >= 1.0) {
+        if (before > 0.0 && round_best >= before * 0.90 && round_best <= before * 1.10 && elapsed_s >= 0.15) {
             if (!quiet) break;
             last = true;
         }

@@ -230,12 +230,13 @@ public:
     static constexpr int kPassRows = 320;
     static int pass_slots(int block) { return std::max(1, std::min(kBatchSlots, kPassRows / block)); }
     /// The block a batch draft of `count` slots runs: the rows a slot's window takes in a full round (the anchor and its drafts),
-    /// plus the anchor's own row, never more than the pack's block.
-    int batch_block(int count) const;
+    /// plus the anchor's own row, never more than the pack's block. When `max_want > 0`, rounds `1 + max_want` up to an
+    /// even block size (matching Glimmer's batch drafter) and clamps to the full-round cap.
+    int batch_block(int count, int max_want = 0) const;
     /// Each session drafts from anchor[i] at pos[i] using its own rings and proposal bank sess[i].
     /// Passes stage readbacks in compact launch order without waiting between passes.
     bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err,
-                     const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
+                     const kernels::CandidateDraw* draws = nullptr, int out_bank = 0, int max_want = 0);
     uint64_t launch_gen() const { return launch_gen_; }
     /// Read compact row i of launch gen. Its first read waits for the entire batch.
     bool take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
