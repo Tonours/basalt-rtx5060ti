@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE, _WAKE, _attach_wake
-from serve.prompt import ADAPTER_KEY, PromptText, room_error
+from serve.prompt import ADAPTER_KEY, PromptContinuation, PromptText, room_error
 
 
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
@@ -70,33 +70,69 @@ class EngineBatch:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self._reset_read()
         self._reset_windows()
-        permit = yield from self._reserve_prompt(cancel)
-        if permit is None:
-            return
-        held = None
-        try:
-            held, n = self._begin_prefix(ids, embeddings, sampling, session, pin_session,
-                                         expected_gen=self.prompt_permits[permit])
-            held["permit"] = permit
-            if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
-                max_new = ids.settle(n, int(max_new), self.max_context)
-                yield None
-            if not (yield from self._wait_prefix(held.get("flight"), cancel)):
+        scope = stamps.get("_prompt_scope") if isinstance(stamps, dict) else None
+        cont = ids if isinstance(ids, PromptContinuation) else None
+        base_ids = cont.base if cont is not None else ids
+        initial_extra = cont.tail if cont is not None else ()
+        keep_handle = scope is not None and isinstance(base_ids, PromptText) and not embeddings
+        reused = (cont is not None and keep_handle and scope.get("base") is base_ids
+                  and scope.get("held") is not None and scope.get("permit") is not None
+                  and base_ids.n is not None
+                  and scope["held"]["gen"] == self.gen and not getattr(self, "starting", False))
+        if reused:
+            held, permit, n = scope["held"], scope["permit"], base_ids.n
+            owned_by_scope = True
+        else:
+            if cont is not None and scope is not None and (scope.get("held") is not None or scope.get("permit") is not None):
+                # Engine restarted between passes: release the stale handle/permit before re-holding base text.
+                old_held = scope.pop("held", None)
+                old_permit = scope.pop("permit", None)
+                scope.pop("base", None)
+                stamps.pop("_prompt_held", None)
+                try:
+                    if old_held is not None:
+                        self._prefix_release(old_held)
+                        self._free_prompt(old_held)
+                finally:
+                    if old_permit is not None:
+                        self._release_prompt(old_permit)
+            permit = yield from self._reserve_prompt(cancel)
+            if permit is None:
                 return
-            yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
-                                              pin_session=pin_session, stamps=stamps)
+            held = None
+            owned_by_scope = False
+        try:
+            if not reused:
+                held, n = self._begin_prefix(base_ids, embeddings, sampling, session, pin_session,
+                                             expected_gen=self.prompt_permits[permit])
+                held["permit"] = permit
+                if keep_handle:
+                    scope.update(held=held, permit=permit, base=base_ids)
+                    stamps["_prompt_held"] = held
+                    owned_by_scope = True
+                if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
+                    max_new = ids.settle(n, int(max_new), self.max_context)
+                    yield None
+                if not (yield from self._wait_prefix(held.get("flight"), cancel)):
+                    return
+            yield from self._generate_batched(base_ids, held, n, max_new, sampling, cancel, embeddings, session,
+                                              stop_soon, pin_session=pin_session, stamps=stamps,
+                                              initial_extra=initial_extra)
         finally:
             try:
                 if held is not None:
                     self._prefix_release(held)
-                    self._free_prompt(held)
+                    held.pop("flight", None)
+                    if not owned_by_scope:
+                        self._free_prompt(held)
             finally:
-                self._release_prompt(permit)
+                if not owned_by_scope:
+                    self._release_prompt(permit)
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
-                          pin_session=False, stamps=None):
+                          pin_session=False, stamps=None, initial_extra=()):
         keys = self.sampling_keys(sampling or {})
-        if isinstance(ids, PromptText) and ids.clip:
+        if isinstance(ids, PromptText) and ids.clip and " clip=1" not in keys:
             keys += " clip=1"
         out: list[int] = []
         pending: list[int] = []
@@ -104,7 +140,8 @@ class EngineBatch:
         eff_prompt: int | None = None
         eff_cap_seen = False
         resume_synced = False
-        extra: list[int] = []         # the tokens an earlier run of this request generated: the held prompt, then these
+        base_extra: list[int] = list(initial_extra)
+        extra: list[int] = list(base_extra)   # continuation tail plus tokens generated by earlier runs of this pass
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
         turns = set()                 # a match of the latest turn belongs to this prompt and epoch only
         adapter = (sampling or {}).get(ADAPTER_KEY) or ""
@@ -122,7 +159,7 @@ class EngineBatch:
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
-            return keys + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
+            return keys + (f" gprompt={n + len(base_extra)}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
 
         def can_yield() -> bool:
             return not embeddings or self.info.get("prefill_yield_media") == 1
@@ -134,7 +171,14 @@ class EngineBatch:
             return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
 
         def meets() -> list[int]:   # what each slot still covers of the prompt: nothing once the slot changed
-            return [m if e == self.slot_epoch[b] else 0 for b, (m, e) in enumerate(zip(meet, epoch))]
+            out_m = [m if e == self.slot_epoch[b] else 0 for b, (m, e) in enumerate(zip(meet, epoch))]
+            if base_extra:
+                hint = self.slot_hint(stamps)
+                if (hint is not None and hint < len(out_m) and hint < len(self.slot_held)
+                        and epoch[hint] == self.slot_epoch[hint] and out_m[hint] >= max(0, n - 1)
+                        and self.slot_held[hint] > out_m[hint]):
+                    out_m[hint] = min(self.slot_held[hint], size() - 1)
+            return out_m
 
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
@@ -341,7 +385,7 @@ class EngineBatch:
                         if cancel.is_set() or soft or left <= 0 or finish in ("stop", "length", "error") or (out and out[-1] in self.eos_ids()):
                             return
                         self._carry_run(runs.carry, runs.first, runs.last0, False, totals=runs.totals, state=runs.state)
-                        extra = list(out)                   # continues in a batch slot
+                        extra = [*base_extra, *out]         # continues in a batch slot
                 ticket = None
                 yielded_read = None
                 watching = False
@@ -677,7 +721,7 @@ class EngineBatch:
                                         self.slot_busy[slot] = False
                                         self.slot_cv.notify_all()
                                 slot, slot_gen = None, None
-                                extra, left = list(out), cap_limit - len(out)
+                                extra, left = [*base_extra, *out], cap_limit - len(out)
                                 solo_again += 1
                                 break
                             return

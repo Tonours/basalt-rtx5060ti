@@ -12,7 +12,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
-from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText
+from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptContinuation, PromptText
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
@@ -193,6 +193,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
             with turn:
                 if hasattr(self.engine, "request_lines"):
                     turn.enter_context(self.engine.request_lines())
+                if hasattr(self.engine, "prompt_scope") and takes_stamps:
+                    turn.enter_context(self.engine.prompt_scope(stamps))
                 if tools and hasattr(parser, "pending_tool_call"):
                     # A retry replaces the parser. Poll the one decoding the current attempt.
                     self.monitor.watch_tool(turn, lambda limit: None if cancel.is_set() else parser.pending_tool_call(limit))
@@ -232,6 +234,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                     if live is not None:
                         live.state = "prompt"
                     prompt, thought = ids, 0            # reasoning tokens so far
+
+                    def _extend_prompt(base, added):
+                        if isinstance(base, PromptText) and base.n is not None and stamps.get("_prompt_held") is not None:
+                            return PromptContinuation(base, added)
+                        return base + added
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
                     soft_stops = "stop_soon" in inspect.signature(self.engine.generate).parameters
                     closed_early = False                # the thinking was already closed once
@@ -702,9 +709,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     max_new -= len(extra) - (eos_dropped if rest_of_ctx else 0)
                                     # Keep the reasoning and progress, without giving the model the broken calls to copy.
                                     if rewrite and call_start is not None:
-                                        prompt = ids + raw_ids[:call_start] + extra
+                                        prompt = _extend_prompt(ids, raw_ids[:call_start] + extra)
                                     else:
-                                        prompt = prompt + seg + extra
+                                        prompt = _extend_prompt(prompt, seg + extra)
                                     parser = self.dialect.parser(thinking if rewrite else False, tools, stream_tools=stream_tools)
                                     detok, tail = Detokenizer(self.tok, self.marks), ""
                                     if not rewrite:    # the markup note already closed the thinking block
@@ -759,8 +766,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
-                        base_len = len(prompt.ids()) if isinstance(prompt, PromptText) else len(prompt)
-                        prompt = prompt + seg + extra
+                        if isinstance(prompt, PromptText):
+                            base_len = (prompt.n if prompt.n is not None and stamps.get("_prompt_held") is not None
+                                        else len(prompt.ids()))
+                        else:
+                            base_len = len(prompt)
+                        prompt = _extend_prompt(prompt, seg + extra)
                         # the engine takes no turn checkpoint inside the reply this prompt now carries
                         reply_at = base_len if reply_at is None else reply_at
                         sampling = {**(sampling or {}), REPLY_KEY: reply_at}
