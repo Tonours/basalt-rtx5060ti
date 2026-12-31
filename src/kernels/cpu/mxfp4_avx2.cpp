@@ -7,11 +7,15 @@
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #define BASALT_MXFP4_VNNI 0
 #define BASALT_MXFP4_EXPORT(name) name##_base
@@ -315,6 +319,127 @@ void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff,
 void mxfp4_256_sparse_down_rows_planned(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                         float* const* out, int r0, int r1, const Mxfp4SparsePlan& plan) {
     sparse_down_impl(w_colmajor, n_embd, n_ff, ff, nt, out, r0, r1, &plan);
+}
+
+namespace {
+
+BASALT_FORCEINLINE void transpose_2x16x16_u8_avx2(__m256i r[16]) {
+    __m256i a[16], b[16], c[16];
+    for (int i = 0; i < 8; ++i) {
+        a[2 * i + 0] = _mm256_unpacklo_epi8(r[2 * i + 0], r[2 * i + 1]);
+        a[2 * i + 1] = _mm256_unpackhi_epi8(r[2 * i + 0], r[2 * i + 1]);
+    }
+    for (int g = 0; g < 4; ++g) {
+        b[4 * g + 0] = _mm256_unpacklo_epi16(a[4 * g + 0], a[4 * g + 2]);
+        b[4 * g + 1] = _mm256_unpackhi_epi16(a[4 * g + 0], a[4 * g + 2]);
+        b[4 * g + 2] = _mm256_unpacklo_epi16(a[4 * g + 1], a[4 * g + 3]);
+        b[4 * g + 3] = _mm256_unpackhi_epi16(a[4 * g + 1], a[4 * g + 3]);
+    }
+    for (int g = 0; g < 2; ++g) {
+        for (int j = 0; j < 4; ++j) {
+            c[8 * g + 2 * j + 0] = _mm256_unpacklo_epi32(b[8 * g + j], b[8 * g + 4 + j]);
+            c[8 * g + 2 * j + 1] = _mm256_unpackhi_epi32(b[8 * g + j], b[8 * g + 4 + j]);
+        }
+    }
+    for (int j = 0; j < 8; ++j) {
+        r[2 * j + 0] = _mm256_unpacklo_epi64(c[j], c[8 + j]);
+        r[2 * j + 1] = _mm256_unpackhi_epi64(c[j], c[8 + j]);
+    }
+}
+
+BASALT_FORCEINLINE __m256i load_two_128(const uint8_t* lo, const uint8_t* hi) {
+    const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lo));
+    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hi));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1);
+}
+
+BASALT_FORCEINLINE void permute_chunk_group_avx2(const uint8_t* src, uint8_t* g_dst, int n_embd, size_t row_bytes,
+                                                 size_t col_stride, int ch, int cg) {
+    const int r_lo_base = ch * 64;
+    const int r_hi_base = r_lo_base + 32;
+    const size_t ch_off = (size_t) ch * 32u;
+    const size_t cg_off = (size_t) cg * 17u;
+    uint8_t* cols = g_dst + (size_t) n_embd;
+    const uint8_t* p_lo = src + (size_t) r_lo_base * row_bytes + cg_off;
+    const uint8_t* p_hi = src + (size_t) r_hi_base * row_bytes + cg_off;
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i mf0 = _mm256_set1_epi8(static_cast<char>(0xF0));
+    __m256i lo[16], hi[16];
+    for (int i = 0; i < 16; ++i) {
+        const size_t r0 = (size_t) i * row_bytes;
+        const size_t r1 = (size_t) (i + 16) * row_bytes;
+        g_dst[r_lo_base + i] = p_lo[r0];
+        g_dst[r_lo_base + i + 16] = p_lo[r1];
+        g_dst[r_hi_base + i] = p_hi[r0];
+        g_dst[r_hi_base + i + 16] = p_hi[r1];
+        const __m256i vlo = load_two_128(p_lo + r0 + 1u, p_lo + r1 + 1u);
+        const __m256i vhi = load_two_128(p_hi + r0 + 1u, p_hi + r1 + 1u);
+        lo[i] = _mm256_or_si256(_mm256_and_si256(vlo, m0f), _mm256_slli_epi16(_mm256_and_si256(vhi, m0f), 4));
+        hi[i] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(vlo, 4), m0f), _mm256_and_si256(vhi, mf0));
+    }
+    // Each 256-bit in-lane transpose packs k=0..15 in lane 0 and k=16..31 in lane 1: 32 contiguous bytes per column.
+    transpose_2x16x16_u8_avx2(lo);
+    for (int m = 0; m < 16; ++m)
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(cols + (size_t) m * col_stride + ch_off), lo[m]);
+    transpose_2x16x16_u8_avx2(hi);
+    for (int m = 0; m < 16; ++m)
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(cols + (size_t) (m + 16) * col_stride + ch_off), hi[m]);
+}
+
+BASALT_FORCEINLINE uint8_t* align64(uint8_t* p) {
+    return reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p) + 63u) & ~uintptr_t(63));
+}
+
+}  // namespace
+
+void mxfp4_256_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff, bool stream) {
+    if (!down_blob || !mxfp4_sparse_down_fits(n_embd, n_ff)) return;
+    const int n_groups = n_ff / 32;
+    const int n_chunks = n_embd / 64;
+    const size_t total = (size_t) n_embd * (size_t) n_groups * 17u;
+    thread_local std::vector<uint8_t> tmp;
+    if (tmp.size() < total + 64u) tmp.resize(total + 64u);
+    uint8_t* src = align64(tmp.data());
+    std::memcpy(src, down_blob, total);
+
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    const size_t row_bytes = (size_t) n_groups * 17u;
+
+    if (!stream) {
+        // Cached L2-tiled writeback for on-demand misses (keeps the permuted expert hot in L2/L3 for immediate use).
+        constexpr int kGroupTile = 4;
+        for (int cg0 = 0; cg0 < n_groups; cg0 += kGroupTile) {
+            const int cg1 = std::min(n_groups, cg0 + kGroupTile);
+            for (int ch = 0; ch < n_chunks; ++ch)
+                for (int cg = cg0; cg < cg1; ++cg)
+                    permute_chunk_group_avx2(src, down_blob + (size_t) cg * group_bytes, n_embd, row_bytes, col_stride,
+                                             ch, cg);
+        }
+        return;
+    }
+
+    // Bulk cold-DRAM path: assemble one group in an L1-resident scratch buffer and stream it straight to down_blob
+    // with non-temporal stores, eliminating read-for-ownership DRAM traffic and L3 pollution.
+    thread_local std::vector<uint8_t> gbuf;
+    if (gbuf.size() < group_bytes + 64u) gbuf.resize(group_bytes + 64u);
+    uint8_t* gb = align64(gbuf.data());
+    for (int cg = 0; cg < n_groups; ++cg) {
+        for (int ch = 0; ch < n_chunks; ++ch)
+            permute_chunk_group_avx2(src, gb, n_embd, row_bytes, col_stride, ch, cg);
+        uint8_t* out = down_blob + (size_t) cg * group_bytes;
+        size_t i = 0;
+        const size_t lead = (32u - (reinterpret_cast<uintptr_t>(out) & 31u)) & 31u;
+        if (lead && lead <= group_bytes) {
+            std::memcpy(out, gb, lead);
+            i = lead;
+        }
+        for (; i + 32u <= group_bytes; i += 32u)
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(out + i),
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(gb + i)));
+        if (i < group_bytes) std::memcpy(out + i, gb + i, group_bytes - i);
+    }
+    _mm_sfence();
 }
 
 }  // namespace basalt::kernels::cpu

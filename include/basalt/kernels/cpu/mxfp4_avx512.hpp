@@ -32,6 +32,9 @@ bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept;
 /// expert GEMM (Product::colmajor_w4) all read this one layout, so a permuted matrix needs no copy back. Plain C++
 /// (expert_layout.cpp): every build has it, AVX-512 or not.
 void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff);
+/// Same bit-exact permutation as mxfp4_permute_down_colmajor, using non-temporal stores on AVX2 to avoid
+/// read-for-ownership DRAM traffic during bulk cold-RAM startup transforms.
+void mxfp4_permute_down_colmajor_stream(uint8_t* down_blob, int n_embd, int n_ff);
 
 /// out[t][r] = sum_c w[r][c] * ff[t][c] in FP32 for rows [r0, r1) (multiples of 64) of a column-major W_down
 /// (mxfp4_permute_down_colmajor), reading only the columns where some token's ff[t][c] != 0. AVX-512 only

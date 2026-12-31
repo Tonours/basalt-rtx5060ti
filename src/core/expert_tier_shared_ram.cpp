@@ -254,9 +254,17 @@ bool ExpertTier::load_shared_ram(core::LoadPlan& plan) {
         ram_t0_ = std::chrono::steady_clock::now();
         if (shared_owner_) {
             const int experts_file = plan.file_fd(s_.fd);
-            for (int l = 0; l < n_layers_; ++l)
-                for (int e = 0; e < n_expert_; ++e)
-                    plan.add({experts_file, blob_off_at(l, e), blob_bytes_at(l, e), nullptr, -1, ram_ptr(l, e)});
+            const bool prepermute = start_sparse_down_queue();
+            for (int l = 0; l < n_layers_; ++l) {
+                core::LoadItem::Completion ready;
+                if (prepermute && sparse_down_layer_eligible(l))
+                    ready = std::make_shared<std::function<void()>>([this, l] { enqueue_sparse_down_layer(l); });
+                for (int e = 0; e < n_expert_; ++e) {
+                    core::LoadItem it{experts_file, blob_off_at(l, e), blob_bytes_at(l, e), nullptr, -1, ram_ptr(l, e)};
+                    it.ready = ready;
+                    plan.add(it);
+                }
+            }
         }
         basalt::log::info(s_.area.c_str(), "shared RAM expert tier: %s, %d experts per layer in the shared region",
                           shared_owner_ ? "owner populates every expert" : "attacher maps every expert", n_expert_);

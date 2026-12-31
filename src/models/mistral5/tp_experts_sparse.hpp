@@ -7,6 +7,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/cpu.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -29,22 +30,30 @@ inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const st
     for (int l = 0; l < NL; ++l)
         if (blob_bytes[(size_t) l] != up_b + db) return false;
 
-    const int n_thr = std::min(16, std::max(1, (int) std::thread::hardware_concurrency()));
-    std::atomic<int> next_l{0};
+    struct Chunk { int layer; int e0; int e1; };
+    std::vector<Chunk> chunks;
+    chunks.reserve((size_t) NL * (size_t) ((NE + 15) / 16));
+    for (int l = 0; l < NL; ++l)
+        for (int e0 = 0; e0 < NE; e0 += 16)
+            chunks.push_back({l, e0, std::min(NE, e0 + 16)});
+    const auto topo = platform::detect_cpu_topology(/*skip_first=*/false, platform::CpuAffinity::All);
+    const int phys = (int) topo.worker_cores.size();
+    const int n_thr = (int) std::min<size_t>(
+        (size_t) std::clamp(phys > 0 ? phys : (int) std::thread::hardware_concurrency(), 1, 16), chunks.size());
+    std::atomic<size_t> next_c{0};
+    auto run = [&] {
+        for (size_t ci; (ci = next_c.fetch_add(1, std::memory_order_relaxed)) < chunks.size();) {
+            const Chunk& ch = chunks[ci];
+            uint8_t* base = ram[(size_t) ch.layer].data();
+            const uint64_t bb = blob_bytes[(size_t) ch.layer];
+            for (int e = ch.e0; e < ch.e1; ++e)
+                kernels::cpu::mxfp4_permute_down_colmajor_stream(base + (size_t) e * bb + up_b, width, n_ff_exp);
+        }
+    };
     std::vector<std::thread> ths;
-    ths.reserve((size_t) n_thr);
-    for (int t = 0; t < n_thr; ++t) {
-        ths.emplace_back([&] {
-            for (;;) {
-                const int l = next_l.fetch_add(1, std::memory_order_relaxed);
-                if (l >= NL) break;
-                uint8_t* base = ram[(size_t) l].data();
-                const uint64_t bb = blob_bytes[(size_t) l];
-                for (int e = 0; e < NE; ++e)
-                    kernels::cpu::mxfp4_permute_down_colmajor(base + (size_t) e * bb + up_b, width, n_ff_exp);
-            }
-        });
-    }
+    ths.reserve((size_t) std::max(0, n_thr - 1));
+    for (int t = 1; t < n_thr; ++t) ths.emplace_back(run);
+    run();
     for (std::thread& th : ths) th.join();
     for (kernels::cpu::NativeFmt& f : fmt) f.sparse_down = true;
     down_off_out = up_b;
