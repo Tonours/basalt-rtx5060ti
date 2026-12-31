@@ -12,6 +12,7 @@
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/conversation_prefault.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/model/session_check.hpp"
@@ -322,12 +323,28 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
     need(s.restore_cells(cells, at), "restore_cells");
     check(restore(s, state, at) && greedy(s, lead.back(), at, 24) == first,
           "the same greedy tokens after parking and restoring the global cells" + at_kv);
-    const bool reusable = !split && kv_host_vmm && !kv_auto && name == "int8";
-    check(s.reuses_restored_cells() == reusable, "only explicit single-card host INT8 returns the restored buffers" + at_kv);
-    if (kv_auto) {
-        core::ConversationKvReuse reuse{std::move(cells), at, at, {}};
-        check(s.cells_capture_bytes(at + 24, &reuse) == SIZE_MAX, "auto keeps full captures" + at_kv);
+    {
+        const std::vector<size_t> plan = s.park_prefault_sizes(at);
+        check(!plan.empty(), "park_prefault_sizes plans the global KV buffers" + at_kv);
+        core::ConversationSegmentPool pool;
+        {
+            core::ConversationPrefault pf(plan);
+            while (pf.fill_one([](size_t) { return true; })) {}
+            (void) pf.close(&pool);
+        }
+        const size_t warmed = pool.bytes();
+        std::vector<core::ConversationKv> parked;
+        need(s.save_park_cells(parked, at, &pool), "save_park_cells");
+        check(warmed >= s.cells_bytes(at) && pool.bytes() == 0,
+              "save_park_cells consumes the prefaulted host buffers" + at_kv);
+        bool same = parked.size() == cells.size();
+        for (size_t i = 0; same && i < parked.size(); ++i)
+            same = parked[i].k == cells[i].k && parked[i].v == cells[i].v && parked[i].cells == cells[i].cells;
+        check(same, "save_park_cells matches save_cells bit-for-bit" + at_kv);
     }
+    const bool reusable = !split;
+    check(s.reuses_restored_cells() == reusable,
+          "single-card sessions reuse restored buffers across all KV placements" + at_kv);
     if (reusable) {
         repark(s, std::move(cells), at);
         // The edit above rewrote the final rows. Continue from the original prompt again.
@@ -419,6 +436,8 @@ void run_session_copy(const std::string& pack, const char* kv, bool drafter, boo
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     std::vector<model::ModelSession*> ss = {started.sessions[0].get(), started.sessions[1].get()};
+    check(ss[0]->reuses_restored_cells() == !split && ss[1]->reuses_restored_cells() == !split,
+          "multi-slot single-card sessions reuse restored buffers" + tag);
     check(!ss[1]->can_copy_cells_from(*ss[0], 1), "unpopulated source cannot copy cells" + tag);
     model::SessionCopyCheck out;
     const model::Result r = model::check_session_copy(

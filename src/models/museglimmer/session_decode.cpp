@@ -181,7 +181,6 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
-    keep_before(0);
     if (!claim(err)) return false;
     if (stale_) {
         err = stale().message;
@@ -197,6 +196,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = b.message;
         return false;
     }
+    keep_before(r.pos);
     cells_valid_ = std::min(cells_valid_, r.pos);
     return true;
 }
