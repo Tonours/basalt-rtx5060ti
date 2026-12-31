@@ -104,7 +104,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // guards, so ineligible starts never touch the device.
     // Each slot keeps its own default context.
     const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
-    const int64_t kept = kDefaultContext * z.slots;
+    const int64_t kept = peer_auto ? kDefaultContext * z.slots : kDefaultContext;
     if (context > kept &&
         ((z.slots == 1 && automatic_copies(req)) || ((peer_auto || automatic_copies(req)) && vmm_lazy_ok(req))))
         z.lendable = vram_row * (uint64_t) (context - kept);
