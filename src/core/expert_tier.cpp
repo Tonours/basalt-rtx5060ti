@@ -158,7 +158,8 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     }
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
     p.vram_floor = p.unified ? std::max(asked_free, p.eff_ram_reserve) : asked_free;
-    const uint64_t plan_extra = core::plan_reserve(p.ram_reserve) - p.ram_reserve;
+    const bool several_cards = !peers_.empty() || split_stage() || s_.gpus.cards.size() > 1;
+    const uint64_t plan_extra = core::plan_reserve(p.ram_reserve, several_cards) - p.ram_reserve;
     uint64_t pin_map_reserve = 0;
     {
         platform::HostMemory hm0;
@@ -241,7 +242,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     };
     uint64_t tier_extra = 0;   // process-local file-cache keep once experts stay in the file
     uint64_t usable = read_usable();
-    const uint64_t plan_extra = core::plan_reserve(p.ram_reserve) - p.ram_reserve;
+    const bool several_cards = !peers_.empty() || split_stage() || s_.gpus.cards.size() > 1;
+    const uint64_t plan_extra = core::plan_reserve(p.ram_reserve, several_cards) - p.ram_reserve;
     // On a unified-memory GPU, GPU allocations and host RAM can draw from one
     // physical pool: main_homes is not allocated yet, so subtract its planned bytes and full-context prompt reserve
     // before sizing the RAM tier, and keep homes on the GPU rather than duplicating every expert into copies-only.
@@ -273,7 +275,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (p.any_per_expert && dev_homes > 0 && room >= cold_ram_total) return (uint64_t) (n_expert_ - dev_homes);
         if (!ram_class_caps_.empty()) return (uint64_t) tiered_ram_places(room, dev_homes);
         const uint64_t places = room / p.one_each_ram;
-        return places > 0 ? places - 1 : 0;
+        return places >= (uint64_t) n_expert_ ? (uint64_t) n_expert_ : (places > 0 ? places - 1 : 0);
     };
     const bool ram_given = s_.resident_budget > 0 || s_.diag_tier_ram >= 0;
     auto ram_in = [&] {
@@ -331,8 +333,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (s_.diag_tier_ram < 0 && (!p.unified || !ram_given)) {
             const uint64_t ram_avail = ram_avail_for(usable, p.main_homes);
             const int dev_h = std::min(n_expert_, p.main_homes + p.peer_slots);
+            const uint64_t spare = dev_h > 0 ? 1 : 0;
             const uint64_t want_bytes = p.any_per_expert ? (dev_h > 0 ? cold_ram_bytes(dev_h) : p.compact_ram_total)
-                                                         : (uint64_t) (homes.ram + homes.file + 1) * p.one_each_ram;
+                                                         : ((uint64_t) (homes.ram + homes.file) + spare) * p.one_each_ram;
             const uint64_t keep = core::pinned_cache_keep(
                 core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, p.main_homes), plan_extra, true, want_bytes, cache),
                 hm.available - hm.pinnable);
@@ -433,7 +436,8 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                              bool ram_given, bool log_ram_floor, bool commit_short, core::LoadPlan& reads,
                              std::string& err) {
     homes_ = homes;
-    const uint64_t plan_extra = core::plan_reserve(p.ram_reserve) - p.ram_reserve;
+    const bool several_cards = !peers_.empty() || split_stage() || s_.gpus.cards.size() > 1;
+    const uint64_t plan_extra = core::plan_reserve(p.ram_reserve, several_cards) - p.ram_reserve;
     // Pin tracking is charged on what this process registers (H2): a shared attacher allocates no payload
     // (est 0) but registers the whole region, so its charge is the padded region, not the estimate.
     uint64_t ram_floor = eff_ram_reserve + plan_extra + tier_extra +
@@ -677,10 +681,12 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             core::policy::refill_cache(ram_given, split_stage() || !peers_.empty(), spilled, cache_room);
         if (!reads_.open(s_.path, s_.fd, err, cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        std::vector<uint8_t> sd_elig;
+        const bool keep_visits = !direct_vram_ssd_ && sparse_down_eligible(sd_elig) > 0;
         // Where RAM keeps the whole file cached (land_ram), the pool computes a file expert straight from the mapping: a visit
-        // would only read it again.
+        // would only read it again, unless column-major W_down needs RAM staging to permute raw file bytes.
         visit_reads_ = s_.visit_reads && peers_.empty() && !p.unified &&
-                       !should_keep_page_cache(s_.range.size(), est_ram_bytes - deduct);
+                       (keep_visits || !should_keep_page_cache(s_.range.size(), est_ram_bytes - deduct));
         if (visit_reads_) {
             visited_.assign((size_t) n_layers_ * n_expert_, 0);
             from_file_.assign((size_t) n_layers_ * n_expert_, 0);

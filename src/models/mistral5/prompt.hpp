@@ -289,8 +289,11 @@ private:
     void close_files();
     void read_files(int l);
     bool copy_files(int l, cudaStream_t st, std::string& err);
+    cudaError_t copy_unringed_expert(int l, const Staged& x, uint8_t* to);
     PromptFileRing file_ring_;
     void* file_pin_ = nullptr;                       // the ring's page-locked banks
+    uint8_t* file_stage_ = nullptr;                  // fallback host staging when sparse_down permutes without file_ring_
+    size_t file_stage_cap_ = 0;
     std::vector<cudaEvent_t> file_done_;             // [bank] its copies to the staging landed
     bool file_asked_ = false;                        // open_files() ran
     bool file_on_ = false;                           // the open staging has such experts and the ring to read them through

@@ -752,7 +752,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     prompt_reserve_bytes_ = sizing.prompt_room;
     const core::ExpertTier::Reserve res = tier_reserve(sizing);
     const uint64_t keep = platform::ram_reserve();
-    if (platform::HostMemory hm; platform::host_available_memory(hm)) tier_ram_room_ = core::ram_tier_room(hm, keep, true, core::plan_reserve(keep) - keep);
+    const bool several_cards = req.gpus.cards.size() > 1;
+    if (platform::HostMemory hm; platform::host_available_memory(hm))
+        tier_ram_room_ = core::ram_tier_room(hm, keep, true, core::plan_reserve(keep, several_cards) - keep);
     kv_host_bytes_ = sizing.kv_host_bytes;
     tier_ram_room_ -= std::min(tier_ram_room_, kv_host_bytes_);   // host KV cells are backed only as a conversation grows
     if (!tier_->open(res, tier_rows_, reads, err)) return false;

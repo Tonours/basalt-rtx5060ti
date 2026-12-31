@@ -429,3 +429,86 @@
                     refilled();
                 }
             }
+
+            // 9g. Heterogeneous layer blob_bytes (main layers + smaller MTP-shaped last layer) keep ext_phys_ and lend_ext() active.
+            {
+                const std::string hp = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_hetero_mtp_ext.bin";
+                const uint64_t mtp_blob = std::max<uint64_t>(256, (blob / 2) & ~uint64_t(255u));
+                std::vector<core::ExpertTierSpec::Layer> hlayers((size_t) kLayers);
+                uint64_t hoff = 0;
+                for (int l = 0; l < kLayers; ++l) {
+                    const uint64_t lb = (l + 1 == kLayers) ? mtp_blob : blob;
+                    hlayers[(size_t) l] = {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, hoff, lb};
+                    hoff += (uint64_t) kExperts * lb;
+                }
+                std::vector<uint8_t> hdata((size_t) hoff);
+                for (size_t i = 0; i < hdata.size(); ++i) hdata[i] = (uint8_t) ((i * 131u + 17u) & 0xffu);
+                {
+                    FILE* f = std::fopen(hp.c_str(), "wb");
+                    CHECK(f && std::fwrite(hdata.data(), 1, hdata.size(), f) == hdata.size());
+                    if (f) std::fclose(f);
+                }
+                const int hfd = platform::open_fd_utf8(hp);
+                CHECK(hfd >= 0);
+                uint64_t fb = 0, tb = 0;
+                CHECK(core::device_memory(-1, fb, tb, why));
+                auto sp = make_spec(0, /*keep_homes=*/true, "hetero-mtp-ext-loan");
+                sp.layers = hlayers;
+                sp.path = hp;
+                sp.fd = hfd;
+                sp.range = core::FileRange(hp, 0, hdata.size());
+                sp.diag_tier_ram = -1;
+                sp.diag_tier_vram = -1;
+                sp.weight_home_copies = true;
+                sp.layer_weights = {1.1f, 0.9f, 0.5f, 1.9f};
+                core::ExpertTier::Reserve res;
+                res.homes = fb - home_room;
+                res.beside_homes = fb - total_room;
+                res.modules = 0;
+                auto tier_p = std::make_unique<core::ExpertTier>(sp);
+                auto& tier = *tier_p;
+                core::LoadPlan plan;
+                core::Loader loader;
+                const bool ok = tier.open(res, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+                CHECK(ok);
+                if (ok) {
+                    const int64_t nh = tier.main_card_homes(), full_slots = tier.slots();
+                    CHECK(tier.can_lend_ext() && full_slots > kLayers * nh && count_layer(tier, kLayers - 1) > count_layer(tier, 2));
+                    auto verify_hetero = [&](int& count) {
+                        count = 0;
+                        for (int l = 0; l < kLayers; ++l) {
+                            const uint64_t lb = hlayers[(size_t) l].blob_bytes;
+                            for (int e = 0; e < kExperts; ++e) {
+                                const uint8_t* p = tier.locate(l, e).dev;
+                                if (!p) continue;
+                                ++count;
+                                std::vector<uint8_t> got((size_t) lb);
+                                if (cudaMemcpy(got.data(), p, (size_t) lb, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    std::memcmp(got.data(), hdata.data() + hlayers[(size_t) l].offset + (uint64_t) e * lb,
+                                                (size_t) lb) != 0)
+                                    return false;
+                            }
+                        }
+                        return true;
+                    };
+                    int n_init = 0;
+                    CHECK(verify_hetero(n_init) && n_init == full_slots);
+                    uint64_t live = 0, all = 0;
+                    CHECK(core::device_memory(-1, live, all, why));
+                    const uint64_t full_ext_b = (uint64_t) tier.mapped_ext();
+                    const uint64_t slot_b = (blob + 255) / 256 * 256;
+                    const uint64_t staging = 2 * (uint64_t) (kExperts - nh) * slot_b;
+                    const uint64_t half = (live > tier.free_floor() ? live - tier.free_floor() : 0) + full_ext_b / 2;
+                    CHECK(half > staging && tier.lend_ext(half - staging, kLayers - 1, slot_b, kExperts));
+                    CHECK(tier.ext_lent_bytes() > 0 && tier.slots() > kLayers * nh && tier.slots() < full_slots);
+                    if (tier.lent_data() && tier.ext_lent_bytes() > 0)
+                        CHECK(cudaMemset(tier.lent_data(), 0xff, (size_t) tier.ext_lent_bytes()) == cudaSuccess);
+                    int n_kept = 0;
+                    CHECK(verify_hetero(n_kept) && n_kept == tier.slots());
+                    CHECK(tier.reclaim(err, /*restore=*/true) && tier.ext_lent_bytes() == 0 && tier.slots() == full_slots);
+                    int n_after = 0;
+                    CHECK(verify_hetero(n_after) && n_after == full_slots);
+                }
+                if (hfd >= 0) platform::close_fd(hfd);
+                std::remove(hp.c_str());
+            }

@@ -589,9 +589,20 @@ int64_t ExpertTier::fit_ext_slots(int64_t cap, bool live_fit) const {
     int64_t n = std::min(cap, any_per_expert()
         ? fit_tiered_ext_slots(avail_b, room, free_floor_, cap)
         : core::policy::grow_slots(avail_b, room, free_floor_, one_each_, per_layer_, n_expert_, per_layer_ + cap));
-    if (live_fit && !any_per_expert()) {
+    if (!any_per_expert()) {
+        const uint64_t keep = room + free_floor_;
+        auto payload = [&](int64_t per) {
+            const std::vector<int64_t> c = ext_counts_for(per);
+            uint64_t sum = 0;
+            for (int l = 0; l < n_layers_; ++l)
+                sum += (uint64_t) c[(size_t) l] * ((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
+            return sum;
+        };
+        while (n > 0 && (avail_b <= keep || payload(n) > avail_b - keep)) --n;
         // Account for per-layer weighted counts, ExpertCache::kReadPast, and CUDA allocation granularity.
-        while (n > 0 && (avail_b <= free_floor_ || ext_alloc_bytes_for(n) > avail_b - free_floor_)) --n;
+        if (live_fit) {
+            while (n > 0 && (avail_b <= free_floor_ || ext_alloc_bytes_for(n) > avail_b - free_floor_)) --n;
+        }
     }
     return n;
 }
@@ -700,13 +711,10 @@ void ExpertTier::grow_start(bool live_fit) {
             for (int64_t s = 0; s < counts[(size_t) l]; ++s) slot_bytes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
     }
     std::vector<int32_t> ext_phys;
-    bool same_blob = true;
-    for (int l = 1; l < n_layers_; ++l)
-        if (s_.layers[(size_t) l].blob_bytes != s_.layers[0].blob_bytes) { same_blob = false; break; }
-    const bool interleave = s_.weight_home_copies && homes_.main > 0 && homes_.file == 0 && peers_.empty() &&
+    const bool interleave = s_.weight_home_copies && homes_.main > 0 && cover_ > 0 && peers_.empty() &&
                             !any_per_expert() && !direct_vram_ssd_ && !s_.shared_pool && !s_.diag_tier_frozen &&
                             s_.diag_tier_ram < 0 && s_.diag_tier_vram < 0 && cap_per_layer_ < 0 &&
-                            exact_per_layer_ <= 0 && same_blob && ne > 0;
+                            exact_per_layer_ <= 0 && ne > 0;
     if (interleave || seg) {
         std::vector<int32_t> order((size_t) ne);
         std::vector<int> layer_of((size_t) ne);
@@ -724,10 +732,8 @@ void ExpertTier::grow_start(bool live_fit) {
         });
         ext_phys.resize((size_t) ne);
         for (int64_t i = 0; i < ne; ++i) ext_phys[(size_t) order[(size_t) i]] = (int32_t) i;
-        if (seg) {
-            const auto logical = slot_bytes;
-            for (int64_t i = 0; i < ne; ++i) slot_bytes[(size_t) i] = logical[(size_t) order[(size_t) i]];
-        }
+        const auto logical = slot_bytes;
+        for (int64_t i = 0; i < ne; ++i) slot_bytes[(size_t) i] = logical[(size_t) order[(size_t) i]];
     }
     std::string err;
     ext_.set_segment_bytes(seg ? std::min<int64_t>((int64_t) s_.lend_segment, 64ll << 20) : 0);

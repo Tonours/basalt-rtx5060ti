@@ -17,17 +17,38 @@
 
 namespace basalt::core {
 
+const uint8_t* ExpertTier::cpu_blob_for(int layer, int e, const kernels::cpu::NativeFmt& f, const uint8_t* host, int slot) {
+    if (!f.sparse_down || pinned(layer, e) || !host) return host;
+    const size_t stride = (f.bytes + 63u) & ~size_t(63u);
+    uint8_t* dst = cpu_raw_stage_.data() + (size_t) slot * stride;
+    std::memcpy(dst, host, f.bytes);
+    kernels::cpu::mxfp4_permute_down_colmajor(dst + f.down_off, (int) f.n_embd, (int) f.n_ff);
+    return dst;
+}
+
 void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading) {
     if (!fmt_at_.empty() && has_per_expert(layer)) {
         cpu_start_grouped(layer, x, lk, nullptr, nullptr, nullptr, rows, reading);
         return;
     }
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
-    int n = 0;
+    int raw_n = 0;
+    if (f.sparse_down) {
+        for (int i = 0; i < lk.k; ++i)
+            if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i] && lk.reading[i] == reading &&
+                !pinned(layer, lk.experts[i]) && lk.host[i])
+                ++raw_n;
+        if (raw_n > 0) {
+            const size_t need = (size_t) raw_n * ((f.bytes + 63u) & ~size_t(63u));
+            if (cpu_raw_stage_.size() < need) cpu_raw_stage_.resize(need);
+        }
+    }
+    int n = 0, raw_slot = 0;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+        const bool need_raw = f.sparse_down && !pinned(layer, lk.experts[i]) && lk.host[i];
         cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
-        cpu_jobs_[n].blob = lk.host[i];
+        cpu_jobs_[n].blob = need_raw ? cpu_blob_for(layer, lk.experts[i], f, lk.host[i], raw_slot++) : lk.host[i];
         cpu_jobs_[n].nt = 1;
         cpu_jobs_[n].nact[0] = act_;
         cpu_jobs_[n].out[0] = rows + (size_t) i * (size_t) s_.n_embd;
@@ -62,16 +83,29 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
         return;
     }
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
+    int raw_n = 0;
+    if (f.sparse_down) {
+        for (int i = 0; i < lk.k; ++i)
+            if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i] && lk.reading[i] == reading && start[i] < start[i + 1] &&
+                !pinned(layer, lk.experts[i]) && lk.host[i])
+                ++raw_n;
+        if (raw_n > 0) {
+            const size_t need = (size_t) raw_n * ((f.bytes + 63u) & ~size_t(63u));
+            if (cpu_raw_stage_.size() < need) cpu_raw_stage_.resize(need);
+        }
+    }
     const size_t n_embd = (size_t) s_.n_embd;
     bool quantized[kMaxRows] = {};
-    int n = 0;
+    int n = 0, raw_slot = 0;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading || start[i] >= start[i + 1]) continue;
+        const bool need_raw = f.sparse_down && !pinned(layer, lk.experts[i]) && lk.host[i];
+        const uint8_t* blob = need_raw ? cpu_blob_for(layer, lk.experts[i], f, lk.host[i], raw_slot++) : lk.host[i];
         for (int j = start[i]; j < start[i + 1]; ++j) {
             if ((j - start[i]) % kernels::cpu::MAXT == 0) {   // a job takes MAXT rows: the expert's next rows start another
                 if (n == kMaxJobs) break;
                 cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
-                cpu_jobs_[n].blob = lk.host[i];
+                cpu_jobs_[n].blob = blob;
                 ++n;
             }
             kernels::cpu::ExpertJobMulti& jb = cpu_jobs_[n - 1];

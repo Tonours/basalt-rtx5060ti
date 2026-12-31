@@ -153,7 +153,8 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
     const bool pin_ok = cuda_pinned(layer);
     if (!pin_ok && promo_stage_ == nullptr) return;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;
+        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || (lk.reading[i] && !pin_ok) || !pinned(layer, lk.experts[i]))
+            continue;
         promote_pinned(layer, lk, i);
     }
 }

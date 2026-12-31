@@ -396,18 +396,24 @@ void test_file_cache_keep_commit() {
 
 void test_plan_reserve() {
     using basalt::core::kPostPlanHostBytes;
+    using basalt::core::kSingleCardPostPlanHostBytes;
     using basalt::core::plan_reserve;
     using basalt::core::ram_tier_room;
     constexpr uint64_t kGiB = 1ull << 30;
-    require(plan_reserve(2 * kGiB) == 2 * kGiB + kPostPlanHostBytes, "the plan leaves the reserve and the late allowance");
-    require(plan_reserve(0) == 0, "a guard that is off leaves nothing");
+    require(plan_reserve(2 * kGiB) == 2 * kGiB + kPostPlanHostBytes, "the multi-card plan leaves 2 GiB beside the reserve");
+    require(plan_reserve(2 * kGiB, true) == 2 * kGiB + kPostPlanHostBytes, "explicit multi-card allowance");
+    require(plan_reserve(2 * kGiB, false) == 2 * kGiB + kSingleCardPostPlanHostBytes,
+            "single-card plan leaves kSingleCardPostPlanHostBytes beside the reserve");
+    require(plan_reserve(0) == 0 && plan_reserve(0, false) == 0, "a guard that is off leaves nothing");
     // a tier sized against plan_reserve() still has the guard's line free after the engine takes its late memory, where one
     // sized against the reserve alone ends on it
     const uint64_t avail = 55 * kGiB, reserve = 2 * kGiB;
     const uint64_t on_line = avail - ram_tier_room(avail, reserve, false);
     const uint64_t with_allowance = avail - ram_tier_room(avail, plan_reserve(reserve), false);
+    const uint64_t with_single = avail - ram_tier_room(avail, plan_reserve(reserve, false), false);
     require(on_line == reserve, "sized by the reserve alone, the tier leaves exactly the guard's line");
     require(with_allowance - kPostPlanHostBytes >= reserve, "with the allowance, the late memory does not reach the guard");
+    require(with_single - kSingleCardPostPlanHostBytes >= reserve, "single-card allowance preserves the guard");
     require(ram_tier_room(kPostPlanHostBytes, plan_reserve(reserve), true) == 0, "RAM below the plan's reserve leaves no room");
 }
 

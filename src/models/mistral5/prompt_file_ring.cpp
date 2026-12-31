@@ -1,6 +1,8 @@
 // src/models/mistral5/prompt_file_ring.cpp - the reads of a prompt pass's file-only experts, ahead of their copies in.
 #include "models/mistral5/prompt_file_ring.hpp"
 
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <utility>
@@ -11,14 +13,15 @@ int PromptFileRing::banks_in(uint64_t room, uint64_t largest) {
     return (int) std::min<uint64_t>(room / bytes(largest, 1), (uint64_t) kBanks);
 }
 
-bool PromptFileRing::open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err) {
+bool PromptFileRing::open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest,
+                          std::string& err, platform::FileCache cache) {
     close();
     if (!host || banks < 1 || reinterpret_cast<uintptr_t>(host) % kAlign != 0) {
         err = "no aligned banks for the file reads";
         return false;
     }
     auto reads = std::make_unique<core::FileReads>();
-    if (!reads->open(path, fd, err, platform::FileCache::BypassOnLinux)) return false;
+    if (!reads->open(path, fd, err, cache)) return false;
     states_ = std::make_unique<core::FileReads::ReadState[]>((size_t) banks * kBatch);
     host_ = host, banks_ = banks, stride_ = stride(largest), end_ = end;
     reads_ = std::move(reads);
@@ -80,7 +83,18 @@ bool PromptFileRing::fill(Copies& copies, bool wait, std::string& err) {
             const Expert& x = b.experts[(size_t) i];
             const uint64_t from = x.at / kAlign * kAlign, last = x.at + x.bytes;
             const uint64_t to = std::max(last, std::min((last + kAlign - 1) / kAlign * kAlign, end_));
-            blobs_.push_back({from, to - from, slot(issued_, i), &states_[place(issued_, i)]});
+            uint8_t* dst = slot(issued_, i);
+            core::FileReads::Blob blob{from, to - from, dst, &states_[place(issued_, i)]};
+            if (x.n_embd > 0 && x.n_ff > 0 && kernels::cpu::mxfp4_sparse_down_fits(x.n_embd, x.n_ff)) {
+                const uint64_t down_bytes = (uint64_t) x.n_embd * (uint64_t) (x.n_ff / 32) * 17u;
+                if (x.down_off <= x.bytes && down_bytes <= x.bytes - x.down_off) {
+                    blob.transform = &kernels::cpu::mxfp4_permute_down_colmajor;
+                    blob.transform_ptr = dst + (x.at % kAlign) + x.down_off;
+                    blob.n_embd = x.n_embd;
+                    blob.n_ff = x.n_ff;
+                }
+            }
+            blobs_.push_back(blob);
         }
         ++issued_;
     }

@@ -176,14 +176,17 @@ inline uint64_t pin_map_reserve_bytes(uint64_t ram_room, uint64_t resident_budge
 }
 
 /// Host memory an engine takes after its RAM tier has read the free RAM: the CUDA runtime's own host memory for the graphs it
-/// captures, the first request's buffers, the second card's context.  The tier's plan leaves it free beside the reserve; the
-/// serving RAM guard still holds the reserve alone, so the settled free RAM is above the guard and not on it.  Without it a
-/// box with little RAM would start at or below its guard.
+/// captures, the first request's buffers, and on multi-card starts the other cards' contexts and transfer buffers.  The tier's
+/// plan leaves it free beside the reserve; the serving RAM guard still holds the reserve alone, so the settled free RAM is
+/// above the guard and not on it.
 inline constexpr uint64_t kPostPlanHostBytes = 2ull << 30;
+inline constexpr uint64_t kSingleCardPostPlanHostBytes = 768ull << 20;
 
 /// The reserve a RAM tier is sized against: the free RAM the user asked for (`reserve`, the guard's line) and the
 /// allowance for what the engine takes after the sizing.  0 (the guard off) leaves nothing, as asked.
-inline uint64_t plan_reserve(uint64_t reserve) { return reserve > 0 ? reserve + kPostPlanHostBytes : 0; }
+inline uint64_t plan_reserve(uint64_t reserve, bool several_cards = true) {
+    return reserve > 0 ? reserve + (several_cards ? kPostPlanHostBytes : kSingleCardPostPlanHostBytes) : 0;
+}
 
 /// The reserve a RAM top-up is sized against.  Under the Windows driver model (`platform::kBoundHostRegistration`) a
 /// top-up past the pin allowance is locked as ordinary memory and copied through CUDA staging while the start warms
