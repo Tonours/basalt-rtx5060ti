@@ -103,7 +103,9 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // automatic_copies stay single-card only. The VMM probe runs last, inside the slot/context
     // guards, so ineligible starts never touch the device.
     const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
-    if (context > kDefaultContext && z.slots == 1 && (automatic_copies(req) || (peer_auto && vmm_lazy_ok(req))))
+    if (context > kDefaultContext &&
+        ((z.slots == 1 && (automatic_copies(req) || (peer_auto && vmm_lazy_ok(req)))) ||
+         (z.slots > 1 && automatic_copies(req) && vmm_lazy_ok(req))))
         z.lendable = vram_row * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
@@ -758,7 +760,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
 }
 
 bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
-    if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
+    if (batch_rows_ > 32) return true;   // native_mxfp8_paired_mmvq supports 1..32 rows
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
         if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;

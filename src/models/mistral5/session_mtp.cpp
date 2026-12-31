@@ -143,8 +143,19 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         }
         bk::add_rms_norm(w.routed, w.upd, b.dr.res, mt.norm, rows, E, eps, nullptr, w.hn, stream_);
         const Mx8& head = m_.draft_head();
-        mx8(w, head, w.hn, rows, b.logits);
         float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
+        if (rows <= 3 && m_.head_screen() && b.draft.screen) {
+            bk::native_quantize_q8_1(w.hn, w.xq, E, rows, stream_);
+            const size_t q8_row_bytes = (size_t) (E / 32) * 36;
+            for (int r = 0; r < rows; ++r) {
+                bk::mx_screen_top1(m_.head_screen(), head.w, static_cast<const uint8_t*>(w.xq) + (size_t) r * q8_row_bytes,
+                                   E, head.rows, m_.draft_map(), b.draft.screen, pick + r,
+                                   m_.draft_map() ? lp + r : nullptr,
+                                   m_.draft_map() ? nullptr : lp + (size_t) r * bk::kLogprobStride, stream_);
+            }
+            continue;
+        }
+        mx8(w, head, w.hn, rows, b.logits);
         if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
             continue;
         if (m_.draft_map()) {

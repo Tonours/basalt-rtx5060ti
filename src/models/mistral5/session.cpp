@@ -280,13 +280,13 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
     lay_drafts(d, g, context, count, need_draft_screen, need_draft_logits);
     if (need_lp) count(lp_floats(g, verify_rows) * 4);
     if (rows > 0) {
-        lay_work(w, g, rows, context, count, true);
+        lay_work(w, g, rows, context, count, true, true);
         count((size_t) rows * g.n_vocab * 4);
         BatchScratch b;
         lay_batch_drafts(b, g, rows, count);
         lay_row_kv(b, g, count);
     }
-    return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
+    return sum + PromptPath::bytes(g, context);   // batch windows run directly (batch_captured() == false)
 }
 
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp) {
