@@ -9,6 +9,8 @@ namespace basalt::models::mistral5 {
 /// A read of more rows than this runs as chunks, a shorter one as decode windows: a chunk copies in every expert the card lacks,
 /// a window computes them where they are.
 inline constexpr int kPromptChunkFrom = 320;
+/// The same on one card when routed prompt reads are open: 1..64 rows take at most two 32-row (or four 16-row) windows, longer ones a routed chunk.
+inline constexpr int kPromptChunkFromRouted = 64;
 /// The same beside a peer whose card pair holds nearly all experts (prompt_peer_resident): the windows find them on a card.
 inline constexpr int kPromptChunkFromPeer = 1024;
 inline constexpr int kPromptPeerMinGpuPercent = 75;
@@ -23,9 +25,17 @@ inline bool prompt_peer_resident(int64_t gpu_slots, int64_t experts, int peer_ho
 }
 
 /// `tensor_resident`: a tensor pair with every expert on its cards, which reads in chunks from two windows on.
-inline int prompt_chunk_from(bool tensor_resident, bool peer_windows, int window_rows) {
+/// `routed_ready`: one card with routed prompt reads open, which reads in chunks past two 32-row decode windows.
+inline int prompt_chunk_from(bool tensor_resident, bool peer_windows, int window_rows, bool routed_ready = false) {
     if (tensor_resident) return 2 * window_rows;
-    return peer_windows ? kPromptChunkFromPeer : kPromptChunkFrom;
+    if (peer_windows) return kPromptChunkFromPeer;
+    return routed_ready ? kPromptChunkFromRouted : kPromptChunkFrom;
+}
+
+/// Rows a decode-window prefill step takes at most: the session's verify window width (`verify_rows`, up to 32 on solo
+/// drafting), clamped back to `base_rows` (16) under `--reproducible` or `--diag-tier-frozen` so fixed window cuts never move.
+inline int prefill_step_window_rows(int verify_rows, int base_rows, bool reproducible, bool tier_frozen) {
+    return (reproducible || tier_frozen) ? base_rows : std::max(base_rows, verify_rows);
 }
 
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what

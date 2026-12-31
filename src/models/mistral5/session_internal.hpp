@@ -411,6 +411,7 @@ private:
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    int window_step_rows() const;
     model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
                                    const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).

@@ -160,8 +160,23 @@ public:
     void open(int layers, int experts, int used) {
         experts_ = experts, even_ = (double) used / experts;
         chosen_.assign((size_t) layers * experts, 0.f);
+        prior_.assign((size_t) layers * experts, (float) even_);
         rows_.assign((size_t) layers, 0.);
         free_.assign((size_t) layers, {});
+    }
+
+    /// Seed layer `l`'s prior routing share from the startup expert order (`ranked(0)` hottest .. `ranked(experts - 1)` coldest).
+    template <class Ranked> void seed_ranked(int l, const Ranked& ranked) {
+        if (experts_ <= 0 || l < 0 || (size_t) (l + 1) * experts_ > prior_.size()) return;
+        float* p = prior_.data() + (size_t) l * experts_;
+        const double used = even_ * experts_;
+        double sum = 0;
+        for (int r = 0; r < experts_; ++r) sum += 1.0 / ((double) r + kPriorRank0);
+        const double scale = sum > 0 ? used / sum : even_;
+        for (int r = 0; r < experts_; ++r) {
+            const int e = ranked(r);
+            if (e >= 0 && e < experts_) p[e] = (float) (scale / ((double) r + kPriorRank0));
+        }
     }
 
     /// Layer `l` of a read of `rows` rows: `chosen[e]` of them chose expert e. The link was free for `free_ms` before they had.
@@ -172,10 +187,11 @@ public:
         free_[(size_t) l].saw(rows, free_ms);
     }
 
-    /// The experts that fit into the link's free time before layer `l` of a read of `rows` rows chooses, `copy_ms` each. None before the
-    /// layer's first read.
-    int ahead(int l, int rows, double copy_ms) const {
-        const double ms = free_[(size_t) l].at(rows);
+    /// The experts that fit into the link's free time before layer `l` of a read of `rows` rows chooses, `copy_ms` each
+    /// (bounded by `max_ms` when non-negative). None before the layer's first read.
+    int ahead(int l, int rows, double copy_ms, double max_ms = -1) const {
+        double ms = free_[(size_t) l].at(rows);
+        if (max_ms >= 0) ms = std::min(ms, max_ms);
         return ms > 0 && copy_ms > 0 ? (int) std::min<double>(RoutedStage::kAhead, ms / copy_ms) : 0;
     }
 
@@ -183,19 +199,45 @@ public:
     /// are on the card by then.
     RoutedSplit expect(int l, const uint8_t* off, int rows, int room, int job_rows, double copy_ms, double job_ms, int ahead = 0) {
         const float* c = chosen_.data() + (size_t) l * experts_;
-        const double each = rows / (rows_[(size_t) l] + kEvenRows);
+        const float* p = prior_.data() + (size_t) l * experts_;
+        const double denom = rows_[(size_t) l] + kEvenRows;
         expected_.assign((size_t) experts_, 0);
-        order_.clear();
-        double rare = 0;   // experts expected in less than one row: as many of them get one as that adds up to
+        rates_.assign((size_t) experts_, 0.);
+        candidates_.clear();
         for (int e = 0; e < experts_; ++e) {
             if (!off[e]) continue;
-            const double n = each * (c[e] + kEvenRows * even_);
-            if (n < 1 && (rare += n) < 1) continue;
-            if (n < 1) rare -= 1;
-            expected_[(size_t) e] = std::max(1, (int) std::lround(n));
+            const double rate = (c[e] + kEvenRows * p[e]) / denom;
+            if (rate <= 0) continue;
+            rates_[(size_t) e] = rate;
+            candidates_.push_back(e);
+        }
+        std::sort(candidates_.begin(), candidates_.end(),
+                  [&](int a, int b) { return rates_[(size_t) a] != rates_[(size_t) b] ? rates_[(size_t) a] > rates_[(size_t) b] : a < b; });
+        order_.clear();
+        double hits = 0, rem_rows = 0;   // unique experts hit by occupancy 1 - (1 - rate)^rows, conserving expected pair count
+        int tail_e = -1;
+        for (int e : candidates_) {
+            const double rate = rates_[(size_t) e];
+            const double mu = rows * rate;
+            const double hit = rate >= 1.0 ? 1.0 : 1.0 - std::pow(1.0 - rate, rows);
+            hits += hit;
+            if (hits < 1.0 - 1e-9) {
+                rem_rows += mu;
+                tail_e = e;
+                continue;
+            }
+            hits -= 1.0;
+            const double tot = mu + rem_rows;
+            const int cnt = std::max(1, (int) std::lround(tot));
+            rem_rows = tot - cnt;
+            expected_[(size_t) e] = cnt;
             order_.push_back(e);
         }
-        std::sort(order_.begin(), order_.end(), [&](int a, int b) { return expected_[(size_t) a] > expected_[(size_t) b]; });
+        if (tail_e >= 0 && hits >= 0.5 && rem_rows >= 0.5) {
+            expected_[(size_t) tail_e] = std::max(1, (int) std::lround(rem_rows));
+            order_.push_back(tail_e);
+        }
+        std::stable_sort(order_.begin(), order_.end(), [&](int a, int b) { return expected_[(size_t) a] > expected_[(size_t) b]; });
         order_.erase(order_.begin(), order_.begin() + std::min<std::ptrdiff_t>(ahead, (std::ptrdiff_t) order_.size()));
         return routed_split(order_, expected_, room, job_rows, copy_ms, job_ms);
     }
@@ -203,22 +245,29 @@ public:
     /// The `n` experts that layer `l` most likely chooses of those `off(e)` names, by the reads before, the likeliest first.
     template <class Off> void likely(int l, const Off& off, int n, std::vector<int32_t>& out) const {
         const float* c = chosen_.data() + (size_t) l * experts_;
+        const float* p = prior_.data() + (size_t) l * experts_;
         out.clear();
         for (int e = 0; e < experts_; ++e)
             if (off(e)) out.push_back(e);
         const size_t k = std::min(out.size(), (size_t) std::max(n, 0));
-        std::partial_sort(out.begin(), out.begin() + (std::ptrdiff_t) k, out.end(), [c](int32_t a, int32_t b) { return c[a] != c[b] ? c[a] > c[b] : a < b; });
+        std::partial_sort(out.begin(), out.begin() + (std::ptrdiff_t) k, out.end(), [c, p](int32_t a, int32_t b) {
+            const float wa = c[a] + (float) kEvenRows * p[a], wb = c[b] + (float) kEvenRows * p[b];
+            return wa != wb ? wa > wb : a < b;
+        });
         out.resize(k);
     }
 
 private:
-    static constexpr double kEvenRows = 64;   // the rows' worth of even choices beside the seen ones: a short read misses most experts
+    static constexpr double kEvenRows = 64;     // the rows' worth of prior choices beside the seen ones: a short read misses most experts
+    static constexpr double kPriorRank0 = 8.0;  // Zipf rank offset for startup profile weights 1 / (rank + kPriorRank0)
     int experts_ = 0;
     double even_ = 0;
     std::vector<float> chosen_;   // [layer * experts + e]
+    std::vector<float> prior_;    // [layer * experts + e]
     std::vector<double> rows_;    // [layer]
     std::vector<RowTime> free_;   // [layer]
-    std::vector<int> expected_, order_;
+    std::vector<double> rates_;
+    std::vector<int> candidates_, expected_, order_;
 };
 
 /// What the link and the pool are expected to take for a layer, side by side. The rows past kRoutedPoolRows wait for their turn until the
@@ -234,6 +283,44 @@ inline double routed_layer_ms(const RoutedSplit& s, double copy_ms, double job_m
 /// the pool's reads of RAM. The shorter counts: a pass that was held up would otherwise keep every later one out.
 inline double pass_layer_ms(int off, int staged, double pass_ms, double routed_ms) {
     return std::max(off, staged) * (pass_ms > 0 ? std::min(pass_ms, routed_ms) : routed_ms);
+}
+
+/// Off-card experts a layer of a full-layer pass stages: `max(off, staged)` once a pass was timed (`staged > 0`), else `off`
+/// plus this layer's share of the copies displaced when `work_bytes + 2 * most_off * slot_bytes` exceeds `avail_bytes`.
+inline int routed_pass_staged(int off, int staged, int most_off, int n_moe, int n_expert, int main_homes,
+                              uint64_t work_bytes, uint64_t slot_bytes, uint64_t avail_bytes) {
+    if (staged > 0 || n_moe <= 0 || slot_bytes == 0) return std::max(off, staged);
+    const uint64_t need = work_bytes + 2ull * (uint64_t) std::max(0, most_off) * slot_bytes;
+    if (need <= avail_bytes) return off;
+    const uint64_t per_layer_b = (uint64_t) n_moe * slot_bytes;
+    const int displaced = (int) std::min<uint64_t>((uint64_t) std::max(0, n_expert),
+                                                   (need - avail_bytes + per_layer_b - 1) / per_layer_b);
+    const int max_off = std::max(off, n_expert - std::max(0, main_homes));
+    return std::min(max_off, off + displaced);
+}
+
+inline constexpr double kColdCardFixedMs = 0.25;
+inline constexpr double kColdCardSmMs = 0.115;
+
+/// Estimated per-layer device work and choice/activation readback before any routed read has measured it.
+inline double routed_cold_card_layer_ms(int rows, int sm_count, uint64_t d2h_row_bytes, uint64_t blob_bytes,
+                                        double copy_ms) {
+    if (rows <= 0) return 0;
+    const double gpu_per_row = kColdCardSmMs / (double) std::max(sm_count, 1);
+    const double d2h_per_row =
+        (blob_bytes > 0 && copy_ms > 0) ? copy_ms * (double) d2h_row_bytes / (double) blob_bytes : 0.0;
+    return kColdCardFixedMs + (double) rows * (gpu_per_row + d2h_per_row);
+}
+
+/// Extrapolate weighted-average per-layer device time (`card_ms / card_reads` at `card_rows / card_reads` rows) to `rows`
+/// rows without multiplying fixed per-layer launch and sync overhead across wider reads.
+inline double routed_measured_card_layer_ms(int rows, double card_ms, double card_rows, double card_reads) {
+    if (rows <= 0 || card_rows <= 0) return -1;
+    const double w = card_reads > 0 ? card_reads : 1.0;
+    const double mean_ms = card_ms / w, mean_rows = card_rows / w;
+    const double fixed = std::min(0.8 * mean_ms, kColdCardFixedMs);
+    const double slope = std::max(0.0, (mean_ms - fixed) / mean_rows);
+    return fixed + slope * (double) rows;
 }
 
 /// Whether a routed read is expected to take less than a pass that copies every off-card expert in. All in milliseconds, summed over

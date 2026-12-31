@@ -186,6 +186,8 @@ public:
     /// The start's last step, after every buffer it cannot do without: the routed reads' host room. It stays, as the experts in RAM do,
     /// until the model is unloaded. Where the system refuses it every read is a pass. False when the card no longer answers after it.
     bool start_routed(std::string& err);
+    /// True when the routed reads' host room is open and the current tier state allows routed prompt reads.
+    bool routed_ready() const { return acts_ != nullptr && routed_fits(); }
     bool routed() const { return routed_; }
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
@@ -335,6 +337,7 @@ private:
     void routed_measure();
     bool routed_pins_left(uint64_t& left) const;
     double held_copy_ms() const;
+    double pool_job_ms();
     bool routed_open();
     void routed_close();
     void routed_end();
@@ -397,7 +400,8 @@ private:
     std::vector<uint8_t> layer_locked_;             // [layer] the driver page-locked it, as far as its experts are off the card,
     bool all_locked_ = true;                        // and all of them,
     double job_ms_ = 0, units_ = 0;                 // the pool's a full job (0 before its first batch; units_: those of its turn),
-    double card_ms_ = 0, card_rows_ = 0;            // and the card's a layer until its choices are back, over as many rows
+    double card_ms_ = 0, card_rows_ = 0, card_reads_ = 0;   // and the card's a layer until its choices are back, over as many rows and reads
+    int sm_count_ = 0;                              // device SM count for cold-start card time estimate before the first routed read
     double pass_ms_ = 0;                            // the least a row and layer took in a pass: the card's part is not longer
     cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,
     bool pass_timed_ = false;                       // whether the first is recorded,
