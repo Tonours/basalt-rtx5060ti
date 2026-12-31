@@ -191,6 +191,7 @@ public:
     /// Accounted bytes of destroyed parks and retained buffers since the last call, excluding recycled segments
     /// and images moved to the disk tier. A nonzero figure tells the serve path to release its free heap.
     size_t take_freed() { const size_t f = freed_; freed_ = 0; return f; }
+    size_t pool_bytes() const { return segment_pool_.bytes(); }
     ConversationSegmentPool& segment_pool() { return segment_pool_; }
     const ConversationSegmentPool& segment_pool() const { return segment_pool_; }
     bool has_recyclable_slot() const;

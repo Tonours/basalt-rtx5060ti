@@ -322,8 +322,8 @@ int run_conversation_cache_test() {
         check(cache.take_freed() == 0, "putting frees nothing");
         // make_room evicts `first` and recycles its full 16 MiB segment for the incoming replacement.
         check(cache.make_room(first_bytes, 0, 0, segment), "make_room succeeds with recycling");
-        check(cache.size() == 0 && cache.segment_pool().bytes() == segment && cache.prefault_bytes() == segment,
-              "tiered make_room moves full segment into segment_pool and counts it in prefault_bytes");
+        check(cache.size() == 0 && cache.pool_bytes() == segment && cache.prefault_bytes() == segment,
+              "tiered make_room moves full segment into segment_pool and exposes pool_bytes");
         check(cache.bytes() + cache.prefault_bytes() <= budget, "tiered recycled pool stays within budget");
         check(cache.take_freed() == first_bytes - segment,
               "tiered take_freed excludes the recycled full segment and counts only un-recycled bytes");
@@ -331,7 +331,7 @@ int run_conversation_cache_test() {
         reused.resize_for_overwrite(segment, &cache.segment_pool());
         uint8_t* reused_ptr = nullptr;
         reused.visit(0, 1, [&](uint8_t* p, size_t, size_t) { reused_ptr = p; return true; });
-        check(reused_ptr == orig_ptr && cache.segment_pool().bytes() == 0 && cache.prefault_bytes() == 0,
+        check(reused_ptr == orig_ptr && cache.pool_bytes() == 0 && cache.prefault_bytes() == 0,
               "replacement capture reuses the exact warm segment address without re-faulting");
         // drop_superseded in tiered mode also recycles full segments.
         auto sup = full_img(11, 1, 32);

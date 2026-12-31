@@ -116,6 +116,7 @@ struct CommonOptions {
     bool stop_eos = false;
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.
     int64_t ram_reserve_mib = model::flag_default::ram_reserve_mib;
+    bool ram_reserve_given = false;      // --ram-reserve-mib on the command line
     std::vector<int64_t> eos_ids;
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);
     /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.
@@ -198,6 +199,7 @@ struct CommonOptions {
     bool conversation_cache_page_lock = true;
     int conversation_cache_slots = model::flag_default::conversation_cache_slots;
     int64_t conversation_cache_min_free_mib = model::flag_default::conversation_cache_min_free_mib;
+    bool conversation_cache_min_free_given = false;   // --conversation-cache-min-free-mib on the command line
     /// --serve: park only conversations of at least N tokens (0 = park every one)
     int conversation_cache_min_tokens = model::flag_default::conversation_cache_min_tokens;
     int conversation_idle_seconds = model::flag_default::conversation_idle_seconds;   // 0: an idle conversation never expires

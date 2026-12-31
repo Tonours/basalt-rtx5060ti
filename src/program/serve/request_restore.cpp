@@ -604,9 +604,12 @@ Flow Request::restore() {
         resume = in_tokens;
         from_live = in_live;
         retain_image();
-        if (incoming->recycle_segments)
-            runtime_.conversations->recycle_slot(std::move(*incoming),
-                runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) runtime_.live.size())));
+        if (incoming->recycle_segments) {
+            const size_t held = incoming->bytes();
+            runtime_.conversations->recycle_slot(
+                std::move(*incoming),
+                runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) runtime_.live.size()), held));
+        }
     }
     if (incoming) {
         drop_incoming();   // its running state and checkpoints are in the session now

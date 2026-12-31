@@ -274,12 +274,11 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
             return true;
         }
     }
-    const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, adapter_cached);
+    const bool disk_wants_normal = disk.enabled() && !disk_has(live, live_imgs, checks, adapter_cached, /*fallback=*/false);
+    const bool disk_wants_fallback = disk.enabled() && !disk_has(live, live_imgs, checks, adapter_cached, /*fallback=*/true);
     bool to_disk = !ram_on;
-    if (to_disk && !disk_wants) return true;
+    if (to_disk && !disk_wants_fallback) return true;
     size_t warm_credit = park_warm_credit(positions, active_slot());
-    if (warm_credit == 0 && !prefault_sizes.empty() && conversations->segment_pool().bytes() > 0)
-        warm_credit = conversations->segment_pool().reusable_bytes(prefault_sizes);
     if (conversations->peek_reuse(&session())) {
         // Restored buffers save D2H copies. Do not credit warm segments they will not consume.
         shed_park_pool();
@@ -290,6 +289,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         conversations->limit_reuse(0);
         cell_peak = session().cells_bytes(positions);
     }
+    size_t retained_credit = conversations->peek_reuse(&session())
+        ? std::min(cell_peak, conversations->retained_bytes()) : 0;
     const size_t base = session().running_bytes() + cell_peak +
                         live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
     StridesAside<ConvCheckpoint> aside(checks);   // back in the chain when the park is over, whatever it keeps
@@ -297,14 +298,14 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     size_t estimate = base + chain.image;
     size_t allocation = base + chain.allocation;
     const auto floor = basalt::core::ConversationFloor::combine(
-        basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20),
+        basalt::core::ConversationFloor::exact(park_min_free_bytes()),
         disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
     // the strides go along only to the RAM tier, and only where it has room for them beside what it and the request hold:
     // not where --conversation-cache-park-mode stream writes the park from the session
     const auto more = park_checkpoint_bytes(aside.strides, handoff);
-    if (more.image && ram_on && !(disk_wants && park_prefers_stream()) &&
+    if (more.image && ram_on && !(disk_wants_normal && park_prefers_stream()) &&
         park_strides_fit(*conversations, estimate, more.image, held, !disk.enabled() && !warm_credit) &&
-        capture_admit(allocation + more.allocation, floor)) {
+        capture_admit(basalt::core::conversation_net_need(allocation + more.allocation, warm_credit + retained_credit), floor)) {
         estimate += more.image;
         allocation += more.allocation;
         aside.put_back();
@@ -323,10 +324,15 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // larger than the tier's budget has no RAM home to make room for, so a whole-image copy of it would only sit in
     // the writer's queue until it is written.
     const bool tier_refuses = !conversations->holds(estimate, held, warm_credit);
+    basalt::core::Admission route_why;
+    const uint64_t route_need = basalt::core::conversation_net_need(estimate, warm_credit + retained_credit);
+    const bool ram_may_admit = capture_admit(route_need, floor, &route_why) ||
+                               (!tier_refuses && route_why.may_admit_after_reclaim(conversations->evictable_bytes()));
+    const bool disk_wants_stream = (tier_refuses || !ram_may_admit) ? disk_wants_fallback : disk_wants_normal;
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
-    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses, capture_admit(estimate, floor)) ==
-                      basalt::program::serve::ParkRoute::Stream) {
+    if (disk_wants_stream && chosen_park_route(session().streams_cells(), tier_refuses, ram_may_admit) ==
+                             basalt::program::serve::ParkRoute::Stream) {
         const auto t0 = Clock::now();
         std::string se;
         bool failed = false, refused_before = false;
@@ -353,11 +359,19 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                           se.empty() ? "the disk tier or RAM would not take the write" : se.c_str());
     }
     const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit, full_seg_bytes);
-    if (!to_disk && ram_room && !prefault_sizes.empty() && conversations->segment_pool().bytes() > 0)
-        warm_credit = std::min(allocation, conversations->segment_pool().reusable_bytes(prefault_sizes));
-    if (!to_disk && !ram_room && disk_wants) to_disk = true;
-    size_t disk_estimate = estimate + (conversations->segment_pool().bytes() > warm_credit
-        ? conversations->segment_pool().bytes() - warm_credit : 0);
+    if (!to_disk && ram_room) {
+        retained_credit = conversations->peek_reuse(&session())
+            ? std::min(cell_peak, conversations->retained_bytes()) : 0;
+        if (!retained_credit && !prefault_sizes.empty() && conversations->pool_bytes() > 0)
+            warm_credit = std::min(allocation, conversations->segment_pool().reusable_bytes(prefault_sizes));
+        release_park_heap();
+    } else {
+        retained_credit = conversations->peek_reuse(&session())
+            ? std::min(cell_peak, conversations->retained_bytes()) : 0;
+    }
+    if (!to_disk && !ram_room && disk_wants_fallback) to_disk = true;
+    size_t disk_estimate = estimate + (conversations->pool_bytes() > warm_credit
+        ? conversations->pool_bytes() - warm_credit : 0);
     if (to_disk && disk_estimate > estimate &&
         (!disk.fits(disk_estimate, disk_queue_cap()) || !disk.takes(disk_estimate, disk_queue_cap()))) {
         // Optional unused warm buffers must not prevent a useful disk capture.
@@ -386,25 +400,29 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         return true;
     }
     if (!to_disk && !ram_room) return true;
-    // Try the RAM tier after dropping its optional reserve, then the disk tier's guard floor.
+    // Drop only unmatched warm buffers first so credited segments continue reducing the OS allocation.
     auto capture_need = [&]() {
-        return allocation - std::min(allocation, warm_credit) + park_prefault_inflight_bytes();
+        return basalt::core::conversation_net_need(allocation, warm_credit + retained_credit) +
+               park_prefault_inflight_bytes();
     };
     if (!capture_admit(capture_need(), to_disk ? guard : floor)) {
-        shed_park_pool();
+        warm_credit = std::min(allocation, retain_park_pool(retained_credit ? std::vector<size_t>{} : prefault_sizes));
         release_park_heap();
-        warm_credit = 0;
     }
     const size_t need = capture_need();
     // RAM short for the RAM tier: the disk tier takes it, its image held only until the writer has it (pool_park)
-    if (!to_disk && disk_wants && !capture_admit(need, floor) && disk.fits(estimate, disk_queue_cap()) &&
+    if (!to_disk && disk_wants_fallback && !capture_admit(need, floor) && disk.fits(estimate, disk_queue_cap()) &&
         disk.takes(estimate, disk_queue_cap()) && capture_admit(need, guard))
         to_disk = true;
     // The outgoing conversation arrives at a full RAM tier: shed the parked conversations that fit least before
     // refusing it. Without this the physical-RAM gate closes on every new park while every old one keeps its
     // space, and the request re-reads its whole prompt on the next turn (#1129, whose shed the shared park path
     // dropped). The disk tier, where it can take the image, was already preferred above.
-    if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
+    if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk,
+                       /*keep_pool=*/warm_credit > 0)) {
+        if (warm_credit > 0) shed_park_pool();
+        return true;
+    }
     basalt::core::SavedConversation image;
     const std::vector<ConvCheckpoint> none;
     if (!capture(image, live, live_imgs, handoff ? none : checks, adapter_cached, err, nullptr, true)) {
@@ -425,7 +443,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     report_conversations();
     for (auto& s : conversations->take_spilled())
-        if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) disk.put(std::move(s), disk_queue_cap());
+        if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter, /*fallback=*/true))
+            disk.put(std::move(s), disk_queue_cap());
     return true;
 }
 
@@ -443,12 +462,15 @@ bool SessionRuntime::park_untiered(bool handoff) {
     est += park_prefault_inflight_bytes();   // cancellation can leave a segment in flight
     const basalt::core::ConversationFloor floor = untiered_park_floor();
     auto& pool = conversations->segment_pool();
+    constexpr size_t segment = basalt::core::ConversationBuffer::segment_bytes;
+    const size_t pre_credit = std::min(full_segments * segment,
+                                       pool.bytes() + conversations->recyclable_slot_segments() * segment);
     const auto more = park_checkpoint_bytes(aside.strides, handoff);
-    if (more.allocation && capture_admit(est + more.allocation, floor)) {
+    if (more.allocation &&
+        capture_admit(basalt::core::conversation_net_need(est + more.allocation, pre_credit), floor)) {
         est += more.allocation;
         aside.put_back();
     }
-    constexpr size_t segment = basalt::core::ConversationBuffer::segment_bytes;
     const size_t target = std::min(full_segments, est / segment);
     pool.trim(target, /*reclaim_heap=*/false);
     const size_t before_pool = pool.bytes();
@@ -459,7 +481,10 @@ bool SessionRuntime::park_untiered(bool handoff) {
         (void) conversations->take_freed();
         basalt::platform::release_free_heap();
     }
-    if ((!pool.bytes() || !capture_admit(est - pool.bytes(), floor)) && !capture_admit_shedding(est, floor)) {
+    const size_t warm = std::min(est, pool.bytes());
+    if (!capture_admit(est - warm, floor) &&
+        !capture_admit_shedding(est - warm, floor, nullptr, /*keep_pool=*/warm > 0)) {
+        if (warm > 0) shed_park_pool();
         basalt::platform::release_free_heap();
         if (dropped) report_conversations();
         else report_park_pool();
