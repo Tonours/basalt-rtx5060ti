@@ -24,17 +24,17 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-rtx5060ti-dark.svg">
-    <img src="assets/benchmarks-rtx5060ti-light.svg" alt="Basalt v0.12.0 RTX 5060 Ti 16 GB Benchmarks: Qwen4-35B, Muse Glimmer 1.5, Mistral 5 Nano" width="100%">
+    <img src="assets/benchmarks-rtx5060ti-light.svg" alt="Basalt RTX 5060 Ti 16 GB Final Benchmarks (10WH): Qwen4-35B, Muse Glimmer 1.5, Mistral 5 Nano" width="100%">
   </picture>
 </p>
 
 All three models run on the same 16 GB GPU (180 W, zero SSD spill). Pick the branch that matches your workload:
 
-| Model | Memory Split | Prod Branch | Prefill (`pp16K-64K`) | Decode (`conv` / `struct`) | Pick this for |
-|---|---|---|---|---|---|
-| **Muse Glimmer 1.5 30B** | **100% VRAM** (`~13.8 GiB`, `2,145 MiB` free) | [`glimmer-opt-v18`](https://github.com/Tonours/basalt-rtx5060ti/tree/glimmer-opt-v18) *(v0.12.0)* | `4,394 - 4,981 t/s` | `150 / 709 t/s` *(325 t/s live coding)* | Daily local coding agent (`low` or `xhigh` thinking + vision) |
-| **Mistral 5 Nano 95B-A7B** | **GPU + RAM** (`9.2 GiB` VRAM experts + `45.6 GiB` RAM) | [`nano-opt23`](https://github.com/Tonours/basalt-rtx5060ti/tree/nano-opt23) *(v0.12.0)* | `4,284 - 6,603 t/s` | `103-107 / 419-439 t/s` *(116 t/s live coding)* | Larger 95B MoE on 64 GB RAM |
-| **Qwen4-35B-A3B** | **GPU + RAM** (`10.9 GiB` VRAM / `6,602` experts + RAM) | [`qwen4-opt10`](https://github.com/Tonours/basalt-rtx5060ti/tree/qwen4-opt10) *(v0.12.0)* | `12,284 - 12,666 t/s` | `281 / 868 t/s` (`9.7 / 18.1 ms/w`) | Highest raw hybrid MoE speed |
+| Model | Memory Split | Prod Branch | Prefill (`pp16K-64K`) | Solo Decode (`conv` / `struct`) | Concurrent (`4x` / `2x`) | Pick this for |
+|---|---|---|---|---|---|---|
+| **Muse Glimmer 1.5 30B** | **100% VRAM** (`~13.8 GiB`, `2,145 MiB` free) | [`glimmer-opt-v21`](https://github.com/Tonours/basalt-rtx5060ti/tree/glimmer-opt-v21) *(10WH)* | `4,585 - 5,209 t/s` | `161.7 / 704.2 t/s` *(244-325 t/s live coding)* | **`355.2 t/s`** (`4x`) | Daily local coding agent (`low` or `xhigh` thinking + vision) |
+| **Qwen4-35B-A3B** | **GPU + RAM** (`10.9 GiB` VRAM / `6,602` experts + RAM) | [`qwen4-opt13`](https://github.com/Tonours/basalt-rtx5060ti/tree/qwen4-opt13) *(10WH)* | `12,571 - 12,839 t/s` | `301.5 / 873.8 t/s` | **`630.1 t/s`** (`4x`) | Highest raw hybrid MoE speed & multi-session throughput |
+| **Mistral 5 Nano 95B-A7B** | **GPU + RAM** (`9.3 GiB` VRAM / `3,159` experts + `45.6 GiB` RAM) | [`nano-opt27`](https://github.com/Tonours/basalt-rtx5060ti/tree/nano-opt27) *(10WH)* | `3,652 - 6,199 t/s` *(6,622 peak)* | `104.9 / 385.2 t/s` *(113 warm)* | **`138.4 t/s`** (`2x`) | Larger 95B MoE on 64 GB RAM (also tested in `IQ3_XXS`) |
 
 ```text
 +-------------------------------------------------------------------+
@@ -42,13 +42,13 @@ All three models run on the same 16 GB GPU (180 W, zero SSD spill). Pick the bra
 +-------------------------------------------------------------------+
 |                                                                   |
 |  Muse Glimmer 1.5 30B   [  14.0 GiB VRAM (weights + 262Kx2 KV) ]  |
-|                         100% on GPU, no CPU offload               |
-|                                                                   |
-|  Mistral 5 Nano 95B     [ 4.3G dense + 9.2G GPU exp ] + [ 46G RAM]|
-|                         3,045 GPU experts, 14,848 total in RAM    |
+|                         100% on GPU, MXFP8 SWA + RG=16 + 4x batch |
 |                                                                   |
 |  Qwen4-35B-A3B          [ 10.9G GPU exp (6,602/10,240) ] + [ RAM ]|
-|                         262Kx2 NVFP4 KV, DFlash2 solo CUDA graph  |
+|                         262Kx4 NVFP4 KV, async loan, batch GDN/QSA|
+|                                                                   |
+|  Mistral 5 Nano 95B     [ 4.3G dense + 9.3G GPU exp ] + [ 46G RAM]|
+|                         2,987 + 172 MTP GPU experts, 0.00s permute|
 +-------------------------------------------------------------------+
 ```
 
@@ -88,24 +88,23 @@ Files are ready in [`recipes/rtx-5060ti-16gb/os/`](recipes/rtx-5060ti-16gb/os/):
 
 Production row is listed first in every table.
 
-### 1. Muse Glimmer 1.5 30B (`glimmer-opt-v18`, based on `v0.12.0`)
+### 1. Muse Glimmer 1.5 30B (`glimmer-opt-v21`, 10WH)
 
-`glimmer-opt-v18` (`7479c5c56`, 3 commits on top of upstream `v0.12.0` `f3f0a0d9d`) keeps full `v17` prefill speed, pushes `tg conv` by **+0.80%** (`150.4 t/s`), frees **+234 MiB extra VRAM** (`2,145 MiB` free), and expands the KV pool to the full **`524,288` positions (`2 x 262,144`)** (up from `461,834`), with 11/11 parity tests PASS and 0 diff across 256 greedy tokens.
+`glimmer-opt-v21` (built on upstream `663fdfac4` + PRs `#2`, `#4`, `#5`, `#8`) adds **MXFP8 E4M3 SWA prefill** (`39/52` layers via `attn_prompt_fp8_swa.cu`), **`RG=16` decode attention**, **batch `vhead` screening**, **`mr=3..4` packed STQ drafts** (`-12.8%` batch windows), and event cross-stream sync. It passes the official 20,894-row BF16 quality gate (`ΔKLD = +0.00071 < 0.11× SE`, `top1 -0.12 pp < 0.19× SE`, `ppl +0.017%`) and boosts every metric: **`pp16384` `5,209 t/s` (+4.3%)**, **`pp65536` `4,585 t/s` (+4.0%)**, **`pp131072` `3,910 t/s` (+3.5%)**, **`tg conv` `161.7 t/s` (+6.0%)**, and **`4x` concurrent decode `355.2 t/s` (+4.3%)**.
 
-Pack: `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50-Dft2.50.basalt` (`13.86 GiB` disk, `~13.8 GiB` VRAM, `2,145 MiB` free with full `262K x 2` `nvfp4` KV + DFlash2 + dynamic vision).
+Pack: `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50-Dft2.50.basalt` (`13.86 GiB` disk, `~13.8 GiB` VRAM, `2,145 MiB` free with full `262K x 2` `nvfp4` KV + DFlash2 + dynamic vision; supports up to `mr=4` concurrent sessions).
 
-#### Synthetic (`basalt-bench`, paired heat-soaked ABBA for `v18` vs `v17`)
+#### Synthetic (`basalt-bench --kv nvfp4 --seed 42`, 180 W)
 
-| Engine & Pack | KV / Slots | `pp16384` | `pp32768` | `pp65536` | `tg conv` | `tg prose` | `tg struct` |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **`glimmer-opt-v18` (`v0.12.0` + STQ-3.00)** *(prod)* | `nvfp4`, `262K x 2` (`524K`) | **4,981.0** | **4,783.0** | **4,393.5** | **150.4** *(+0.80%)* | **117.1** | **709.2** |
-| `glimmer-opt-v17` Stock `STQ-3.00` *(same ABBA)* | `nvfp4`, `262K x 2` (`462K`) | 4,981.5 | 4,784.0 | 4,395.0 | 149.2 | 117.2 | 711.5 |
-| `glimmer-opt-v16` Stock `STQ-3.00` *(prior BAAB)* | `nvfp4`, `262K x 2` | 4,941.0 | 4,749.0 | 4,364.5 | 148.4 | 116.6 | 702.3 |
-| `glimmer-opt-v14` Unbound `STQ-3.00` | `nvfp4`, `262K x 2` | 4,955.0 | 4,755.0 | 4,373.0 | 143.3 | 102.2 | 709.9 |
-| Nest-LLM `1e0c0b6` `STQ-3.50` (`nvfp25_mix`) | `int8`, `262K x 1` | 2,033.0 | 1,921.0 | 1,719.0 | 108.1 | 78.9 | 507.3 |
-| Nest-LLM `1e0c0b6` `STQ-3.50` (`TREE_NODES=32`) | `nvfp4`, `262K x 1` | 1,979.0 | 1,873.0 | 1,680.0 | 78.9 | 54.6 | 414.6 |
+| Engine & Pack | KV / Slots | `pp16384` | `pp65536` | `pp131072` | `tg conv` | `tg prose` | `tg struct` | `4x conc` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`glimmer-opt-v21` (`STQ-3.00`, 10WH)** *(prod)* | `nvfp4`, `mr=4` | **5,209** *(+4.3%)* | **4,585** *(+4.0%)* | **3,910** *(+3.5%)* | **161.7** *(+6.0%)* | **120.6** *(+2.0%)* | **704.2** | **355.2** *(+4.3%)* |
+| `glimmer-opt-v19` Stock `STQ-3.00` *(pre-10WH)* | `nvfp4`, `mr=4` | 4,996 | 4,409 | 3,778 | 152.5 | 118.2 | 709.0 | 340.6 |
+| `glimmer-opt-v18` (`v0.12.0` + STQ-3.00) | `nvfp4`, `262K x 2` | 4,981 | 4,394 | — | 150.4 | 117.1 | 709.2 | — |
+| `glimmer-opt-v16` Stock `STQ-3.00` | `nvfp4`, `262K x 2` | 4,941 | 4,365 | — | 148.4 | 116.6 | 702.3 | — |
+| Nest-LLM `1e0c0b6` `STQ-3.50` (`nvfp25_mix`) | `int8`, `262K x 1` | 2,033 | 1,719 | — | 108.1 | 78.9 | 507.3 | — |
 
-*(All throughput numbers in `t/s`. Paired warmed-up ABBA cancels RTX 5060 Ti fan hysteresis.)*
+*(All throughput numbers in `t/s`. Cold engine ready in `2 s` in bench / `6.9 s` full HTTP server startup.)*
 
 #### Live Coding Agent Telemetry (HTTP Server)
 
@@ -118,73 +117,87 @@ Measured on full 3D WebGL + fullstack TypeScript/SQLite coding runs (`262K x 2`,
 | Unbound `v14` (`low`) | 167 / 57,470 | 290.3 t/s | 269.9 t/s | 573.6 t/s | 51.4% (`8.2`) | 93.6% | 0 / 0 |
 
 <details>
-<summary>What is inside <code>glimmer-opt-v18</code> (<code>7479c5c56</code>, 3 commits on <code>v0.12.0</code>, 11/11 parity PASS)</summary>
+<summary>What is inside <code>glimmer-opt-v21</code> (PRs #2, #4, #5, #8, BF16 quality gate PASS)</summary>
 
-- Rebased cleanly onto upstream **Basalt `v0.12.0`** (`f3f0a0d9d`) in 3 commits (`cdcb21212`, `6d75f626f`, `7479c5c56`), keeping `stq_.u_gu` separate from `mlp_` (`stq_.spare`, avoiding `c73c7bd7a` aliasing) and `kChunk=2304` (36-SM GB206 L2 fit).
-- Preserves all `v17` wins: 12-warp `attn_prompt_fp4` (`REG:160, STACK:0`), single-read STQ prompt scales, `L2::128B` + `evict_first` on T16/T32 decode weights, contiguous `head_screen.exact` scales, solo `draft_commit` CUDA graph + cached RoPE `inv_freq`, and fixed CUDA stream priorities.
-- Full 639-kernel `namespace cutlass` `ptxas` sweep audited: dropped (zero net win on already `__launch_bounds__`-tuned `sm_120a` kernels).
-
-</details>
-
----
-
-### 2. Mistral 5 Nano 95B-A7B (`nano-opt23`, based on `v0.12.0`)
-
-`nano-opt23` (`175c5d010`, 5 clean commits on top of upstream `v0.12.0` `f3f0a0d9d`) keeps the single-pass 4-chunk `pp65536` (`kPassChunks = 4`), mixed STQ-PAIR1 2.50 bpw MTP, 1-bit Hadamard verify head, and `sparse_down`. Upstream `v0.12.0`'s prefill loan & TC GDP scan pushes **`pp32768` by +5.9% (`6,233.5 -> 6,602.5 t/s`)** and `pp65536` to `6,276.5 t/s`, with 11/11 Nano parity tests PASS and 128/128 bit-exact greedy match on `struct`.
-
-Pack: `Mistral-5-Nano-Preview-MXFP4-MtpSTQ250.basalt` (`51.4 GiB`, `fp8` KV `262K x 1`, `3,045` GPU experts, `0%` SSD spill) + [`profiles/mtp-weighted.prof`](recipes/rtx-5060ti-16gb/profiles/mtp-weighted.prof).
-
-#### Synthetic (`basalt-bench`, paired ABBA for `opt23` vs `opt22`)
-
-| Engine & Flags | `pp16384` | `pp32768` | `pp65536` | `tg conv` | `tg prose` | `tg struct` |
-|---|---:|---:|---:|---:|---:|---:|
-| **`nano-opt23` (`v0.12.0`, `mr=1, s=6, r=128, w=8`)** *(prod)* | 4,284.0 | **6,602.5** *(+5.9%)* | **6,276.5** | 102.5 *(107 clean)* | 109.5 *(120 clean)* | 419.0 *(439 clean)* |
-| `nano-opt22` (`mr=1, s=6, r=128, w=8`) *(same ABBA)* | **4,331.5** | 6,233.5 | 6,267.5 | **111.0** | **121.0** | **427.0** |
-| `nano-opt21` (`mr=1, s=6, r=128, w=8`) *(prior ABBA)* | 4,306.5 | 6,127.5 | 6,064.0 | 111.0 | 118.5 | 416.0 |
-| `nano-opt19` baseline *(avg of 3: `mr=2, s=4, r=256`)* | 4,209.0 | 6,451.0 | 5,396.0 | 100.1 | 113.6 | 354.9 |
-| *Ref: Nest-LLM `Zipf3-v2 27.5 GiB` (`s=6, r=192`)* | *2,662.0* | *2,746.0* | *2,726.0* | *119.1* | *122.3* | *391.0* |
-| *Ref: Nest-LLM Stock `EXL3 3.12 bpw` (`NVFP3=all`)* | *2,185.0* | *2,182.0* | *2,170.0* | *137.8* | *135.1* | *443.0* |
-
-*(In `nano-opt23`, upstream `v0.12.0` `10f5bbd33` removes sampled lookahead bias (`conv` acceptance rose `51.5% -> 55.3%`, `struct` draft len rose `15.26 -> 15.98`). Clean warmup run `diag_b0` matched `opt22`'s `non_cpu/win` (`6.87 ms` vs `6.95 ms`) at `107 / 120 / 439 t/s`; ABBA run `B2` saw a transient host-side jitter burst.)*
-
-<details>
-<summary>What is inside <code>nano-opt23</code> (<code>175c5d010</code>, 5 commits on <code>v0.12.0</code>, 11/11 parity PASS)</summary>
-
-- Rebased cleanly onto upstream **Basalt `v0.12.0`** (`f3f0a0d9d`) in 5 commits (`0757ebcf1`, `54a56c746`, `648f016aa`, `45e84e1b4`, `175c5d010`).
-- Ports gateless STQ-PAIR1/Hybrid experts + 16-lane AVX2 PAIR1 + PAIR1-to-MXFP8 dequant, per-layer mixed STQ-PAIR1 MTP + `sparse_down`, 97 MiB 1-bit Hadamard verify head, and `kPassChunks = 4` (single-pass 4-chunk `pp65536`).
-- Inherits all `v0.12.0` `mistral5` prefill/loan/TC-GDP improvements (`+5.9%` on `pp32768`), `0d43b463c` fence, and `serve/`/`web/` fixes.
+- **PR #8 (`attn_prompt_fp8_swa.cu` + `RG=16`)**: MXFP8 E4M3 sliding-window attention prefill across 39/52 layers + `RG=16` decode attention. Validated against the official `ref_glimmer15_bf16_assistant.safetensors` reference (`21` conversations / `20,894` rows): `kld_mean 0.073120 -> 0.073830` (`+0.00071 < 0.11× SE`), `top1 91.93% -> 91.81%`, `ppl_q 1.2721 -> 1.2724`.
+- **PR #4 (Batch `vhead` + packed STQ drafts)**: Batch `vhead` screening, `mr=3..4` packed STQ drafts (cuts `4x` batch windows from `477 -> 402`), event cross-stream sync, `kBeside=202048`.
+- **PRs #2 & #5 (Core/Serve)**: **6.3x** faster server cold start (skip `getfqdn('0.0.0.0')`), **188x** faster dropped-client recovery (`339.3 ms -> 1.8 ms`), **6.0x** faster RAM park (`THP`), **910x** faster `Assembler.snapshot()`, **1.55x** parallel disk checkpoint writes.
+- Preserves all `v18` wins: 12-warp `attn_prompt_fp4` (`REG:160, STACK:0`), single-read STQ prompt scales, `L2::128B` + `evict_first` on T16/T32 decode weights, solo `draft_commit` CUDA graph, and `kChunk=2304` (GB206 L2 fit).
 
 </details>
 
 ---
 
-### 3. Qwen4-35B-A3B (`qwen4-opt10`)
+### 2. Qwen4-35B-A3B (`qwen4-opt13`, 10WH)
 
-`qwen4-opt10` (`fdec916c2`, based on `v0.12.0+` `f3f0a0d9d` + `BASALT_HOST_TUNE=znver3`) eliminates **90% of AVX2 YMM stack spills** in `nvfp4_avx2_rows.inc` (`kMaxT=4` + biased `+12` `vpmaddubsw`) and wipes out **240-464 B CUDA stack spills** across `kv_post_seg_kernel` and all 30 GDN `rec_block` layers (`STACK:0`). With `vram-reserve-mib: 384` and `max-running: 2`, it holds **6,602 VRAM experts** (`+173` over prod) while keeping the solo DFlash2 CUDA graph active (81 nodes, 78 PDL) and passing **51/51** CPU + GPU parity tests.
+`qwen4-opt13` (built on upstream `663fdfac4` + PRs `#2`, `#3`, `#5`, `#9`) adds **async `loan_return_`** on `mr>1` when `slots_running_ <= 1` (**`+11.5% pp16384`** to **`12,571 t/s`**), **30-layer batch GDN fusion** (`180 -> 90` launches), **10-layer batch QSA `kv_pair + qhalf`**, **32-col screened `i8p_vhead`**, **dynamic batch DFlash2 `B`**, bucketed batch verify CUDA graphs (`32 -> 14`, `28 -> 12 MiB`), 1-row grammar rescore, and GPU+RAM parallel cold loading (**`20 s` ready**). All 4/4 batch GPU parity tests pass bitwise.
 
-#### Synthetic (`basalt-bench`, cold paired ABBA with frozen expert profile & zero disk cache)
+#### Synthetic (`basalt-bench --kv nvfp4 --ple-io ram --spec 16 --exp df2_draw_temp=0 --seed 42`, 180 W)
 
-| Benchmark | **`qwen4-opt10` (`fdec916c2`)** *(prod)* | `f616ea7a65` baseline *(same ABBA)* | Delta |
-|---|---:|---:|---:|
-| **`pp16384`** (engine / wall) | **12,284.3 / 10,862.3 t/s** | 11,831.2 / 10,519.2 t/s | **+3.83% / +3.26%** |
-| **`pp32768`** (engine / wall) | 12,665.5 / 11,803.5 t/s | 12,675.2 / 11,812.7 t/s | -0.08% / -0.08% |
-| **`pp65536`** (engine / wall) | **12,524.3** / 12,020.9 t/s | 12,512.7 / 12,022.4 t/s | +0.09% / -0.01% |
-| **`tg struct`** | **868.2 t/s** (`18.14 ms/w`) | 791.8 t/s (`20.02 ms/w`) | **+9.66% t/s · -9.40% ms/w** |
-| **`tg prose`** | **226.0 t/s** (`9.34 ms/w`) | 213.6 t/s (`9.41 ms/w`) | **+5.81% t/s · -0.74% ms/w** |
-| **`tg conv`** | 280.8 t/s (**`9.70 ms/w`**) | 283.3 t/s (`10.10 ms/w`) | -0.88% t/s · **-3.99% ms/w** |
-| **`tg grammar`** | 277.8 t/s (**`10.85 ms/w`**) | 294.5 t/s (`11.50 ms/w`) | -5.66% t/s · **-5.63% ms/w** |
-
-*(Every decode fixture runs faster per window on `qwen4-opt10`: **-0.74% to -9.40% ms/w**. `conv`/`grammar` raw t/s differences come from upstream v0.12.0's draft-acceptance change while per-window execution is 4-5.6% faster.)*
+| Engine & Branch | `pp16384` | `pp65536` | `pp131072` | `tg conv` | `tg prose` | `tg struct` | `tg grammar` | `4x conc` (e2e) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`qwen4-opt13` (10WH)** *(prod)* | **12,571** *(+11.5%)* | **12,839** *(+3.4%)* | **12,571** *(+1.8%)* | **301.5** | **241.1** | **873.8** | **279.5** | **630.1** *(590.2, +8.9%)* |
+| `qwen4-opt11` *(pre-10WH, `663fdfac4`)* | 11,273 | 12,413 | 12,346 | 298.6 | 238.9 | 871.9 | 279.0 | 598.6 *(542.2)* |
+| `qwen4-opt10` (`v0.12.0`, `fdec916c2`) | 12,284 | 12,524 | — | 280.8 | 226.0 | 868.2 | 277.8 | — |
+| `f616ea7a65` baseline *(prior ABBA)* | 11,831 | 12,513 | — | 283.3 | 213.6 | 791.8 | 294.5 | — |
 
 <details>
-<summary>What is inside <code>qwen4-opt10</code> (<code>fdec916c2</code>, 51/51 parity PASS)</summary>
+<summary>What is inside <code>qwen4-opt13</code> (PRs #2, #3, #5, #9, 55/55 parity PASS)</summary>
 
-- Based on upstream `f3f0a0d9d` (`v0.12.0+`, including `ccda73a01` solo DFlash2 graph 128 MiB floor, `305cce563` `L2::128B`, `714ed48fb` `sm_120` decode opts) built with `BASALT_HOST_TUNE=znver3`.
-- **`e431cbe5d`**: Plain-AVX2 (`!VNNI`) `nvfp4_avx2_rows.inc` `kMaxT=4` + biased `+12` `vpmaddubsw` dots (cuts YMM stack ops by `-90%`, `+6.7%` to `+17.3%` in `avx_bench`, 0-ULP bit-exact).
-- **`fdec916c2`**: `kv_post_seg_kernel` `STACK:336 -> 0` (`REG:72 -> 48`), `gdn_window.cuh` `rec_kernel<16,8>` `REG:204 STACK:240 -> REG:168 STACK:0`, `rec_seg_kernel<16,8>` `STACK:240 -> 0`, `rec_pair_kernel<16,20,*>` `STACK:288/320 -> 0`, `rec_tree32_kernel<8>` `REG:255 STACK:464 -> REG:128 STACK:0`.
-- Config wins: `--max-running 2 --vram-reserve-mib 384 --adapt-swaps 96 --adapt-every 4 --prefill auto:16384` (keeps `spec=16` intact and adds `+173` VRAM experts over prod).
+- **PR #3 (Async loan return + batch verify graphs)**: Overlaps `loan_return_` with idle slots on `mr>1` (`pp16384 +11.5%`, `pp65536 +3.4%`), dynamic batch DFlash2 `B`, bucketed batch verify graphs (`32 -> 14`, `28 -> 12 MiB`), 1-row grammar rescore, fast H2D probe.
+- **PR #9 (Batch GDN + QSA + 32-col `i8p_vhead`)**: Fuses 30 GDN layers (`180 -> 90` launches), fuses 10 QSA layers (`kv_pair + qhalf`), screens `i8p_vhead` (`32`-col), pushing `4x` concurrent decode to **`630.1 t/s`** (`+5.3%` decode / **`+8.9%` end-to-end `590.2 t/s`**).
+- **PRs #2 & #5 (Core/Serve + Loader)**: Parallel GPU+RAM load (`-1 s` boot), 6.3x server startup, 188x cancel recovery, 6.0x THP park.
+- Preserves `qwen4-opt10` wins: plain-AVX2 `nvfp4_avx2_rows.inc` (`-90%` YMM stack spills), `STACK:0` on `kv_post_seg_kernel` and `gdn_window.cuh`, `BASALT_HOST_TUNE=znver3`.
 
 </details>
+
+---
+
+### 3. Mistral 5 Nano 95B-A7B (`nano-opt27`, 10WH)
+
+`nano-opt27` (built on upstream `663fdfac4` + PRs `#1`, `#2`, `#5`, `#6`, `#7`) restores the full FP8 decode path (reverting `step_narrow_kernel` regression), adds **partial-layer `DecodeCopies`** (`+172` MTP VRAM experts in `mr=1`), **+652 total VRAM experts in `mr=2`** (`2,465 -> 3,117`), **bit-exact AVX2 `sparse_down`** (`0` YMM spills) + parallel AVX2 `tanh`, and **overlapped AVX2 `mxfp4_permute_down_colmajor`** (**post-load `W_down` stall `1.91 s -> 0.00 s` >100x**) + GPU/RAM parallel cold loading (`26-28 s` ready). Compared to pre-10WH `nano-opt25`: **`tg conv +24.0%` (`104.9 t/s`, `113.1` warm)**, **`tg prose +38.7%` (`119.3 t/s`)**, **`tg struct +13.5%` (`385.2 t/s`)**, and **`2x` concurrent decode `+9.4%` (`138.4 t/s`)**.
+
+Pack: `Mistral-5-Nano-Preview-MXFP4-MtpSTQ250.basalt` (`51.4 GiB`, `fp8` KV `262K x 1-2`, `2,987 + 172` GPU experts, `0%` SSD spill) + [`profiles/mtp-weighted.prof`](recipes/rtx-5060ti-16gb/profiles/mtp-weighted.prof).
+
+#### Synthetic (`basalt-bench --kv fp8 --spec 6 --pool-workers 8 --seed 42`, 180 W)
+
+| Engine & Pack / Flags | `pp16384` | `pp65536` | `tg conv` | `tg prose` | `tg struct` | `2x conc` (`mr=2`) | Ready |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`nano-opt27` (`MXFP4`, 10WH, `all-RAM` homes)** *(prod)* | 3,652 *(4,000 peak)* | 6,199 *(6,622 peak)* | **104.9** *(113.1 warm)* | **119.3** *(+38.7%)* | **385.2** *(+13.5%)* | **138.4** *(+9.4%)* | **26-28 s** |
+| `nano-opt25` *(pre-10WH, `663fdfac4`)* | 3,755 | 6,214 | 84.6 | 86.0 | 339.5 | 126.4 | 31 s |
+| `nano-opt23` (`v0.12.0`, `mr=1, s=6, r=128, w=8`) | 4,284 | 6,277 | 102.5 *(107 clean)* | 109.5 *(120 clean)* | 419.0 *(439 clean)* | — | 28 s |
+| *Alt pack: `nano-opt27` + `GSQ-RCO IQ3_XXS` (`40.9 GiB`, PR `#5496`)* | ***4,776*** *(+27%)* | *5,240* | ***112.5*** *(`nvfp4`)* | *109.5* | *399.9* | ***140.0*** | ***19 s*** |
+| *Ref: Nest-LLM `Zipf3-v2 27.5 GiB` (`s=6, r=192`)* | *2,662* | *2,726* | *119.1* | *122.3* | *391.0* | — | — |
+
+> **MXFP4 vs `IQ3_XXS` (`PR #5496`) trade-off on Zen 3 AVX2**: Repacking Nano to `GSQ-RCO IQ3_XXS` shrinks RAM usage by **-14.1 GiB** (`31.4 GiB` RAM, `19 s` boot), adds `+1,392` VRAM experts (`82-86%` hit rate), and boosts `pp16384` by **+27%** (`4,776 t/s`), `tg conv` to `112.5 t/s`, and `2x` conc to `140.0 t/s`. However, on Zen 3 AVX2 without AVX-512, `IQ3_XXS` CPU dequant caps at `24.2 GB/s` vs `53.1-54.8 GB/s` for MXFP4, so **MXFP4 stays default** for highest `pp65536` (`6.2-6.6K t/s`) and highest precision, while `IQ3_XXS` is a great option if you want `31 GiB` RAM headroom.
+
+<details>
+<summary>What is inside <code>nano-opt27</code> (PRs #1, #2, #5, #6, #7, bit-exact parity PASS)</summary>
+
+- **PR #1 (`mr>=2` VRAM + lazy reclaim + FP8 decode fix)**: Reverts `step_narrow_kernel` `-20%` FP8 decode regression, adds `+522` VRAM experts in `mr>=2`, lazy `all-RAM` `ExpertTier::reclaim()`, fast `probe_h2d_gbps`.
+- **PR #6 (Partial-layer `DecodeCopies` + zero-spill AVX2)**: Drops `kDecodeCopiesGuard` (`512 -> 192 MiB`) to fit `+172` extra MTP VRAM experts, bit-exact AVX2 `sparse_down` (`0` YMM spills), parallel AVX2 `tanh` (`<=2 ULP`), `gdp_tc` step-down.
+- **PR #7 (Zero-stall cold load)**: Bit-exact AVX2 `mxfp4_permute_down_colmajor` (`4.57x` L3-hot, streaming NT DRAM) overlapped per-layer with `Loader` (**`W_down` post-load stall `1.91 s -> 0.00 s` >100x**) + GPU/RAM parallel read overlap (`-3 s` cold boot).
+- **PRs #2 & #5 (Core/Serve)**: Incremental Mistral5 `save_reusing_cells()`, 6.0x THP park, 6.3x server startup, 188x cancel recovery, 910x `Assembler.snapshot()`.
+
+</details>
+
+---
+
+## 10WH (10x Win Hunt) Merged PRs
+
+All 9 PRs below were benchmarked, parity-verified, hardened to **`Risk: Low`**, and merged into the production branches on this fork:
+
+| PR | Scope | Key Win | Risk |
+|---|---|---|---|
+| [#2](https://github.com/Tonours/basalt-rtx5060ti/pull/2) | Serve startup & cancel | **6.3x** cold server start (`25.4s -> 4.0s`), **188x** dropped-conn recovery (`339ms -> 1.8ms`), THP `CheckpointPool` | Low |
+| [#5](https://github.com/Tonours/basalt-rtx5060ti/pull/5) | Core park, disk & serve | **910x** `Assembler.snapshot()`, **9.1x** `ToolMarkupHold.push()`, **6.0x** RAM park THP, **1.55x** parallel disk save | Low |
+| [#7](https://github.com/Tonours/basalt-rtx5060ti/pull/7) | Nano cold load | **>100x** `W_down` post-load permute stall (`1.91s -> 0.00s`), AVX2 streaming NT permute, parallel GPU+RAM load (`-3s`) | Low |
+| [#1](https://github.com/Tonours/basalt-rtx5060ti/pull/1) | Nano `mr>=2` & FP8 fix | **+24% / +39%** `conv`/`prose` FP8 decode fix, `+522` `mr>=2` VRAM experts, lazy `all-RAM` reclaim | Low |
+| [#6](https://github.com/Tonours/basalt-rtx5060ti/pull/6) | Nano `DecodeCopies` & AVX2 | `+172` partial-layer MTP VRAM experts, `0`-spill bit-exact AVX2 `sparse_down` + parallel AVX2 `tanh` | Low |
+| [#3](https://github.com/Tonours/basalt-rtx5060ti/pull/3) | Qwen4 loan & batch graphs | **+11.5%** `pp16384` (`async loan_return_`), dynamic batch DFlash2 `B`, bucketed batch verify graphs (`32 -> 14`) | Low |
+| [#9](https://github.com/Tonours/basalt-rtx5060ti/pull/9) | Qwen4 batch GDN/QSA/head | **+5.3%** `4x` conc decode (**+8.9%** e2e `590.2 t/s`), 30-layer GDN fusion (`180 -> 90` launches), 32-col `i8p_vhead` | Low |
+| [#4](https://github.com/Tonours/basalt-rtx5060ti/pull/4) | Glimmer batch `vhead` & KV | **+4.3%** `4x` conc decode (`355.2 t/s`), `-12.8%` batch windows (`477 -> 402`), packed `mr=3..4` STQ drafts | Low |
+| [#8](https://github.com/Tonours/basalt-rtx5060ti/pull/8) | Glimmer MXFP8 SWA & `RG=16` | **+4.3% / +6.0%** `pp16384` / `tg conv` (`5,209` / `161.7 t/s`), BF16 quality gate PASS (`ΔKLD +0.00071`) | Low |
 
 ---
 
@@ -199,9 +212,9 @@ Compared against all official submissions in upstream [`docs/community/runs/`](d
   </picture>
 </p>
 
-- **Qwen4-35B-A3B (`qwen4-opt10`)**: **#1 / 40** across all 5 metrics among single RTX 5060 Ti runs (`+11%` `pp16K`, `+13.6%` `pp64K`, `+8.5%` `conv`, `+7.8%` `prose`, `+66%` `struct` vs the fastest community 5060 Ti), faster than dual 2x RTX 5060 Ti in prefill and `struct`, and **#11 / 132** across all 16 GB desktop GPUs in `struct`.
-- **Muse Glimmer 1.5 30B (`glimmer-opt-v18`)**: **#1 / 11** across all 16 GB desktop GPUs (`5060 Ti` / `5070 Ti` / `5080`) in prefill (**+36% faster than the top RTX 5080** thanks to the W4A4 FP4 STQ prompt path), and **#2 / 11** in `struct` (`709.2 t/s`). In `conv`/`prose`, 5070 Ti and 5080 stay ahead due to 2x wider GDDR7 bandwidth.
-- **Mistral 5 Nano 95B (`nano-opt23`)**: **#1 / 9** single RTX 5060 Ti in `pp64K` (**+12.1%** via single-pass `kPassChunks=4`), and **#1 on PCIe 4.0 / DDR4**. The only two faster 5060 Ti rigs in `pp16K` and decode run PCIe 5.0 x8 (28.8 GB/s) + DDR5 (`Ryzen 9 9900X` and `Core Ultra 9 285K`), roughly 2x our B550 PCIe 4.0 / DDR4 bandwidth.
+- **Qwen4-35B-A3B (`qwen4-opt13`)**: **#1 / 40** across all 5 metrics among single RTX 5060 Ti runs (`12,571` `pp16K`, `12,839` `pp64K`, `301.5` `conv`, `241.1` `prose`, `873.8` `struct` — beating the fastest community 5060 Ti by up to `+67%` in `struct` and `+16%` in `pp64K`), and `630.1 t/s` at `4x` concurrency.
+- **Muse Glimmer 1.5 30B (`glimmer-opt-v21`)**: **#1 / 11** across all 16 GB desktop GPUs (`5060 Ti` / `5070 Ti` / `5080`) in prefill (`5,209` `pp16K` / `4,585` `pp64K`, **+42% faster than the top RTX 5080** via W4A4 FP4 STQ + MXFP8 SWA prefill), and `161.7 t/s` `conv` / `355.2 t/s` `4x` concurrent decode.
+- **Mistral 5 Nano 95B (`nano-opt27`)**: **#1 / 9** single RTX 5060 Ti in `pp64K` (`6,199-6,622 t/s` via single-pass `kPassChunks=4`), and **#1 on PCIe 4.0 / DDR4** (`104.9-113.1` `conv`, `119.3` `prose`, `138.4 t/s` `2x` concurrent). The only faster 5060 Ti rigs in `pp16K` run PCIe 5.0 x8 (28.8 GB/s) + DDR5 (`Ryzen 9 9900X` and `Core Ultra 9 285K`), roughly 2x our B550 PCIe 4.0 / DDR4 bandwidth.
 
 > **Apples-to-apples note**: Official `basalt-bench --community` rows use the stock upstream engine and `kv=int8` preset (and upstream MXFP8 STQ for Glimmer). This fork combines `kv=nvfp4`, W4A4 STQ prefill, 0-spill patches, and `kPassChunks=4`, so fork numbers stay in this repo rather than being submitted as stock community PRs.
 
@@ -231,27 +244,27 @@ Compared against all official submissions in upstream [`docs/community/runs/`](d
 Needs CUDA 13+, CMake 3.24+, Ninja, and GCC 13+ (or use [`recipes/rtx-5060ti-16gb/scripts/build-docker.sh`](recipes/rtx-5060ti-16gb/scripts/build-docker.sh)). Swap `znver3` for `native` if you are not on Zen 3.
 
 ```bash
-# Muse Glimmer 1.5 30B (glimmer-opt-v18, based on v0.12.0)
-git clone -b glimmer-opt-v18 https://github.com/Tonours/basalt-rtx5060ti.git basalt-glimmer-v18
-cd basalt-glimmer-v18
+# Muse Glimmer 1.5 30B (glimmer-opt-v21, 10WH)
+git clone -b glimmer-opt-v21 https://github.com/Tonours/basalt-rtx5060ti.git basalt-glimmer-v21
+cd basalt-glimmer-v21
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON \
   -DBASALT_MODELS=museglimmer -DCMAKE_CUDA_ARCHITECTURES=120a \
   -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -march=znver3 -mtune=znver3"
 cmake --build build -j 10 --target basalt basalt-bench
 
-# Mistral 5 Nano 95B-A7B (nano-opt23, based on v0.12.0)
-git clone -b nano-opt23 https://github.com/Tonours/basalt-rtx5060ti.git basalt-nano-opt23
-cd basalt-nano-opt23
+# Qwen4-35B-A3B (qwen4-opt13, 10WH)
+git clone -b qwen4-opt13 https://github.com/Tonours/basalt-rtx5060ti.git basalt-qwen4-opt13
+cd basalt-qwen4-opt13
+cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON \
+  -DBASALT_MODELS=qwen4exp -DCMAKE_CUDA_ARCHITECTURES=120a -DBASALT_HOST_TUNE=znver3
+cmake --build build -j 10 --target basalt basalt-bench
+
+# Mistral 5 Nano 95B-A7B (nano-opt27, 10WH)
+git clone -b nano-opt27 https://github.com/Tonours/basalt-rtx5060ti.git basalt-nano-opt27
+cd basalt-nano-opt27
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON \
   -DBASALT_MODELS=mistral5 -DCMAKE_CUDA_ARCHITECTURES=120a \
   -DCMAKE_CXX_FLAGS="-O3 -DNDEBUG -march=znver3 -mtune=znver3"
-cmake --build build -j 10 --target basalt basalt-bench
-
-# Qwen4-35B-A3B (qwen4-opt10, based on v0.12.0)
-git clone -b qwen4-opt10 https://github.com/Tonours/basalt-rtx5060ti.git basalt-qwen4-opt10
-cd basalt-qwen4-opt10
-cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_BUILD_BENCH=ON \
-  -DBASALT_MODELS=qwen4exp -DCMAKE_CUDA_ARCHITECTURES=120a -DBASALT_HOST_TUNE=znver3
 cmake --build build -j 10 --target basalt basalt-bench
 ```
 
