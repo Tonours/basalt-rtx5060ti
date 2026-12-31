@@ -5,13 +5,12 @@
 
 #include <stdexcept>
 
+#include "grammar_cache.hpp"
 #include "schema_internal.hpp"
 
 namespace basalt::program::grammar {
 
-std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err, const std::string& header) {
-    JsonValue schema;
-    if (!JsonReader::parse(schema_json, schema, err)) return "";
+std::string json_schema_to_gbnf(const JsonValue& schema, std::string& err, const std::string& header) {
     try {
         const SchemaDocument doc = build_schema_document(schema);
         if (header.empty()) return schema_document_to_gbnf(doc);
@@ -27,9 +26,28 @@ std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err
     return "";
 }
 
+std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err, const std::string& header) {
+    JsonValue schema;
+    if (!JsonReader::parse(schema_json, schema, err)) return "";
+    return json_schema_to_gbnf(schema, err, header);
+}
+
 namespace {
 
 using Type = JsonValue::Type;
+
+const JsonValue& default_object_schema() {
+    static const JsonValue obj = [] {
+        JsonValue v;
+        v.type = Type::Object;
+        JsonValue s;
+        s.type = Type::String;
+        s.s = "object";
+        v.set("type", std::move(s));
+        return v;
+    }();
+    return obj;
+}
 
 void collect_names(const JsonValue& tools, std::vector<std::string>& names) {
     for (const JsonValue& t : tools.items) {
@@ -46,11 +64,9 @@ bool parallel_calls(const JsonValue& req) {
 }
 }  // namespace
 
-RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err) {
+RequestGrammar grammar_from_request(const JsonValue& req, std::string& err) {
     err.clear();
     RequestGrammar out;
-    JsonValue req;
-    if (!JsonReader::parse(grammar_json, req, err)) return out;
     const JsonValue* kind = req.is(Type::Object) ? req.get("kind") : nullptr;
     if (!kind || !kind->is(Type::String)) {
         err = "grammar: missing kind";
@@ -63,14 +79,13 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
         return out;
     }
     if (kind->s == "json_object" || kind->s == "json_schema") {
-        std::string schema = R"({"type":"object"})";
+        const JsonValue* schema = &default_object_schema();
         if (kind->s == "json_schema") {
-            const JsonValue* sch = req.get("schema");
-            if (!sch) {
+            schema = req.get("schema");
+            if (!schema) {
                 err = "grammar: json_schema needs a schema";
                 return out;
             }
-            schema = sch->dump();
         }
         if (const JsonValue* tools = req.get("tools")) {   // tool calls or the JSON answer, from the first answer token
             if (!tools->is(Type::Array)) {
@@ -79,12 +94,11 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
             }
             collect_names(*tools, out.call_names);
             ToolGrammarOptions opt;
-            opt.answer_schema = schema;
             opt.multiple_calls = parallel_calls(req);
             opt.take_head = !tool_form().call_start.empty();
-            gbnf = tool_call_gbnf(tools->dump(), opt, err);
+            gbnf = tool_call_gbnf(*tools, opt, err, schema);
         } else {
-            gbnf = json_schema_to_gbnf(schema, err, reply_form().answer_header);
+            gbnf = json_schema_to_gbnf(*schema, err, reply_form().answer_header);
         }
         out.unique_json_keys = out.call_names.empty() || tool_form().json_args;
         if (const std::string& header = reply_form().answer_header; !header.empty()) {   // the grammar starts at the answer's header or a call
@@ -128,21 +142,23 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
                 }
             }
         }
-        JsonValue list = *tools;
+        JsonValue filtered;
+        const JsonValue* active_list = tools;
         if (!only.empty()) {
-            list.items.clear();
+            filtered.type = Type::Array;
             for (const JsonValue& t : tools->items) {
                 const JsonValue* f = t.is(Type::Object) && t.get("function") ? t.get("function") : &t;
                 const JsonValue* nm = f->is(Type::Object) ? f->get("name") : nullptr;
-                if (nm && nm->is(Type::String) && nm->s == only) list.items.push_back(t);
+                if (nm && nm->is(Type::String) && nm->s == only) filtered.items.push_back(t);
             }
+            active_list = &filtered;
         }
-        collect_names(list, out.call_names);
+        collect_names(*active_list, out.call_names);
         ToolGrammarOptions opt;
         opt.multiple_calls = parallel_calls(req);
         opt.include_head = out.must_call && !out.think && !tool_form().call_head.empty();
         opt.take_head = !tool_form().call_start.empty();
-        gbnf = tool_call_gbnf(list.dump(), opt, err);
+        gbnf = tool_call_gbnf(*active_list, opt, err);
         out.unique_json_keys = tool_form().json_args;
         if (!opt.include_head) {
             if (!tool_form().trigger_pattern.empty()) out.triggers.patterns = {tool_form().trigger_pattern};
@@ -155,6 +171,21 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
     }
     if (gbnf.empty()) return out;
     out.grammar = Grammar::parse(gbnf, err);
+    return out;
+}
+
+RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err) {
+    err.clear();
+    const uint64_t tf_ep = tool_form_epoch();
+    const uint64_t rf_ep = reply_form_epoch();
+    RequestGrammar out;
+    if (lookup_cached_request(tf_ep, rf_ep, grammar_json, out)) return out;
+    JsonValue req;
+    if (!JsonReader::parse(grammar_json, req, err)) return out;
+    out = grammar_from_request(req, err);
+    if (err.empty() && tf_ep == tool_form_epoch() && rf_ep == reply_form_epoch()) {
+        store_cached_request(tf_ep, rf_ep, grammar_json, out);
+    }
     return out;
 }
 

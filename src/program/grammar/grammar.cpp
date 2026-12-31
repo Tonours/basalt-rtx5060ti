@@ -3,22 +3,63 @@
 #include "basalt/program/grammar/grammar.hpp"
 
 #include "grammar_arena.hpp"
+#include "grammar_cache.hpp"
 #include "grammar_pattern_set.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cstring>
 #include <regex>
 #include <stdexcept>
 
 namespace basalt::program::grammar {
+
+namespace {
+
+uint64_t mix_vocab64(uint64_t h) noexcept {
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBull;
+    return h ^ (h >> 31);
+}
+
+uint64_t compute_vocab_fingerprint(const std::vector<std::string>& bytes,
+                                   const std::vector<int32_t>& end_ids) noexcept {
+    uint64_t h = mix_vocab64(0x517CC1B727220A95ull ^ (uint64_t) bytes.size());
+    for (const std::string& s : bytes) {
+        uint64_t sh = (uint64_t) s.size() * 0x9E3779B97F4A7C15ull;
+        const char* p = s.data();
+        size_t rem = s.size();
+        while (rem >= 8) {
+            uint64_t w = 0;
+            std::memcpy(&w, p, 8);
+            sh = mix_vocab64(sh ^ w);
+            p += 8;
+            rem -= 8;
+        }
+        if (rem > 0) {
+            uint64_t w = 0;
+            for (size_t i = 0; i < rem; ++i) w |= (uint64_t) (unsigned char) p[i] << (i * 8);
+            sh = mix_vocab64(sh ^ w);
+        }
+        h = mix_vocab64(h + sh);
+    }
+    h = mix_vocab64(h ^ ((uint64_t) end_ids.size() * 0xD6E8FEB86659FD93ull));
+    for (int32_t e : end_ids) h = mix_vocab64(h ^ (uint64_t) (uint32_t) e);
+    return h;
+}
+
+}  // namespace
 
 // --------------------------------------------------------------------------------------------- vocabulary
 
 Vocab::Vocab(std::vector<std::string> bytes, std::vector<int32_t> end_ids)
     : bytes_(std::move(bytes)), end_ids_(std::move(end_ids)) {
     static std::atomic<uint64_t> next_id{1};
-    id_ = next_id.fetch_add(1);
+    id_ = next_id.fetch_add(1, std::memory_order_relaxed);
+    fingerprint_ = compute_vocab_fingerprint(bytes_, end_ids_);
 
     std::vector<uint8_t> is_end(bytes_.size(), 0);
     for (int32_t e : end_ids_) {
@@ -304,162 +345,6 @@ void Vocab::prefix_matches(std::string_view text, std::vector<int32_t>& out) con
 
 // --------------------------------------------------------------------------------------------- state
 
-// Static upper bound on the byte length of any match of an unanchored ECMAScript regex.
-// Returns 0 (unbounded) for anchors, word boundaries, lookarounds, backreferences, open-ended quantifiers, or
-// anything exceeding kMaxBound, so the caller falls back to scanning the full tail.
-static size_t pattern_max_match_bytes(std::string_view p) {
-    constexpr size_t kMaxBound = 4096;
-    struct Parser {
-        std::string_view s;
-        size_t i = 0;
-
-        bool disj(size_t& out) {
-            size_t best = 0;
-            for (;;) {
-                size_t cur = 0;
-                if (!alt(cur)) return false;
-                best = (std::max)(best, cur);
-                if (i < s.size() && s[i] == '|') { ++i; continue; }
-                break;
-            }
-            out = best;
-            return true;
-        }
-
-        bool alt(size_t& out) {
-            size_t total = 0;
-            while (i < s.size() && s[i] != '|' && s[i] != ')') {
-                size_t atom_len = 0;
-                if (!atom(atom_len)) return false;
-                if (!quant(atom_len)) return false;
-                if (atom_len > kMaxBound - total) return false;
-                total += atom_len;
-            }
-            out = total;
-            return true;
-        }
-
-        bool atom(size_t& out) {
-            const char c = s[i++];
-            if (c == '^' || c == '$' || c == '*' || c == '+' || c == '?' || c == '{') return false;
-            if (c == '.') { out = 1; return true; }
-            if (c == '\\') {
-                if (i >= s.size()) return false;
-                const char e = s[i++];
-                if (e == 'b' || e == 'B' || e == 'k' || (e >= '1' && e <= '9')) return false;
-                if (e == '0') {
-                    if (i < s.size() && s[i] >= '0' && s[i] <= '9') return false;
-                    out = 1;
-                    return true;
-                }
-                if (e == 'x') {
-                    if (i + 2 > s.size()) return false;
-                    for (int k = 0; k < 2; ++k) {
-                        const char h = s[i++];
-                        const bool hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
-                        if (!hex) return false;
-                    }
-                    out = 1;
-                    return true;
-                }
-                if (e == 'u') {
-                    if (i + 4 > s.size()) return false;
-                    for (int k = 0; k < 4; ++k) {
-                        const char h = s[i++];
-                        const bool hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
-                        if (!hex) return false;
-                    }
-                    out = 1;
-                    return true;
-                }
-                if (e == 'c') {
-                    if (i >= s.size()) return false;
-                    const char ch = s[i++];
-                    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))) return false;
-                    out = 1;
-                    return true;
-                }
-                out = 1;
-                return true;
-            }
-            if (c == '[') {
-                if (i < s.size() && s[i] == '^') ++i;
-                while (i < s.size() && s[i] != ']') {
-                    if (s[i] == '\\') {
-                        if (i + 1 >= s.size()) return false;
-                        i += 2;
-                        continue;
-                    }
-                    if (s[i] == '[' && i + 1 < s.size() && (s[i + 1] == ':' || s[i + 1] == '.' || s[i + 1] == '='))
-                        return false;
-                    ++i;
-                }
-                if (i >= s.size()) return false;
-                ++i;
-                out = 1;
-                return true;
-            }
-            if (c == '(') {
-                if (i < s.size() && s[i] == '?') {
-                    if (i + 1 >= s.size() || s[i + 1] != ':') return false;
-                    i += 2;
-                }
-                if (!disj(out)) return false;
-                if (i >= s.size() || s[i] != ')') return false;
-                ++i;
-                return true;
-            }
-            out = 1;
-            return true;
-        }
-
-        bool parse_uint(size_t& v) {
-            if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
-            size_t n = 0;
-            while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
-                const size_t d = (size_t) (s[i++] - '0');
-                if (n > (kMaxBound - d) / 10) return false;
-                n = n * 10 + d;
-            }
-            v = n;
-            return true;
-        }
-
-        bool quant(size_t& len) {
-            if (i >= s.size()) return true;
-            const char q = s[i];
-            if (q == '*' || q == '+') return false;
-            if (q == '?') {
-                ++i;
-                if (i < s.size() && s[i] == '?') ++i;
-            } else if (q == '{') {
-                ++i;
-                size_t lo = 0, hi = 0;
-                if (!parse_uint(lo)) return false;
-                hi = lo;
-                if (i < s.size() && s[i] == ',') {
-                    ++i;
-                    if (i >= s.size() || s[i] == '}') return false;
-                    if (!parse_uint(hi) || hi < lo) return false;
-                }
-                if (i >= s.size() || s[i] != '}') return false;
-                ++i;
-                if (i < s.size() && s[i] == '?') ++i;
-                if (hi > 0 && len > kMaxBound / hi) return false;
-                len *= hi;
-            } else {
-                return true;
-            }
-            if (i < s.size() && (s[i] == '*' || s[i] == '+' || s[i] == '?' || s[i] == '{')) return false;
-            return true;
-        }
-    };
-    Parser parser{p, 0};
-    size_t bound = 0;
-    if (!parser.disj(bound) || parser.i != p.size()) return 0;
-    return bound;
-}
-
 bool Triggers::valid(std::string& err) const {
     for (const std::string& p : patterns) {
         try {
@@ -472,32 +357,34 @@ bool Triggers::valid(std::string& err) const {
     return true;
 }
 
+GrammarState::GrammarState(InternalTag, std::shared_ptr<const Grammar> g, std::shared_ptr<const Seed> seed,
+                           Triggers triggers, std::shared_ptr<const PatternSet> patterns)
+    : g_(std::move(g)),
+      arena_(std::make_shared<Arena>(g_.get(), std::move(seed))),
+      triggers_(std::move(triggers)),
+      patterns_(std::move(patterns)) {
+    size_t longest = 0;
+    for (const std::string& w : triggers_.words) longest = (std::max)(longest, w.size());
+    tail_keep_ = longest > 0 ? longest - 1 : 0;
+    reset();
+}
+
 GrammarState::GrammarState(std::shared_ptr<const Grammar> g, Triggers triggers)
-    : g_(std::move(g)), arena_(std::make_shared<Arena>(g_.get())), triggers_(std::move(triggers)) {
+    : g_(std::move(g)), triggers_(std::move(triggers)) {
     size_t longest = 0;
     for (const std::string& w : triggers_.words) longest = (std::max)(longest, w.size());
     tail_keep_ = longest > 0 ? longest - 1 : 0;
     if (!triggers_.patterns.empty()) {
-        std::string err;
-        if (!triggers_.valid(err)) throw std::invalid_argument(err);
-        auto set = std::make_shared<PatternSet>();
-        for (const std::string& p : triggers_.patterns) {
-            set->re.emplace_back(p);
-            set->src.push_back(p);
-            std::string lp = pattern_literal_prefix(p);
-            if (lp.empty()) set->all_have_prefix = false;
-            set->literal_prefix.push_back(std::move(lp));
-            const size_t mb = pattern_max_match_bytes(p);
-            set->max_bytes.push_back(mb);
-            if (mb == 0) set->all_bounded = false;
-            else set->max_keep = (std::max)(set->max_keep, mb - 1);
-        }
-        patterns_ = std::move(set);
+        patterns_ = GrammarCacheAccess::compile_patterns(triggers_.patterns);
     }
+    auto seed = g_ ? GrammarCacheAccess::get_seed(g_, triggers_) : nullptr;
+    arena_ = std::make_shared<Arena>(g_.get(), std::move(seed));
     reset();
 }
 
 int32_t GrammarState::root_set() const {
+    if (!g_ || !arena_) return 0;
+    if (arena_->seed) return arena_->seed->root_set_id;
     std::vector<uint32_t> out;
     Arena& a = *arena_;
     uint32_t sub = g_->rule_start(g_->root());
@@ -516,13 +403,15 @@ int32_t GrammarState::root_set() const {
 }
 
 int32_t GrammarState::word_root_set() const {
+    if (!g_ || !arena_) return 0;
+    if (arena_->seed) return arena_->seed->word_root_set_id;
     const int32_t r = root_set();
     if (r == 0) return 0;
     Arena& a = *arena_;
     if (!a.set_has_token(r)) return r;
     std::vector<uint32_t> text;
-    for (uint32_t s : a.sets[(size_t) r]) {
-        if (s == 0 || !a.is_token(a.nodes[s].elem)) text.push_back(s);
+    for (uint32_t s : a.set_at(r)) {
+        if (s == 0 || !a.is_token(a.node_at(s).elem)) text.push_back(s);
     }
     return text.empty() ? 0 : a.intern_set(std::move(text));
 }
@@ -589,6 +478,7 @@ bool GrammarState::advance(int32_t& set_id, Utf8& u, std::string_view bytes, int
     Arena& a = *arena_;
     if (set_id == 0) return false;
     if (!a.set_has_token(set_id)) return feed(bytes, set_id, u);
+    a.ensure_init();
     std::vector<uint32_t> text, out;
     for (uint32_t s : a.sets[(size_t) set_id]) {
         if (s == 0 || !a.is_token(a.nodes[s].elem)) {
@@ -786,14 +676,14 @@ std::string GrammarState::forced_prefix(size_t max_bytes) const {
     int32_t cur = set_id_;
     while (out.size() < max_bytes) {
         if (cur == 0 || a.set_accepts(cur) || a.set_has_token(cur)) break;
-        const std::vector<uint32_t>& st = a.sets[(size_t) cur];
+        const std::vector<uint32_t>& st = a.set_at(cur);
         if (st.empty()) break;
         uint32_t cp0 = 0;
-        if (!single_forced_cp(g, a.nodes[st[0]].elem, cp0)) break;
+        if (!single_forced_cp(g, a.node_at(st[0]).elem, cp0)) break;
         bool same = true;
         for (size_t i = 1; i < st.size(); ++i) {
             uint32_t cp = 0;
-            if (!single_forced_cp(g, a.nodes[st[i]].elem, cp) || cp != cp0) {
+            if (!single_forced_cp(g, a.node_at(st[i]).elem, cp) || cp != cp0) {
                 same = false;
                 break;
             }
@@ -812,13 +702,13 @@ bool GrammarState::forced_token(int32_t& token_id) const {
     if (!active_ || !g_ || !arena_ || set_id_ == 0 || utf8_.n_remain != 0) return false;
     const Arena& a = *arena_;
     if (a.set_accepts(set_id_) || !a.set_has_token(set_id_)) return false;
-    const std::vector<uint32_t>& st = a.sets[(size_t) set_id_];
+    const std::vector<uint32_t>& st = a.set_at(set_id_);
     if (st.empty()) return false;
     uint32_t tid = 0;
     for (size_t i = 0; i < st.size(); ++i) {
         const uint32_t s = st[i];
         if (s == 0) return false;
-        const Element& e = a.el(a.nodes[s].elem);
+        const Element& e = a.el(a.node_at(s).elem);
         if (e.type != ElemType::Token) return false;
         if (i == 0) tid = e.value;
         else if (e.value != tid) return false;
@@ -832,9 +722,9 @@ std::vector<std::vector<Element>> GrammarState::stack_elements() const {
     std::vector<std::vector<Element>> out;
     if (!g_ || !arena_ || set_id_ == 0) return out;
     const Arena& a = *arena_;
-    for (uint32_t s : a.sets[(size_t) set_id_]) {
+    for (uint32_t s : a.set_at(set_id_)) {
         std::vector<Element> st;
-        for (uint32_t n = s; n != 0; n = a.nodes[n].parent) st.push_back(a.el(a.nodes[n].elem));
+        for (uint32_t n = s; n != 0; n = a.node_at(n).parent) st.push_back(a.el(a.node_at(n).elem));
         std::reverse(st.begin(), st.end());
         out.push_back(std::move(st));
     }

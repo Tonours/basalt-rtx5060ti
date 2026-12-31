@@ -116,6 +116,7 @@ target_include_directories(json PUBLIC include)
 target_link_libraries(json PRIVATE warnings)
 
 add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/grammar_mask.cpp src/program/grammar/grammar_parse.cpp
+            src/program/grammar/grammar_cache.cpp
             src/program/grammar/schema.cpp src/program/grammar/schema_tools.cpp src/program/grammar/schema_tool_params.cpp
             src/program/grammar/schema_free_text.cpp src/program/grammar/json_schema.cpp
             src/program/grammar/schema_convert.cpp src/program/grammar/schema_convert_rules.cpp
@@ -123,7 +124,7 @@ add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/g
             src/program/grammar/schema_convert_visit.cpp
             src/program/grammar/guard.cpp src/program/grammar/json_key_guard.cpp src/program/script_guard.cpp)
 target_include_directories(grammar PUBLIC include)
-target_link_libraries(grammar PUBLIC json platform PRIVATE warnings)
+target_link_libraries(grammar PUBLIC json platform Threads::Threads PRIVATE warnings)
 
 # the C++ byte-level BPE tokenizer the engine runs on request text (CPU only)
 add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp src/program/tokenizer/bpe_merge.cpp

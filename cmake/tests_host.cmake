@@ -658,6 +658,7 @@ add_executable(grammar_tests
   tests/program/grammar_suite_main.cpp
   tests/program/grammar_test.cpp
   tests/program/grammar_lazy_test.cpp
+  tests/program/grammar_cache_test.cpp
   tests/program/grammar_guard_test.cpp
   tests/program/grammar_guard_forms_test.cpp
   tests/program/grammar_guard_drafts_test.cpp
