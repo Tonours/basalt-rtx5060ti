@@ -11,9 +11,10 @@ namespace mkc {
 #define MID_SPLIT -1
 #endif
 constexpr int NJ = MID_N / 256;   // uint4 of bf16 per lane in an alpha/beta row
-// RXT: q/k staging rows held at once (full XT on 2048-wide builds; 4 on 2560-wide builds to stay above Q6_K out tile).
-constexpr int CT = 512, XT = kMidChainMaxT, RXT = MID_N == 2048 ? XT : 4, SMEM_MAX = 101376;
-static_assert(XT == 8 && (RXT == 4 || RXT == 8) && XT <= 2 * RXT, "the recurrence stages one full window or two halves");
+// RXT: q/k staging rows held at once for TM <= 8 (8 on 2048-wide builds; 4 on 2560-wide builds to stay above Q6_K out tile).
+// 2048-wide builds also instantiate TM = 16 with 4-row q/k staging (RecS16).
+constexpr int CT = 512, XT = MID_N == 2048 ? kMidChainMaxT_A3b : kMidChainMaxT, RXT = MID_N == 2048 ? 8 : 4, SMEM_MAX = 101376;
+static_assert((XT == 8 || XT == 16) && (RXT == 4 || RXT == 8), "supported window and staging widths");
 // ---- pair
 // the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23, the int8-row form
 // kNativeI8Row (sb_bytes: a 256-value super-block's bytes; Q8_0 is eight 34-byte blocks, the int8-row form 256 codes)
@@ -107,25 +108,36 @@ __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple
 enum { PB_WD = 0, PB_WU = 1, PB_A = 2, PB_SLOT = 3, PB_REC = 7, PB_OW = 8 };   // bits of the parity register
 #define MW(bar, bit) do { mwait(bar, (PH >> (bit)) & 1u); PH ^= 1u << (bit); } while (0)
 enum { C_H1DN, C_H1UP, C_PAIR, C_REC, C_OUT, C_H2DN, C_H2UP, C_RT, C_END, C_REL, C_PZ, NCTR = 16 };
-struct RecS {
-    float qn[RXT][S], kn[RXT][S];
-    float v_oc[4][XT][32];                 // holds v[t] until end of iter t, then oc[t]
+template <int M, int RM>
+struct RecST {
+    float qn[RM][S], kn[RM][S];
+    float v_oc[4][M][32];                 // holds v[t] until end of iter t, then oc[t]
     union {
         struct {
             float red_kv[2][4][RG][32];    // double-buffered per-rank kv dot partials
             float red_o[2][4][RG][32];     // double-buffered per-rank output dot partials
         } r;
-        float part[2][XT][RG];             // q/k L2 partials (live only before the pre-loop cbar)
+        float part[2][M][RG];             // q/k L2 partials (live only before the pre-loop cbar)
     };
-    float wsum[XT][4];                     // outside union (written asynchronously per rank)
-    float g[XT], b[XT];                    // shared across all 4 ranks
+    float wsum[M][4];                     // outside union (written asynchronously per rank)
+    float g[M], b[M];                     // shared across all 4 ranks
 };
+using RecS = RecST<kMidChainMaxT, RXT>;
+using RecS16 = RecST<16, 4>;
 constexpr int OFF_REC = (OFF_PERM - (int) sizeof(RecS)) & ~127;
+constexpr int OFF_REC16 = (OFF_PERM - (int) sizeof(RecS16)) & ~127;
 static_assert(sizeof(RecS) == (MID_N == 2048 ? 20672 : 16576), "exact RecS byte size, zero padding");
+static_assert(sizeof(RecS16) == 20864, "exact RecS16 byte size, zero padding");
 static_assert(OFF_REC + (int) sizeof(RecS) <= OFF_PERM, "rec below permanent tail");
 static_assert(OFF_REC >= S * S * 4, "rec above 64 KB state tile");
 static_assert(OFF_REC >= 16 * (O_NIN / 256) * 210, "rec above the largest out tile (Q6_K)");
 static_assert(OFF_REC >= 16 * one_row_stride(O_Q8_SMEM_CH * 2 * 272), "rec above the Q8_0 out tile");
+static_assert(MID_N != 2048 || (OFF_REC16 + (int) sizeof(RecS16) <= OFF_PERM &&
+              OFF_REC16 >= S * S * 4 &&
+              OFF_REC16 >= 16 * (O_NIN / 256) * 210 &&
+              OFF_REC16 >= 16 * one_row_stride(O_Q8_SMEM_CH * 2 * 272) &&
+              OFF_REC16 >= 16 * one_row_stride((O_NIN / 256) * 256)),
+              "16-row rec fits above state and every out tile on 2048-wide builds");
 static_assert(make_geo(14, 14, 14, 8).ox <= OFF_PERM && make_geo(8, 8, 8, 8).ox <= OFF_PERM, "8-column red below the tail");
 static_assert(make_geo(kNativeI8Row, kNativeI8Row, kNativeI8Row, 8).ns >= 2, "two padded i8row pair slots below OFF_PRED");
 // the int8-row form's out tile whole in smem below rec (the 2048-wide build; a wider one runs the unfused kernels)
