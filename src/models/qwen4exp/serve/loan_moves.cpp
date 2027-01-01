@@ -28,6 +28,18 @@ void order_loan_return(std::vector<LentEntry>& entries, const std::vector<uint32
     });
 }
 
+void order_regrow_return(std::vector<LentEntry>& entries, const std::vector<float>& usage,
+                         const std::vector<int32_t>& profile) {
+    std::sort(entries.begin(), entries.end(), [&](const LentEntry& a, const LentEntry& b) {
+        const size_t ai = (size_t) a.first, bi = (size_t) b.first;
+        const float au = ai < usage.size() ? usage[ai] : 0.0f, bu = bi < usage.size() ? usage[bi] : 0.0f;
+        if (au != bu) return au > bu;
+        const int32_t ar = ai < profile.size() ? profile[ai] : INT32_MAX;
+        const int32_t br = bi < profile.size() ? profile[bi] : INT32_MAX;
+        return ar != br ? ar < br : a.first < b.first;
+    });
+}
+
 std::optional<std::string> latched_loan_return_error(bool wait, bool multi_slot, const std::string& failed) {
     if (wait && multi_slot && !failed.empty()) return "expert loan return failed: " + failed;
     return std::nullopt;
@@ -37,14 +49,35 @@ void LoanReturnState::begin(std::vector<LentEntry> lent, size_t n_experts) {
     entries = std::move(lent);
     protected_experts.assign(n_experts, 0);
     for (const LentEntry& entry : entries) protected_experts[(size_t) entry.first] = 1;
-    claimed_ = landed = published = 0;
+    slot_origins_.clear();
+    regrow_ = false;
+    cancelled_.store(false, std::memory_order_relaxed);
+    claimed_ = host_published_ = landed = published = 0;
+}
+
+void LoanReturnState::begin_regrow(std::vector<LentEntry> fills, const std::vector<LentEntry>& origins, size_t n_experts) {
+    begin(std::move(fills), n_experts);
+    regrow_ = true;
+    slot_origins_.reserve(origins.size());
+    for (const LentEntry& origin : origins) slot_origins_.emplace_back(origin.second, origin.first);
+    std::sort(slot_origins_.begin(), slot_origins_.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+}
+
+int32_t LoanReturnState::origin_for_slot(int32_t slot, int32_t fallback) const {
+    const auto it = std::lower_bound(slot_origins_.begin(), slot_origins_.end(), slot,
+                                     [](const auto& entry, int32_t s) { return entry.first < s; });
+    return (it != slot_origins_.end() && it->first == slot) ? it->second : fallback;
 }
 
 void LoanReturnState::clear() {
     entries.clear();
     protected_experts.clear();
+    slot_origins_.clear();
     before_.clear();
-    claimed_ = landed = published = 0;
+    regrow_ = false;
+    cancelled_.store(false, std::memory_order_relaxed);
+    claimed_ = host_published_ = landed = published = 0;
 }
 
 void LoanReturnState::end_window(const std::vector<float>& usage) {

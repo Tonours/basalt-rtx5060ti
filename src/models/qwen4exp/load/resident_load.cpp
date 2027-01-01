@@ -184,8 +184,9 @@ int resident_load(Context& context) {
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page
             // cache that the refill passes through once, so two chunks' worth are funded; the read-time cap
             // (kMaxAutoChunk) bounds the chunk, so the ceiling stops there too.
-            const int64_t allow = std::max<int64_t>(0, src.resident_lent_slots() - kv_tail_slots) +
-                                  (int64_t) (2 * basalt::platform::kPromptFileReadBytes / std::max<uint64_t>(1, basalt::kernels::cpu::expert_layout().max_blob));
+            const int64_t allow =
+                funded_prompt_lend_slots(xcache.slots(), src.resident_lent_slots(), src.quota_reserved_slots(), kv_tail_slots) +
+                (int64_t) (2 * basalt::platform::kPromptFileReadBytes / std::max<uint64_t>(1, basalt::kernels::cpu::expert_layout().max_blob));
             const auto funded = [&](int64_t t) { return serve_loans::lend_slots(xcache, g, ss, t) <= allow; };
             const int64_t cap = std::min<int64_t>(auto_ceiling, kMaxAutoChunk);
             int64_t chunk_cap = engine_local::biggest_chunk(cap, funded);

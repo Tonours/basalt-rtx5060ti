@@ -7,6 +7,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -32,6 +33,8 @@ inline constexpr size_t kLoanReturnBatch = 64;
 size_t loan_return_batch_end(size_t first, size_t count);
 void order_loan_return(std::vector<LentEntry>& entries, const std::vector<uint32_t>& hist,
                        const std::vector<int32_t>& profile);
+void order_regrow_return(std::vector<LentEntry>& entries, const std::vector<float>& usage,
+                         const std::vector<int32_t>& profile);
 /// Apply only the prefix that has landed since the caller's last successful publication.
 void publish_loan_return(const std::vector<LentEntry>& entries, size_t published, size_t landed,
                          std::vector<int32_t>& residency);
@@ -44,8 +47,12 @@ struct LoanReturnState {
     size_t landed = 0, published = 0;
 
     bool active() const { return !entries.empty(); }
+    bool is_regrow() const { return regrow_; }
     bool reserves(size_t expert) const { return !protected_experts.empty() && protected_experts[expert]; }
     void begin(std::vector<LentEntry> lent, size_t n_experts);
+    void begin_regrow(std::vector<LentEntry> fills, const std::vector<LentEntry>& origins, size_t n_experts);
+    void request_cancel() { cancelled_.store(true, std::memory_order_release); }
+    bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
     void clear();
     void begin_window(const std::vector<float>& usage) { before_ = usage; }
     void end_window(const std::vector<float>& usage);
@@ -57,6 +64,7 @@ struct LoanReturnState {
         size_t first, last;
         {
             std::lock_guard lock(order_mu_);
+            if (cancelled_.load(std::memory_order_acquire) || claimed_ >= entries.size()) return false;
             first = claimed_;
             claimed_ = last = loan_return_batch_end(first, entries.size());
         }
@@ -67,21 +75,28 @@ struct LoanReturnState {
         return true;
     }
 
-    // Events owns the fences. It joins before reuse on errors and reports only the completed prefix.
-    template <class Events, class Upload>
-    std::optional<size_t> finish(bool wait, Events& events, std::vector<int32_t>& residency, Upload upload) {
+    // Events owns the fences. It joins before reuse on errors or cancellation and reports only the completed prefix.
+    template <class Events, class Upload, class OnPublished>
+    std::optional<size_t> finish(bool wait, Events& events, std::vector<int32_t>& residency, Upload upload,
+                                 OnPublished on_published, std::vector<LentEntry>* unlanded_origins) {
         if (!active()) return std::nullopt;
+        const bool stop = cancelled();
         auto advance = [&](bool join) {
-            if (join || events.failed()) events.join();
-            while (landed < entries.size()) {
+            if (join || stop || events.failed()) events.join();
+            const size_t limit = stop ? claimed_ : entries.size();
+            while (landed < limit) {
                 const LoanEvent status = events.query(landed / kLoanReturnBatch);
                 if (status == LoanEvent::Failed) events.join();
                 if (status != LoanEvent::Landed) break;
-                landed = loan_return_batch_end(landed, entries.size());
+                landed = std::min(limit, loan_return_batch_end(landed, entries.size()));
             }
         };
         auto publish = [&] {
-            publish_loan_return(entries, published, landed, residency);
+            if (host_published_ < landed) {
+                publish_loan_return(entries, host_published_, landed, residency);
+                on_published(entries, host_published_, landed);
+                host_published_ = landed;
+            }
             if (!upload()) return false;
             published = landed;
             return true;
@@ -92,15 +107,34 @@ struct LoanReturnState {
             if (!events.failed()) advance(true);
             (void) publish();
         }
-        if (landed != entries.size() && !events.failed()) return std::nullopt;
+        if (landed != entries.size() && !events.failed() && !stop) return std::nullopt;
+        if (regrow_ && unlanded_origins != nullptr && landed < entries.size()) {
+            unlanded_origins->reserve(unlanded_origins->size() + (entries.size() - landed));
+            for (size_t i = landed; i < entries.size(); ++i) {
+                const auto& [pick, slot] = entries[i];
+                unlanded_origins->emplace_back(origin_for_slot(slot, pick), slot);
+            }
+        }
         const size_t restored = landed;
         clear();
         return restored;
     }
 
+    template <class Events, class Upload>
+    std::optional<size_t> finish(bool wait, Events& events, std::vector<int32_t>& residency, Upload upload) {
+        return finish(wait, events, residency, upload,
+                      [](const std::vector<LentEntry>&, size_t, size_t) {}, nullptr);
+    }
+
 private:
+    int32_t origin_for_slot(int32_t slot, int32_t fallback) const;
+
     std::mutex order_mu_;
     size_t claimed_ = 0;
+    size_t host_published_ = 0;
+    bool regrow_ = false;
+    std::atomic<bool> cancelled_{false};
+    std::vector<std::pair<int32_t, int32_t>> slot_origins_;   // sorted (slot, original_evicted_expert)
     std::vector<float> before_;
 };
 

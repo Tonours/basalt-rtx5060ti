@@ -170,9 +170,9 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     } else if (solo_bound_ != &ss && solo_bound_ != &rview(b)) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
-    const bool wait_loan =
-        (o.batch > 1 && (slots_running_ > 1 || !reading_claims.empty() || !loan_return_.failed.empty())) ||
-        !ver.loan_cpu_misses();
+    const bool wait_loan = !loan_return_.state.is_regrow() &&
+        ((o.batch > 1 && (slots_running_ > 1 || !reading_claims.empty() || !loan_return_.failed.empty())) ||
+         !ver.loan_cpu_misses());
     if (!finish_loan_return(wait_loan, e)) return {Status::Error, e};
     basalt::kernels::SamplerParams sp = slot.sampling(r);
     solo_sp_ = sp;
@@ -280,7 +280,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     // entries (kPromoteMargin), and a saved routing profile also counts every row.
     if (r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty())
         drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
-    const bool prioritize = loan_return_.state.active() && shape_index() == kA3bShape;
+    const bool prioritize = loan_return_.state.active() && (loan_return_.state.is_regrow() || shape_index() == kA3bShape);
     if (prioritize) loan_return_.state.begin_window(drive.d.usage);
     const bool ran = ver.run(nt + (fork != 0), fork ? fork_tokens : r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e, fork);
     solo_repair_ = 0;

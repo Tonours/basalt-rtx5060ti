@@ -8,6 +8,7 @@
 #include "basalt/program/image_loan.hpp"
 #include "admission.hpp"
 #include "prompt_read.hpp"
+#include "regrow_refill.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 #include "tp_prompt_coord.hpp"
@@ -138,6 +139,46 @@ bool PromptRead::refill(std::string& e) {
     return true;
 }
 
+bool Engine::launch_loan_worker(std::vector<serve_loans::LentEntry> entries,
+                                const std::vector<serve_loans::LentEntry>* origins,
+                                std::vector<const uint8_t*> blobs) {
+    LoanReturn& job = loan_return_;
+    const basalt::core::OnDevice on(0);
+    if (job.stream == nullptr) {
+        if (cudaStreamCreateWithFlags(&job.stream, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    const size_t batches = (entries.size() + kLoanReturnBatch - 1) / kLoanReturnBatch;
+    job.events.reserve(batches);
+    while (job.events.size() < batches) {
+        cudaEvent_t event = nullptr;
+        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        job.events.push_back(event);
+    }
+    if (origins != nullptr) job.state.begin_regrow(std::move(entries), *origins, host_res.size());
+    else job.state.begin(std::move(entries), host_res.size());
+    job.recorded.store(0, std::memory_order_relaxed);
+    job.done.store(false, std::memory_order_relaxed);
+    job.windows = 0;
+    job.tail = nullptr;
+    job.copy_error.clear();
+    try {
+        job.worker = std::thread([this, blobs = std::move(blobs)] {
+            copy_loan_batches(blobs);
+            loan_return_.done.store(true, std::memory_order_release);
+        });
+    } catch (const std::system_error&) {
+        job.state.clear();
+        return false;
+    }
+    return true;
+}
+
 bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     // Only the doorbell path is known to send a temporarily missing expert to the CPU. A multi-slot server
     // takes the async return too, but every window then waits for the return's full publication before it
@@ -162,37 +203,7 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
             return false;   // pageable or file-backed copies keep the synchronous path
         blobs[(size_t) expert] = blob;
     }
-
-    const basalt::core::OnDevice on(0);
-    if (job.stream == nullptr) {
-        if (cudaStreamCreateWithFlags(&job.stream, cudaStreamNonBlocking) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-    }
-    const size_t batches = (entries.size() + kLoanReturnBatch - 1) / kLoanReturnBatch;
-    job.events.reserve(batches);
-    while (job.events.size() < batches) {
-        cudaEvent_t event = nullptr;
-        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        job.events.push_back(event);
-    }
-    job.state.begin(std::move(entries), host_res.size());
-    job.recorded.store(0, std::memory_order_relaxed);
-    job.done.store(false, std::memory_order_relaxed);
-    job.windows = 0;
-    try {
-        job.worker = std::thread([this, blobs = std::move(blobs)] {
-            copy_loan_batches(blobs);
-            loan_return_.done.store(true, std::memory_order_release);
-        });
-    } catch (const std::system_error&) {
-        job.state.clear();
-        return false;
-    }
+    if (!launch_loan_worker(std::move(entries), nullptr, std::move(blobs))) return false;
     p.lent.clear();
     p.lent_chunk = 0;
     basalt::log::info("basalt batch", "async loan return: %zu slots, batch %zu", job.state.entries.size(), kLoanReturnBatch);
@@ -252,11 +263,14 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
     }
 }
 
-bool Engine::finish_loan_return(bool wait, std::string& e) {
+bool Engine::finish_loan_return(bool wait, std::string& e, bool cancel_regrow) {
     LoanReturn& job = loan_return_;
-    if (auto latched = latched_loan_return_error(wait, o.batch > 1, job.failed)) {
-        e = *latched;
-        return false;
+    const bool was_regrow = job.state.is_regrow();
+    if (!was_regrow) {
+        if (auto latched = latched_loan_return_error(wait, o.batch > 1, job.failed)) {
+            e = *latched;
+            return false;
+        }
     }
     if (!job.state.active() && !job.residency_pending) return true;
     const basalt::core::OnDevice on(0);
@@ -275,14 +289,41 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
     if (!job.state.active()) {
         if (upload()) return true;
     } else {
+        if (was_regrow && wait && cancel_regrow) job.state.request_cancel();
         LoanEvents events(job);
         const size_t total = job.state.entries.size();
-        if (const auto restored = job.state.finish(wait, events, host_res, upload)) {
+        const bool was_cancelled = job.state.cancelled();
+        std::vector<serve_loans::LentEntry> unlanded;
+        auto on_published = [&](const std::vector<serve_loans::LentEntry>& entries, size_t pub, size_t land) {
+            if (!was_regrow) return;
+            for (size_t i = pub; i < land; ++i)
+                xcache.restore(entries[i].first / g.n_expert, entries[i].first % g.n_expert, entries[i].second);
+        };
+        if (const auto restored = job.state.finish(wait, events, host_res, upload, on_published,
+                                                   was_regrow ? &unlanded : nullptr)) {
             const std::string& copy_error = job.copy_error.empty() ? events.error : job.copy_error;
             copy_failed = !copy_error.empty();
             copy_error_text = copy_error;
-            if (copy_failed) job.failed = copy_error;
-            if (!copy_error.empty() || upload_error != cudaSuccess) {
+            if (copy_failed && !was_regrow) job.failed = copy_error;
+            if (was_regrow) {
+                if (!unlanded.empty()) vram_evicted.insert(vram_evicted.end(), unlanded.begin(), unlanded.end());
+                relend();
+                regrow_short_ = stages.empty() && xcache.segmented() &&
+                                regrow_needed(xcache.mapped_bytes(), xcache.full_mapped_bytes(), vram_evicted, xcache.slots());
+                if (regrow_short_ && regrow_wait_ <= 0) regrow_wait_ = kRegrowRetryRounds;
+                if (was_cancelled && !unlanded.empty()) regrow_due_ = true;
+                if (!copy_error.empty() || upload_error != cudaSuccess) {
+                    basalt::log::warn("basalt serve", "elastic KV: async cache regrow: %zu/%zu slots landed; copies: %s; residency: %s",
+                                      *restored, total, copy_error.empty() ? "ok" : copy_error.c_str(),
+                                      upload_error == cudaSuccess ? "ok" : cudaGetErrorString(upload_error));
+                } else if (was_cancelled && *restored < total) {
+                    basalt::log::info("basalt serve", "elastic KV: async cache regrow paused at %zu/%zu slots after %zu windows",
+                                      *restored, total, job.windows);
+                } else {
+                    basalt::log::info("basalt serve", "elastic KV: async cache regrow restored %zu slots across %zu windows",
+                                      *restored, job.windows);
+                }
+            } else if (!copy_error.empty() || upload_error != cudaSuccess) {
                 basalt::log::warn("basalt batch", "async loan return: %zu/%zu slots landed; copies: %s; residency: %s",
                                   *restored, total, copy_error.empty() ? "ok" : copy_error.c_str(),
                                   upload_error == cudaSuccess ? "ok" : cudaGetErrorString(upload_error));
@@ -296,9 +337,9 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
             job.copy_error.clear();
         }
     }
-    // A multi-slot window was promised the whole publication; a failed copy leaves experts missing, so the
-    // turn fails instead of routing around them (the single-slot partial path still warns and continues).
-    if (copy_failed) {
+    // A multi-slot window was promised the whole prompt-loan publication; a failed copy leaves experts missing, so the
+    // turn fails instead of routing around them (regrow returns unlanded slots to vram_evicted for a later retry).
+    if (copy_failed && !was_regrow) {
         if (auto latched = latched_loan_return_error(wait, o.batch > 1, copy_error_text)) {
             e = *latched;
             return false;
@@ -381,7 +422,7 @@ uint64_t Engine::slot_preempt_room_wanted(int b, int64_t positions, int64_t prom
         }
         if (gain == 0) continue;
         const basalt::core::OnDevice on(sd.dev);
-        const int64_t room = read_kv_vram_room(k, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
+        const int64_t room = read_kv_vram_room(k, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom(k));
         const int64_t mapped = sd.cache->mapped_bytes();
         const int64_t full_b = sd.cache->full_bytes();
         const auto project_slots = [&](int64_t delta) -> int64_t {

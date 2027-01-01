@@ -152,6 +152,111 @@ int main() {
     check(graph_room_needs_pipe_give_back(1023, 1024, true), "cache shrink below floor triggers last-resort chain B give-back");
     check(!graph_room_needs_pipe_give_back(0, 1024, false), "chain B itself never calls pipe_give_back");
 
+    // Post-capture batch-graph headroom: deducts already-captured graph bytes, caps by remaining uncaptured buckets,
+    // and drops to zero once every bucketed row count is captured or non-batch windows run.
+    check(pool_remaining_graph_headroom(true, true, 0, -1) == kGraphHeadroom,
+          "before verifier init, full batch-graph headroom is reserved");
+    check(pool_remaining_graph_headroom(true, true, 0, 10) == kGraphHeadroom,
+          "zero captured graphs with ample uncaptured buckets keeps full headroom");
+    check(pool_remaining_graph_headroom(true, true, 36 * kMiB, 10) == kGraphHeadroom - 36 * kMiB,
+          "captured batch-graph bytes deduct from remaining headroom");
+    check(pool_remaining_graph_headroom(true, true, 24 * kMiB, 2) == 2 * kGraphHeadroomPerBucket,
+          "few remaining uncaptured buckets cap remaining headroom");
+    check(pool_remaining_graph_headroom(true, true, 24 * kMiB, 0) == 0 &&
+              pool_remaining_graph_headroom(true, true, kGraphHeadroom, 6) == 0 &&
+              pool_remaining_graph_headroom(true, true, kGraphHeadroom + 24 * kMiB, 6) == 0 &&
+              pool_remaining_graph_headroom(false, true, 0, 6) == 0 &&
+              pool_remaining_graph_headroom(true, false, 0, 6) == 0,
+          "remaining batch-graph headroom is zero once all buckets are captured or batch kernels are off");
+
+    // Regrow reserve symmetry: a shrink -> full KV trim -> regrow cycle restores 100% of steady-state expert slots
+    // (including when initial fill settled within the 64 MiB startup tolerance or on paged drivers), while keeping
+    // the paged-driver jitter cushion during active KV expansion and never undercutting the allocator floor or
+    // configured reserve when new runtime allocations consume VRAM.
+    {
+        constexpr int64_t kSlotBytes = 1769472;   // 1.6875 MiB per expert slot
+        constexpr int64_t kFullSlots = 5184;
+        constexpr int64_t kFloorSlots = 784;
+        constexpr int64_t kReserve = 384 * kMiB;
+        constexpr int64_t kAllocFloor = 128 * kMiB;
+        const int64_t full_bytes = kFullSlots * kSlotBytes;
+        const int64_t full_mapped = (full_bytes + kG - 1) / kG * kG;
+        const int tail_granules = 2400;   // 4800 MiB of 2 MiB tail granules
+        const int64_t head_bytes = full_mapped - tail_granules * kG;
+
+        auto make_segmented = [&]() {
+            FakeCache c(0, 0, 0);
+            c.off.clear();
+            c.size.clear();
+            int64_t at = 0;
+            while (at < head_bytes) {
+                const int64_t seg = std::min<int64_t>(1024 * kMiB, head_bytes - at);
+                c.off.push_back(at);
+                c.size.push_back(seg);
+                at += seg;
+            }
+            for (int i = 0; i < tail_granules; ++i) {
+                c.off.push_back(at);
+                c.size.push_back(kG);
+                at += kG;
+            }
+            c.mapped_segs = (int64_t) c.off.size();
+            return c;
+        };
+        auto slots_in = [&](int64_t mapped_b) {
+            return std::min<int64_t>(kFullSlots, mapped_b / kSlotBytes);
+        };
+        auto grow_by = [](FakeCache& c, int64_t target_bytes) {
+            while (c.mapped_segs < (int64_t) c.off.size() &&
+                   c.off[(size_t) c.mapped_segs] + c.size[(size_t) c.mapped_segs] <= target_bytes) {
+                ++c.mapped_segs;
+            }
+        };
+
+        for (const bool paged : {false, true}) {
+            for (const int64_t startup_free : {kReserve + 20 * kMiB, kReserve - 24 * kMiB}) {
+                FakeCache c = make_segmented();
+                check(c.mapped() == full_mapped && slots_in(c.mapped()) == kFullSlots,
+                      "initial cache maps full steady-state slots");
+                const int64_t steady = regrow_steady_reserve(kReserve, startup_free, kAllocFloor);
+                check(steady >= kAllocFloor && steady <= kReserve,
+                      "steady reserve stays within [allocator_floor, configured_reserve]");
+
+                // Shrink down toward floor for long-context KV, then trim all KV back to idle.
+                const int64_t keep_cut = (kFloorSlots * kSlotBytes + kG - 1) / kG * kG;
+                const int64_t freed_vram = c.shrink(keep_cut);
+                check(freed_vram > 0 && slots_in(c.mapped()) < kFullSlots, "elastic KV shrink unmaps tail segments");
+
+                // While KV is still expanded on a paged driver, the 64 MiB jitter cushion remains active.
+                check(regrow_target_reserve(steady, paged, true) == steady + (paged ? kPagedRegrowCushion : 0),
+                      "paged-driver cushion applies only while KV remains expanded");
+
+                // Full KV trim back to idle: free VRAM returns to startup_free + freed_vram.
+                const int64_t free_after_trim = startup_free + freed_vram;
+                const int64_t target_res = regrow_target_reserve(steady, paged, false);
+                const int64_t room = free_after_trim - target_res;
+                grow_by(c, c.mapped() + std::max<int64_t>(0, room));
+                check(c.mapped() == full_mapped && slots_in(c.mapped()) == kFullSlots,
+                      "shrink -> full KV trim -> regrow restores 100% of steady-state expert slots");
+            }
+        }
+
+        // Guardrails: never drop below allocator_floor, and stop short when new permanent runtime allocations
+        // leave less free VRAM than the steady reserve.
+        check(regrow_steady_reserve(160 * kMiB, 80 * kMiB, 128 * kMiB) == 128 * kMiB,
+              "steady reserve never drops below allocator floor");
+        FakeCache c = make_segmented();
+        const int64_t steady = regrow_steady_reserve(kReserve, kReserve, kAllocFloor);
+        const int64_t freed_vram = c.shrink(full_mapped - 400 * kMiB);
+        const int64_t runtime_graphs = 48 * kMiB;   // newly captured graphs kept in VRAM after KV trims
+        const int64_t free_after_trim = kReserve + freed_vram - runtime_graphs;
+        const int64_t room = free_after_trim - regrow_target_reserve(steady, false, false);
+        grow_by(c, c.mapped() + std::max<int64_t>(0, room));
+        const int64_t free_after_regrow = free_after_trim - (c.mapped() - (full_mapped - freed_vram));
+        check(c.mapped() < full_mapped && free_after_regrow >= kReserve,
+              "regrow never undercuts configured reserve after new permanent graph allocations");
+    }
+
     if (fails == 0) std::printf("pool_floor_room_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

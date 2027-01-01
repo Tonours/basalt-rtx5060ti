@@ -96,6 +96,8 @@
 #include "basalt/log.hpp"
 
 namespace basalt::models::qwen4exp::serve {
+
+struct RegrowSelection;
 namespace serve_loans = basalt::models::qwen4exp::serve;
 using engine_local::Drive;
 using engine_local::GpuStage;
@@ -225,9 +227,13 @@ private:
     struct LoanEvents;
     bool loan_return_ready_ = false;
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
+    bool launch_loan_worker(std::vector<serve_loans::LentEntry> entries,
+                            const std::vector<serve_loans::LentEntry>* origins,
+                            std::vector<const uint8_t*> blobs);
     bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
+    bool begin_regrow_return(RegrowSelection& sel);
     void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
-    bool finish_loan_return(bool wait, std::string& e);
+    bool finish_loan_return(bool wait, std::string& e, bool cancel_regrow = false);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
@@ -683,7 +689,12 @@ private:
     uint64_t row_hash(int c, int t);
     void enc_command(const std::string& cmd);
     // ---- the solo path: a start without slots runs the verifier's solo windows (solo.cpp)
-    int64_t pool_headroom() const { return (int64_t) pool_graph_headroom(!bslot_ss.empty(), !turns); }   ///< device memory a pool keeps free for window graphs
+    int64_t pool_headroom(int side = 0) const;   ///< remaining uncaptured batch-graph memory a pool keeps free on `side`
+    void init_steady_vram_reserve();
+    bool side_kv_expanded(const KvSide& sd) const;
+    int64_t regrow_reserve_side(const KvSide& sd) const;
+    int64_t steady_vram_shortfall_ = 0;
+    std::vector<int64_t> stage_steady_vram_shortfall_{};
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     std::vector<int> slot_adapter;   ///< each slot's adapter (an index into the bank); empty without adapters

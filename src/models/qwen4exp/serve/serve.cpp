@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
+#include "basalt/core/diag.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -9,7 +10,10 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/session_engine.hpp"
+#include "admission.hpp"
 #include "graph_policy.hpp"
+#include "pool_floor_room.hpp"
+#include "regrow_refill.hpp"
 #include "session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -309,6 +313,139 @@ void Engine::init_repro_stage_budgets() {
     }
 }
 
+int64_t Engine::pool_headroom(int side) const {
+    if (bslot_ss.empty() || turns) return 0;
+    const basalt::core::Verifier& v =
+        (side > 0 && (size_t) side <= stages.size()) ? stages[(size_t) side - 1]->ver : ver;
+    const basalt::core::Verifier* vb = pipe_batch_on
+        ? &((side > 0 && (size_t) side <= stages.size()) ? stages[(size_t) side - 1]->ver_b : ver_b)
+        : nullptr;
+    if (side <= 0 && batch_graphs_warm && vb == nullptr) return 0;
+    const uint64_t captured = v.batch_graph_charge() + (vb != nullptr ? vb->batch_graph_charge() : 0);
+    auto missing_on = [](const basalt::core::Verifier& x) {
+        int m = 0;
+        for (int R = 1; R <= x.max_t(); ++R)
+            if (R == x.batch_graph_rows(R) && !x.batch_rows_held(R)) ++m;
+        return m;
+    };
+    int uncaptured = v.max_t() >= 1 ? missing_on(v) : -1;
+    if (uncaptured >= 0 && vb != nullptr) uncaptured += vb->max_t() >= 1 ? missing_on(*vb) : 0;
+    return (int64_t) pool_remaining_graph_headroom(true, true, captured, uncaptured);
+}
+
+bool Engine::side_all_resident(const KvSide& sd) {
+    basalt::core::Verifier& v = sd.idx == 0 ? ver : stages[(size_t) (sd.idx - 1)]->ver;
+    return v.zero_doorbell() && sd.cache->segmented() && sd.cache->slots() >= (sd.le - sd.lb) * g.n_expert;
+}
+
+bool Engine::pipe_experts_home() {
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        if (!experts_home(host_res, sd.lb * g.n_expert, sd.le * g.n_expert)) return false;
+    }
+    return true;
+}
+
+int Engine::peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self) {
+    int others = 0;
+    for (int b = 0; b < o.batch; ++b) {
+        const basalt::core::SessionState& u = stage_state((size_t) sd.idx, b);
+        if (&u != &self && basalt::core::session_kv_cells(u) > 0) ++others;
+    }
+    return others;
+}
+
+int Engine::resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self) {
+    if (o.batch <= 1 || !side_all_resident(sd)) return 0;
+    return peers_with_cells(sd, self);
+}
+
+int Engine::resident_peers(const basalt::core::SessionState& self) { return resident_peers_side(kv_side(0), self); }
+
+bool Engine::begin_regrow_return(RegrowSelection& sel) {
+    LoanReturn& job = loan_return_;
+    if (!loan_return_ready_ || o.reproducible || o.no_pool || o.diag_fixed_experts ||
+        basalt::core::diagnostics().zero_doorbell || turns || !stages.empty() || peer.valid() ||
+        !xpeers.empty() || tp.active || d_res == nullptr || srcp != &src || sel.fills.empty() ||
+        job.state.active() || job.residency_pending)
+        return false;
+
+    std::vector<serve_loans::LentEntry> pinned_fills, pinned_origins, deferred;
+    pinned_fills.reserve(sel.fills.size());
+    pinned_origins.reserve(sel.origins.size());
+    std::vector<const uint8_t*> blobs(host_res.size());
+    for (size_t idx = 0; idx < sel.fills.size(); ++idx) {
+        const auto [expert, slot] = sel.fills[idx];
+        const auto origin = idx < sel.origins.size() ? sel.origins[idx] : sel.fills[idx];
+        const int64_t layer = expert / g.n_expert, id = expert % g.n_expert;
+        const uint8_t* blob = src.resident_blob(layer, id);
+        if (blob == nullptr || !src.pinned(layer, id) || xcache.device_slot(slot) == nullptr ||
+            host_res[(size_t) expert] != basalt::core::kNotResident) {
+            deferred.push_back(origin);
+            continue;
+        }
+        blobs[(size_t) expert] = blob;
+        pinned_fills.emplace_back(expert, slot);
+        pinned_origins.push_back(origin);
+    }
+    if (pinned_fills.empty()) return false;
+    order_regrow_return(pinned_fills, drive.d.usage, prof_rank);
+    if (!launch_loan_worker(std::move(pinned_fills), &pinned_origins, std::move(blobs))) return false;
+    sel.kept.insert(sel.kept.end(), deferred.begin(), deferred.end());
+    basalt::log::info("basalt serve", "elastic KV: async cache regrow: %zu slots, batch %zu",
+                      job.state.entries.size(), kLoanReturnBatch);
+    return true;
+}
+
+bool Engine::side_kv_expanded(const KvSide& sd) const {
+    if (kv_floor <= 0) return false;
+    const basalt::core::SessionState& solo_s = sd.idx == 0 ? ss : stages[(size_t) (sd.idx - 1)]->ss;
+    if (basalt::core::session_kv_cells(solo_s) > kv_floor) return true;
+    const size_t sk = (size_t) sd.idx;
+    for (size_t b = 0; sk < bslot_ss.size() && b < bslot_ss[sk].size(); ++b) {
+        const basalt::core::SessionState* slot = bslot_ss[sk][b].get();
+        if (slot != &solo_s && basalt::core::session_kv_cells(*slot) > 0) return true;
+    }
+    return false;
+}
+
+int64_t Engine::regrow_reserve_side(const KvSide& sd) const {
+    const int64_t configured = (int64_t) o.vram_reserve_mib << 20;
+    const int64_t shortfall = sd.idx <= 0
+        ? steady_vram_shortfall_
+        : ((size_t) sd.idx <= stage_steady_vram_shortfall_.size() ? stage_steady_vram_shortfall_[(size_t) sd.idx - 1] : 0);
+    const int64_t allocator_floor = (int64_t) basalt::program::serve::vram_floor_mib() << 20;
+    const int64_t steady = regrow_steady_reserve(configured, configured - shortfall, allocator_floor);
+    return regrow_target_reserve(steady, basalt::platform::gpu_memory_pages(), side_kv_expanded(sd));
+}
+
+void Engine::init_steady_vram_reserve() {
+    if (kv_floor <= 0) return;
+    const int64_t configured = (int64_t) o.vram_reserve_mib << 20;
+    auto sample_shortfall = [&](int dev) -> int64_t {
+        const basalt::core::OnDevice on(dev);
+        const size_t base_res = o.vram_reserve_mib > 0 ? ((size_t) o.vram_reserve_mib << 20) : 0;
+        size_t avail_b = 0, free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info_after_reserve(base_res, &avail_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        if (avail_b > 0) free_b = avail_b + base_res;
+        else if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        return std::clamp<int64_t>(configured - (int64_t) free_b, 0, kInitialSettleTolerance);
+    };
+    if (xcache.segmented() && xcache.mapped_bytes() >= xcache.full_mapped_bytes())
+        steady_vram_shortfall_ = sample_shortfall(0);
+    stage_steady_vram_shortfall_.assign(stages.size(), 0);
+    for (size_t k = 0; k < stages.size(); ++k) {
+        if (stages[k]->cache.segmented() && stages[k]->cache.mapped_bytes() >= stages[k]->cache.full_mapped_bytes())
+            stage_steady_vram_shortfall_[k] = sample_shortfall(stages[k]->dev);
+    }
+}
+
 void Engine::init_repro_kv_budget() {
     init_repro_stage_budgets();
     if (!o.reproducible || kv_floor <= 0 || !xcache.segmented()) return;
@@ -331,6 +468,7 @@ basalt::model::Result Session::prepare() {
     // with nothing left to allocate. A KV floor (--kv-pool full|N) is held first: it is part of what both then count.
     if (b_ == 0) {
         if (std::string e; !e_.hold_pool_floor(e)) return {basalt::model::Status::Error, e};
+        e_.init_steady_vram_reserve();
         e_.init_repro_kv_budget();
         e_.state_kv_ceiling();
         e_.size_vision();

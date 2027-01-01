@@ -155,7 +155,7 @@ int64_t Engine::kv_spare_bytes(const KvSide& sd, int64_t floor_slots) {
     const basalt::core::OnDevice on(sd.dev);
     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
     // the tail pays for any cell
-    int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
+    int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom(sd.idx));
     if (sd.cache->segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const int64_t floor = floor_slots >= 0 ? floor_slots : cache_floor_slots_side(sd);
@@ -293,7 +293,8 @@ bool Engine::pipe_land(std::string& e) {
 bool Engine::kv_drain(std::string& e) {
     const basalt::core::OnDevice on0(home_dev());   // (the callers may be on a stage's device: this drain is CUDA0's)
     // the last window's batch commit lands before the cells move (its later stages launch at the settle)
-    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !finish_loan_return(true, e))
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) ||
+        !finish_loan_return(true, e, /*cancel_regrow=*/true))
         return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
@@ -378,9 +379,8 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - kv_mapped_at).count() < 15.0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
     const int64_t room = xc.mapped_bytes() >= xc.full_mapped_bytes() ? 0 :
-        read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
+        read_kv_vram_room(sd.idx, regrow_reserve_side(sd));
     if (room <= 0 && !owed) return true;
     if (!pipe_land(e)) return false;
     const int64_t before = xc.slots();
@@ -391,6 +391,15 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
             basalt::log::warn("basalt serve", "reproducible elastic KV: expert-cache regrow limited by driver: %s", gerr.c_str());
     }
     const int64_t live = xc.slots();
+    // Exclude incoming adaptive-swap arrivals so regrow never picks an expert already moving into another slot.
+    std::vector<uint8_t> swap_incoming(host_res.size(), 0);
+    for (const auto& [in, _] : pending)
+        if (in >= 0 && (size_t) in < swap_incoming.size()) swap_incoming[(size_t) in] = 1;
+    if (xq_stage != 0)
+        for (const XSwap& x : xq) {
+            const int64_t idx = (int64_t) x.layer * g.n_expert + x.in;
+            if (idx >= 0 && (size_t) idx < swap_incoming.size()) swap_incoming[(size_t) idx] = 1;
+        }
     // an expert a peer also holds is as good a refill as any: the main card beats a peer's hop, and the peer's copy
     // becomes the first thing its adaptive rounds replace
     const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -405,16 +414,18 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
         return peer.valid() && peer.has(j / g.n_expert, j % g.n_expert) ? u * kPeerHeldWeight : u;
     };
+    auto free_to_pick = [&](int64_t j, const std::vector<char>& queued) {
+        return host_res[(size_t) j] < 0 && !queued[(size_t) j] && !swap_incoming[(size_t) j];
+    };
     auto choose = [&](int32_t i, int32_t slot, const std::vector<char>& queued) -> int64_t {
-        // no GPU holds it, no refill of this pass takes it already, and RAM has it
+        // no GPU holds it, no refill or swap takes it already, and RAM has it
         auto usable = [&](int64_t j) {
             const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-            return host_res[(size_t) j] < 0 && !queued[(size_t) j] && (!src.complement_ready() || src.has_resident(l, ex));
+            return free_to_pick(j, queued) && (!src.complement_ready() || src.has_resident(l, ex));
         };
         const int64_t layer = i / g.n_expert;
         // A slot's own evicted expert may refill its slot from RAM or the mapped pack (matching memory.cpp).
-        const bool self_ok = host_res[(size_t) i] < 0 && !queued[(size_t) i];
-        if (self_ok && fits_slot(slot, layer, i % g.n_expert)) return i;
+        if (free_to_pick(i, queued) && fits_slot(slot, layer, i % g.n_expert)) return i;
         // Below the victim quota's floor, only the slot's own expert may refill it: a backed
         // substitute would spend the reserve, and the reserved (unbacked) occupants cannot regrow.
         if (slot < src.quota_floor_slots()) return kRefillKeep;
@@ -430,22 +441,36 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
             // No RAM-backed substitute exists in this layer (e.g. every expert started in VRAM): refill from the pack.
             for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                 const int64_t j = layer * g.n_expert + ex;
-                if (host_res[(size_t) j] >= 0 || queued[(size_t) j] || !fits_slot(slot, layer, ex)) continue;
+                if (!free_to_pick(j, queued) || !fits_slot(slot, layer, ex)) continue;
                 const float u = gain(j);
                 if (u > best) { best = u; pick = j; }
             }
         }
         return pick;
     };
-    auto queue = [&](const RegrowFills& fills, std::string& ferr) { return xc.refill_queued(*srcp, fills, ferr); };
-    auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr, /*drain_on_failure=*/true); };
-    RegrowFills refilled;
-    // a failure publishes nothing: host_res and the eviction list stay as they were, and the next regrow (the cache is
-    // grown by then, `owed` above) refills the same slots
-    if (!regrow_refill(*sd.evicted, host_res, live, choose, queue, sync, refilled, e)) return false;
-    if (live == before && refilled.empty()) return true;   // nothing mapped, nothing refilled: no table moved
+    RegrowSelection sel = select_regrow_refills(*sd.evicted, host_res.size(), live, choose);
+    if (sd.idx == 0 && &xc == &xcache && begin_regrow_return(sel)) {
+        sd.evicted->swap(sel.kept);
+        if (live != before) {
+            const basalt::core::OnDevice on0(home_dev());
+            relend();
+        }
+        return true;
+    }
+    std::string ferr;
+    if (!sel.fills.empty() && !xc.refill_queued(*srcp, sel.fills, ferr)) {
+        e = "elastic KV: refilling the cache failed: " + ferr;
+        return false;
+    }
+    if (!sel.fills.empty() && !xc.sync_queued(ferr, /*drain_on_failure=*/true)) {
+        e = "elastic KV: " + ferr;
+        return false;
+    }
+    for (const auto& [pick, slot] : sel.fills) host_res[(size_t) pick] = slot;
+    sd.evicted->swap(sel.kept);
+    if (live == before && sel.fills.empty()) return true;   // nothing mapped, nothing refilled: no table moved
     // the copies are in: the cache's own table names the refilled experts again (the shrink retired their entries)
-    for (const auto& [pick, slot] : refilled) xc.restore(pick / g.n_expert, pick % g.n_expert, slot);
+    for (const auto& [pick, slot] : sel.fills) xc.restore(pick / g.n_expert, pick % g.n_expert, slot);
     {   // res_upload() and relend() work on CUDA0
         const basalt::core::OnDevice on0(home_dev());
         res_upload();
@@ -599,7 +624,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     const uint64_t kv_before = basalt::core::session_kv_mapped_bytes(s);
     // a pool of slots needs window graphs (up to a few row counts at once) beyond the reserve: a slot is admitted only with
     // room left for them, so the requests past what memory admits wait instead of starving the windows
-    const int64_t headroom = pool_headroom();
+    const int64_t headroom = pool_headroom(sd.idx);
     int64_t reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
     // Signed: the shrink frees any shortfall below the reserve and headroom as well as the grow.
     int64_t room = read_kv_vram_room(sd.idx, reserve_b);
@@ -781,37 +806,6 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     kv_ceiling_note();
     return true;
 }
-
-// every expert of the side's layers has a slot in the side's cache, and the side's verifier runs the zero-doorbell windows
-bool Engine::side_all_resident(const KvSide& sd) {
-    basalt::core::Verifier& v = sd.idx == 0 ? ver : stages[(size_t) (sd.idx - 1)]->ver;
-    return v.zero_doorbell() && sd.cache->segmented() && sd.cache->slots() >= (sd.le - sd.lb) * g.n_expert;
-}
-
-// every expert of every side's layers has a slot: the pipeline's gate waits for the sides to hold their experts again
-bool Engine::pipe_experts_home() {
-    for (int k = 0; k <= (int) stages.size(); ++k) {
-        const KvSide sd = kv_side(k);
-        if (!experts_home(host_res, sd.lb * g.n_expert, sd.le * g.n_expert)) return false;
-    }
-    return true;
-}
-
-int Engine::peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self) {
-    int others = 0;
-    for (int b = 0; b < o.batch; ++b) {
-        const basalt::core::SessionState& u = stage_state((size_t) sd.idx, b);
-        if (&u != &self && basalt::core::session_kv_cells(u) > 0) ++others;
-    }
-    return others;
-}
-
-int Engine::resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self) {
-    if (o.batch <= 1 || !side_all_resident(sd)) return 0;
-    return peers_with_cells(sd, self);
-}
-
-int Engine::resident_peers(const basalt::core::SessionState& self) { return resident_peers_side(kv_side(0), self); }
 
 // A batch window's graphs take `bytes` of device memory: with less than that above the reserve the cache's tail segments go,
 // as for a KV grow, so the graphs are counted in the same budget

@@ -410,6 +410,113 @@ int main() {
     check(!check_file_tier_ssd_warning(0, true, false),
           "unknown model size skips the SSD warning check");
 
+    // Elastic-KV lendable RAM backup slot sizing at 2 x 256K: covers the full runtime elastic reclaim down to the
+    // working prompt-loan floor when host RAM allows, does not over-back unborrowable head slots on larger GPUs,
+    // and clamps cleanly to the available RAM floor on smaller-RAM hosts.
+    {
+        constexpr int64_t kSlotBytes = 1769472;   // 1.6875 MiB aligned expert slot
+        constexpr int64_t kGran = 2 * MiB;
+        constexpr int64_t kTotalExperts = 10240;
+        constexpr int64_t kFullSlots = 5184;
+        const int64_t full_mapped = ((kFullSlots * kSlotBytes) + kGran - 1) / kGran * kGran;
+
+        // Minimum working cache floor for a 256-token auto-loan chunk (~656 slots + 128 floor = 784 slots).
+        const int64_t min_floor = elastic_kv_min_cache_slots(kFullSlots, 656, true, kMaxLendPct);
+        check(min_floor == 784, "elastic_kv_min_cache_slots matches the runtime working cache floor");
+
+        // Segmented cache with 2 MiB granules across the full elastic tail (kv_unbacked + runtime graphs/rings +
+        // reserve + graph headroom).
+        auto seg_layout = [&](int64_t mapped_total, int64_t tail_bytes) {
+            std::vector<int64_t> off, sz;
+            const int64_t tail = std::min(mapped_total, std::max<int64_t>(0, tail_bytes) / kGran * kGran);
+            const int64_t head_end = mapped_total - tail;
+            for (int64_t at = 0; at < mapped_total;) {
+                const int64_t n = at < head_end ? std::min<int64_t>(1 * GiB, head_end - at) : std::min(kGran, mapped_total - at);
+                off.push_back(at);
+                sz.push_back(n);
+                at += n;
+            }
+            return std::make_pair(off, sz);
+        };
+        auto eval_lend = [&](int64_t slots, int64_t mapped_total, int64_t elastic_b, int64_t floor_slots) {
+            const auto [off, sz] = seg_layout(mapped_total, elastic_b);
+            auto start_below = [&](int64_t pos) -> int64_t {
+                int64_t best = -1;
+                for (int64_t o : off)
+                    if (o < pos) best = o;
+                return best;
+            };
+            auto slots_after = [&](int64_t keep_b) -> int64_t {
+                int64_t keep = 0;
+                while (keep < (int64_t) off.size() && off[(size_t) keep] < keep_b) ++keep;
+                if (keep >= (int64_t) off.size()) return slots;
+                const int64_t bytes = keep > 0 ? off[(size_t) keep - 1] + sz[(size_t) keep - 1] : 0;
+                return std::min<int64_t>(slots, bytes / kSlotBytes);
+            };
+            return max_kv_lend_slots(slots, mapped_total, elastic_b, floor_slots, start_below, slots_after);
+        };
+
+        // 2 x 256K where bare kv_unbacked alone covered only 3,816 slots, while runtime elastic reclaim
+        // (kv_unbacked + first-use batch graphs/rings + vram_reserve + kGraphHeadroom, granule-aligned as by
+        // kv_tail_bytes) reaches the 784-slot floor: max_kv_lend_slots sizes all 4,400 lendable slots (+584 slots).
+        auto align_gran = [&](int64_t b) { return ((b + kGran - 1) / kGran) * kGran; };
+        const int64_t bare_kv_bytes = 3816 * kSlotBytes;
+        const int64_t old_slots = kFullSlots - (int64_t) ((kFullSlots * kSlotBytes - (bare_kv_bytes / kGran * kGran)) / kSlotBytes);
+        const int64_t full_reclaim_bytes = align_gran(4400 * kSlotBytes + 64 * MiB);
+        const int64_t new_kv_slots = eval_lend(kFullSlots, full_mapped, full_reclaim_bytes, min_floor);
+        check(old_slots == 3816 && new_kv_slots == 4400,
+              "2 x 256K max_kv_lend_slots covers all 4,400 lendable slots instead of stopping at 3,816");
+
+        // Also covers 2 x 256K NVFP4 KV (~2,340 slots) + runtime elastic overhead (~584 slots) + 16K prompt loan
+        // (~1,476 slots) = 4,400 backed slots.
+        const int64_t nvfp4_reclaim = align_gran((2340 + 584) * kSlotBytes);
+        const int64_t nvfp4_kv_slots = eval_lend(kFullSlots, full_mapped, nvfp4_reclaim, min_floor);
+        const int64_t prompt_k = 1476;
+        const int64_t lend_from = std::max<int64_t>(0, (kFullSlots - prompt_k) - nvfp4_kv_slots);
+        check(nvfp4_kv_slots >= 2924 && nvfp4_kv_slots <= 2926 &&
+                  kFullSlots - lend_from >= 4400 && kFullSlots - lend_from <= 4402,
+              "2 x 256K NVFP4 + prompt loan backs all 4,400 lendable slots in RAM");
+
+        // On a larger-VRAM card holding all 10,240 experts, 2 x 256K only backs the actual elastic tail, not the head.
+        const int64_t big_mapped = ((kTotalExperts * kSlotBytes) + kGran - 1) / kGran * kGran;
+        const int64_t big_kv_slots = eval_lend(kTotalExperts, big_mapped, nvfp4_reclaim, min_floor);
+        check(big_kv_slots >= 2924 && big_kv_slots <= 2926,
+              "large-VRAM cache backs only the actual 2 x 256K elastic tail");
+
+        // PinFacts / RAM reserve bound: ample free RAM backs all lendable slots beside the complement,
+        // whereas a tight-RAM host with --ram-reserve-mib honors the RAM floor without exceeding it.
+        PinFacts ample;
+        ample.experts_in_ram = true;
+        ample.pin = true;
+        ample.lent_backed = true;
+        ample.profile_blobs.assign((size_t) kTotalExperts, kSlotBytes);
+        ample.expert_bytes = (uint64_t) kTotalExperts * (uint64_t) kSlotBytes;
+        ample.cache_room = (uint64_t) kFullSlots * (uint64_t) kSlotBytes;
+        ample.kv_tail_bytes = (uint64_t) full_reclaim_bytes;
+        ample.ram_known = true;
+        ample.pinnable = 36 * GiB;
+        ample.ram_reserve = 4 * GiB;
+        const uint64_t outside_b = (uint64_t) (kTotalExperts - kFullSlots) * (uint64_t) kSlotBytes;
+        const uint64_t want_full_b = outside_b + (uint64_t) new_kv_slots * (uint64_t) kSlotBytes;
+        check(pinned_after_cache(ample).experts >= want_full_b,
+              "ample host RAM backs the entire complement plus all 4,400 lendable slots");
+
+        PinFacts tight = ample;
+        tight.pinnable = 16 * GiB;
+        tight.ram_reserve = 6 * GiB;   // only 10 GiB usable above --ram-reserve-mib (< ~16 GiB full target)
+        const PinBytes tight_pb = pinned_after_cache(tight);
+        check(tight_pb.experts == 10 * GiB && tight_pb.experts <= tight.pinnable - tight.ram_reserve,
+              "smaller-RAM host clamps RAM backup strictly to available RAM minus --ram-reserve-mib");
+
+        // funded_prompt_lend_slots never penalizes auto_ceiling when the RAM copy backs every slot down to 0,
+        // while preserving the elastic-KV deduction on partially backed caches.
+        check(funded_prompt_lend_slots(5184, 5184, 0, 4400) == 5184 &&
+                  funded_prompt_lend_slots(5184, 5100, 84, 4400) == 5184 &&
+                  funded_prompt_lend_slots(5184, 4400, 0, 2924) == 1476 &&
+                  funded_prompt_lend_slots(5184, 2000, 0, 2924) == 0,
+              "funded_prompt_lend_slots handles full-cache and partial-cache RAM backing");
+    }
+
     std::printf("pin_plan_test: %s\n", failures ? "FAIL" : "OK");
     return failures ? 1 : 0;
 }

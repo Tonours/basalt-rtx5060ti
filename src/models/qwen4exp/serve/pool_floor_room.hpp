@@ -15,9 +15,47 @@ namespace basalt::models::qwen4exp::serve {
 
 /// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
 inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
+/// Per-bucket allowance inside kGraphHeadroom (four bucketed row counts and their commits).
+inline constexpr uint64_t kGraphHeadroomPerBucket = 28ull << 20;
 /// What the KV pool keeps free beside the reserve: the headroom while batch slots run their windows on batch kernels (none
 /// for the solo session, nor for slots that take their windows in turn). The start's floor room and --gpu-plan's.
 inline constexpr uint64_t pool_graph_headroom(bool slots, bool batch_kernels) { return slots && batch_kernels ? kGraphHeadroom : 0; }
+
+/// Uncaptured batch-graph headroom remaining at runtime: zero once every bucketed row count is held, otherwise
+/// kGraphHeadroom less the batch-graph bytes already captured, bounded by any remaining uncaptured buckets.
+inline constexpr uint64_t pool_remaining_graph_headroom(bool slots, bool batch_kernels, uint64_t captured_bytes,
+                                                        int uncaptured_buckets = -1) {
+    const uint64_t full = pool_graph_headroom(slots, batch_kernels);
+    if (full == 0 || uncaptured_buckets == 0 || captured_bytes >= full) return 0;
+    const uint64_t rem = full - captured_bytes;
+    if (uncaptured_buckets < 0) return rem;
+    const uint64_t need = (uint64_t) uncaptured_buckets * kGraphHeadroomPerBucket;
+    return rem < need ? rem : need;
+}
+
+/// Settle tolerance allowed at initial cache sizing below --vram-reserve-mib.
+inline constexpr int64_t kInitialSettleTolerance = 64ll << 20;
+/// Paged-driver jitter cushion kept only while sessions actively hold expanded elastic-KV pages above their startup floor.
+inline constexpr int64_t kPagedRegrowCushion = 64ll << 20;
+
+/// Steady-state VRAM reserve floor for cache regrow: matches the post-warmup free VRAM when initial cache sizing
+/// settled within kInitialSettleTolerance below `configured_reserve`, clamped above `allocator_floor` and never
+/// exceeding `configured_reserve`.
+inline constexpr int64_t regrow_steady_reserve(int64_t configured_reserve, int64_t startup_free,
+                                               int64_t allocator_floor) {
+    if (configured_reserve <= 0) return 0;
+    const int64_t min_floor = std::min(configured_reserve,
+                                       std::max(allocator_floor, configured_reserve - kInitialSettleTolerance));
+    if (startup_free < 0) return configured_reserve;
+    return std::clamp(startup_free, min_floor, configured_reserve);
+}
+
+/// Target reserve kept free when regrowing a segmented expert cache: segmented caches keep window-graph headroom
+/// inside their elastic tail (reclaimed on demand by graph_room and kv_fit), and apply the paged-driver jitter
+/// cushion only while elastic KV remains expanded above its idle floor.
+inline constexpr int64_t regrow_target_reserve(int64_t steady_reserve, bool paged_driver, bool kv_expanded) {
+    return steady_reserve + (paged_driver && kv_expanded ? kPagedRegrowCushion : 0);
+}
 
 /// The cells a batch slot needs for `positions`: the positions, a window of `seg` rows twice over and a margin, at most `max_cells`.
 inline int64_t cells_for_positions(int64_t positions, int64_t max_cells, int seg) {

@@ -216,4 +216,40 @@ inline bool check_file_tier_ssd_warning(uint64_t model_bytes, bool mmap_experts,
     return model_bytes > 0 && mmap_experts && !tp_active;
 }
 
+/// Minimum expert-cache slots kept across elastic-KV shrinks so the smallest prompt loan can still run
+/// (matches Engine::cache_floor_slots). 0 when the prompt path borrows no cache slots.
+inline int64_t elastic_kv_min_cache_slots(int64_t full_slots, int64_t min_loan_slots, bool prefill_auto,
+                                          int64_t auto_lend_pct = kMaxLendPct) {
+    if (full_slots <= 0 || min_loan_slots <= 0) return 0;
+    int64_t floor = min_loan_slots + 128;
+    if (prefill_auto && auto_lend_pct > 0)
+        floor = std::max<int64_t>(floor, (min_loan_slots * 100 + auto_lend_pct - 1) / auto_lend_pct);
+    return std::min<int64_t>(floor, full_slots);
+}
+
+/// Maximum VRAM-resident expert slots that elastic KV and runtime headroom can evict from a segmented cache at
+/// full session context demand: snaps the cut down to the segment boundary freeing at least `elastic_bytes`
+/// (matching runtime shrink cuts) and clamps to `min_cache_slots`.
+template <class SegStartBelow, class SlotsAfterShrink>
+inline int64_t max_kv_lend_slots(int64_t full_slots, int64_t full_mapped_bytes, int64_t elastic_bytes,
+                                 int64_t min_cache_slots, SegStartBelow&& seg_start_below,
+                                 SlotsAfterShrink&& slots_after_shrink) {
+    if (full_slots <= 0 || full_mapped_bytes <= 0 || elastic_bytes <= 0) return 0;
+    const int64_t raw_keep = std::max<int64_t>(0, full_mapped_bytes - elastic_bytes);
+    const int64_t snapped = raw_keep > 0 ? seg_start_below(raw_keep + 1) : 0;
+    const int64_t keep_bytes = snapped >= 0 ? snapped : 0;
+    const int64_t floor = std::clamp<int64_t>(min_cache_slots, 0, full_slots);
+    const int64_t kept = std::clamp<int64_t>(std::max<int64_t>(floor, slots_after_shrink(keep_bytes)), 0, full_slots);
+    return full_slots - kept;
+}
+
+/// Prompt-loan slots funded by RAM-backed cache copies: every cache slot when the RAM copy reaches slot 0, else
+/// the backed suffix remaining below the elastic-KV tail.
+inline int64_t funded_prompt_lend_slots(int64_t cache_slots, int64_t resident_lent_slots,
+                                        int64_t quota_reserved_slots, int64_t kv_tail_slots) {
+    if (cache_slots <= 0 || resident_lent_slots <= 0) return 0;
+    if (resident_lent_slots + std::max<int64_t>(0, quota_reserved_slots) >= cache_slots) return cache_slots;
+    return std::max<int64_t>(0, resident_lent_slots - std::max<int64_t>(0, kv_tail_slots));
+}
+
 }  // namespace basalt::models::qwen4exp::generate

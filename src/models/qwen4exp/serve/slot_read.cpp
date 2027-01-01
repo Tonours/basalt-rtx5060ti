@@ -57,7 +57,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     // is open, and a failure on the way down rolls the claim back (the Guard leaves it to read_finish on success)
     const bool claimed = reading_claims.claim(b);
     ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
-    if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
+    if (!finish_loan_return(true, e, /*cancel_regrow=*/true)) return 1;   // the new read may reuse the same slots
     if (const auto pr = privatize_slot(b, r.pos); !pr.ok()) {
         e = pr.message;
         return pr.status == basalt::model::Status::Refused ? 2 : 1;
@@ -504,7 +504,7 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         // thread that waits for the whole device would never return
         solo_leave(e);
         claimed = reading_claims.claim(b);
-        if (!finish_loan_return(true, e)) { ok = false; return; }
+        if (!finish_loan_return(true, e, /*cancel_regrow=*/true)) { ok = false; return; }
         // the slot backs the rest of the prompt, and the cells the chunk writes are its own, before its layers start (slot_read)
         if (refused(privatize_slot(b, r.pos))) return;
         if (!read_back(b, read_positions(r.pos, r.n_tokens, r.total_tokens), e)) {
