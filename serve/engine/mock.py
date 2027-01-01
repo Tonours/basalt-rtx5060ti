@@ -8,7 +8,7 @@ from typing import Iterator, Protocol
 from serve.engine.errors import KvRoomRefused
 from serve.engine.process_lines import PreemptClock
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import PromptText
+from serve.prompt import PromptContinuation, PromptText
 from serve.util.text import IM_END
 
 
@@ -81,7 +81,7 @@ class MockEngine:
                 self.cv.notify_all()
 
     def _run(self, ids, max_new, sampling, cancel, embeddings=None):
-        if isinstance(ids, PromptText):
+        if isinstance(ids, (PromptText, PromptContinuation)):
             ids = ids.ids()          # the raw APIs' prompt: the engine tokenizes
         self.requests.append((list(ids), dict(sampling or {})))
         self.last_prompt = list(ids)
