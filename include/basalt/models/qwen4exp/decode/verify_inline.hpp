@@ -3,12 +3,20 @@
 
 /// Bucketed graph row count for an R-row batch window: exact up to 8, step 4 up to 32, step 8 up to 64, step 16 past 64.
 inline constexpr int Verifier::batch_graph_bucket(int R, int max_t) {
-    if (R <= kBatchGraphDense) return R;
+    if (R <= kBatchGraphDense) return R < max_t ? R : max_t;
     const int step = R <= kBatchGraphLow ? kBatchGraphLowStep
                    : R <= kBatchGraphMid ? kBatchGraphMidStep
                                          : kBatchGraphStep;
     const int rounded = ((R + step - 1) / step) * step;
     return rounded < max_t ? rounded : max_t;
+}
+
+/// Bucketed graph row count for an R-row batch window, clamped to `dm_rows` on device-planned tails so padded rows stay
+/// within the tail's entry and ring buffers without crossing into host-planned mode.
+inline constexpr int Verifier::batch_graph_rows_for(int R, int max_t, int dm_rows, bool ar_on, bool tail_active) {
+    const int dm_cap = dm_rows < max_t ? dm_rows : max_t;
+    const int cap = (!ar_on && tail_active && dm_cap > 0 && R <= dm_cap) ? dm_cap : max_t;
+    return batch_graph_bucket(R, cap);
 }
 
 /// Number of distinct bucketed batch graph row counts in [1, max_t].
@@ -22,10 +30,10 @@ inline constexpr int Verifier::batch_graph_count(int max_t) {
     return n;
 }
 
-/// Zero-doorbell and host-planned graphs mask padded rows to reuse buckets (the host pool plans only the R real rows).
-/// Device-planned tails route all graph rows on the GPU and keep exact row counts.
+/// All batch graph modes mask padded rows (slot -1, j 1, n_kv 0); device-planned tails clamp buckets to dm_rows_ while
+/// the host pool still computes CPU misses only for the R real rows.
 inline int Verifier::batch_graph_rows(int R) const {
-    return (ar_on() || !batch_tail(R)) ? batch_graph_bucket(R, max_t_) : R;
+    return batch_graph_rows_for(R, max_t_, dm_rows_, ar_on(), batch_tail(R));
 }
 
 /// Before init, assign the expert tier that the verifier drives through a persistent kernel and mapped rings.

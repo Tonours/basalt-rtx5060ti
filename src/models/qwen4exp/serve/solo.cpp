@@ -8,6 +8,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "graph_policy.hpp"
 #include "session.hpp"
 
 #include <utility>
@@ -38,18 +39,15 @@ bool Engine::solo_enter(int b, int64_t pos) {
         make_tp_view(tp_rviews[(size_t) b], b);
         tp_view = &tp_rviews[(size_t) b];
     }
-    // each slot that runs alone keeps its own set of solo graphs, up to kSoloSets of them (a slot past that takes the least
-    // recently used slot's set, pointed at it); a set takes device memory out of the expert cache.  With the elastic KV the
-    // cache's tail gives it, as for a batch window's graphs.  A cache that cannot shrink was sized to leave the first set's
-    // room (cache_size), so that set only has to leave the driver's floor free; a further set is captured only on a card
-    // with room to spare beyond the reserve and beyond what the plan left for the first requests' own allocations
+    // Slot 0 warms one solo graph set at startup (within the room cache_size left for it). Later slots with matching
+    // base/adapter topology take that cached set in bind_session and retarget only the active widths on demand via
+    // cudaGraphExecUpdate; a new topology (such as the first adapted slot) warms an additional set when VRAM allows.
     if (!ver.has_solo_set(view)) {
         constexpr int kSoloSets = 4;
         constexpr int64_t kSoloSpareBytes = 208ll << 20;
         const int sets = ver.solo_set_count(), alike = ver.solo_set_count(view);
-        // Single-GPU DFlash reuses the first slot's graphs. Retarget every width
-        // in warm_session so a width change during decode never has to update it.
-        const bool reuse = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() && alike > 0;
+        const int tp_alike = tp.active ? tp.ver.solo_set_count(tp_view) : 0;
+        const bool reuse = reuse_solo_graph_set(multi_gpu, alike, tp.active, tp_alike);
         bool fresh = !reuse && alike < kSoloSets;
         if (fresh) {
             size_t fb = 0, tb = 0;
@@ -63,14 +61,18 @@ bool Engine::solo_enter(int b, int64_t pos) {
                     std::to_string(kSoloGraphBytes >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
             }
         }
-        if ((!fresh && alike == 0) || !ver.warm_session(view, e, fresh) ||
-            (tp.active && !tp.ver.warm_session(tp_view, e, fresh))) {
+        if (!fresh && !reuse) {
+            if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
+            return false;
+        }
+        if (fresh && (!ver.warm_session(view, e, true) ||
+                      (tp.active && !tp.ver.warm_session(tp_view, e, true)))) {
             if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
             return false;
         }
     }
-    if (!ver.bind_session(view, e) || (tp.active && !tp.ver.bind_session(tp_view, e)) ||
-        (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
+    if ((mtp_on && batch_spec && !mtp.use_store(b, e)) ||
+        !ver.bind_session(view, e) || (tp.active && !tp.ver.bind_session(tp_view, e))) return false;
     if (mtp_on) mtp.set_ple_session(view);
     if (solo_rule_slot_ != b) reset_solo_rule(b);
     solo_bound_ = view;
