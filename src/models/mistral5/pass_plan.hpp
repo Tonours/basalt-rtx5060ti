@@ -185,6 +185,23 @@ inline uint64_t prompt_need(uint64_t own, uint64_t savings, uint64_t extra, uint
     return staging_need(base, avail, loan, direct_staging ? 0 : floor, stage_room);
 }
 
+enum class PromptAllocRetry {
+    None,
+    DropProtect,
+    DropRouted,
+    HalveWidth,
+};
+
+/// Recovery step after `alloc_all()` returns `cudaErrorMemoryAllocation`: drop loan protection first so the loan
+/// backs allocations, then drop routed mode to retry full-layer staging, then halve chunk width down to `min_chunk`
+/// before falling back to decode windows.
+inline PromptAllocRetry next_prompt_alloc_retry(bool protect, bool routed, int rows, int min_chunk) {
+    if (protect) return PromptAllocRetry::DropProtect;
+    if (routed) return PromptAllocRetry::DropRouted;
+    if (rows > min_chunk) return PromptAllocRetry::HalveWidth;
+    return PromptAllocRetry::None;
+}
+
 /// Whether to protect every slot in `loan` (keeping `bufs_.left = 0`) because sharing covers the loan and free
 /// VRAM outside the loan holds `need_outside`.
 inline bool protect_loan(uint64_t loan, uint64_t savings, uint64_t free_out, uint64_t need_outside) {

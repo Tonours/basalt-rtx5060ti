@@ -12,6 +12,7 @@ using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::kMinPassChunk;
 using basalt::models::mistral5::kPromptChunkFrom;
 using basalt::models::mistral5::kPromptChunkFromRouted;
+using basalt::models::mistral5::next_prompt_alloc_retry;
 using basalt::models::mistral5::next_prompt_width_step;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
@@ -19,6 +20,7 @@ using basalt::models::mistral5::pass_target_chunks;
 using basalt::models::mistral5::pass_width_meets_target;
 using basalt::models::mistral5::prefill_step_window_rows;
 using basalt::models::mistral5::progress_due;
+using basalt::models::mistral5::PromptAllocRetry;
 using basalt::models::mistral5::PromptWidthStep;
 using basalt::models::mistral5::prompt_borrowable_bytes;
 using basalt::models::mistral5::prompt_chunk_from;
@@ -380,6 +382,21 @@ int main() {
                    "unfrozen tier covers shortfall via ext");
         expect_mib(prompt_room_shortfall(1500, 3500, 32, 3800, 512, frozen_homes.ext_bytes, frozen_homes.arena_bytes), 1200,
                    "frozen tier reports shortfall without assuming ext/arena loans");
+    }
+    // Allocation OOM recovery: drop loan protection, then drop routed mode, then halve chunk width down to min_chunk.
+    {
+        expect((int) next_prompt_alloc_retry(true, true, 16384, 512), (int) PromptAllocRetry::DropProtect,
+               "protected routed OOM drops loan protection first");
+        expect((int) next_prompt_alloc_retry(false, true, 15360, 512), (int) PromptAllocRetry::DropRouted,
+               "unprotected routed OOM drops routed mode to retry full-layer staging");
+        expect((int) next_prompt_alloc_retry(false, true, 512, 512), (int) PromptAllocRetry::DropRouted,
+               "routed OOM at min_chunk still drops routed mode before decode-window fallback");
+        expect((int) next_prompt_alloc_retry(false, false, 15360, 512), (int) PromptAllocRetry::HalveWidth,
+               "full-layer OOM above min_chunk halves width instead of jumping to decode windows");
+        expect((int) next_prompt_alloc_retry(false, false, 1024, 512), (int) PromptAllocRetry::HalveWidth,
+               "full-layer OOM at 1024 halves to 512");
+        expect((int) next_prompt_alloc_retry(false, false, 512, 512), (int) PromptAllocRetry::None,
+               "full-layer OOM at min_chunk falls back to decode windows");
     }
     if (failures == 0) std::printf("mistral5_pass_plan_test: all passed\n");
     return failures == 0 ? 0 : 1;

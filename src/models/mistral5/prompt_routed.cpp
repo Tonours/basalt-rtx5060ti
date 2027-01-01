@@ -209,12 +209,19 @@ int PromptPath::stage_of(int off) const { return routed_ ? (routed_stage_.need(o
 // The experts each layer of a read of `rows` rows gets ahead, none for 0. Only from page-locked memory: a copy from other memory would hold
 // the host.
 void PromptPath::plan_ahead(int rows) {
-    const int layers = m_.geo().n_moe;
+    const Geometry& g = m_.geo();
+    const int layers = g.n_moe;
+    const uint64_t d2h_row_b = ((uint64_t) g.n_used + (uint64_t) g.n_latent) * 4;
+    const double cold_slope =
+        routed_cold_card_slope_ms(sm_count_, d2h_row_b, m_.pack().experts[0].blob_bytes, copy_ms_.locked);
     const double max_ms =
-        (rows > 0 && card_rows_ > 0) ? routed_measured_card_layer_ms(rows, card_ms_, card_rows_, card_reads_) : -1;
+        (rows > 0 && card_rows_ > 0)
+            ? routed_measured_card_layer_ms(rows, card_ms_, card_rows_, card_reads_, cold_slope)
+            : -1;
+    const double ahead_copy_ms = std::max(pass_copy_ms_, copy_ms_.locked);
     routed_stage_.ahead.assign((size_t) layers + 1, 0);
     for (int l = 0; l < layers && rows > 0; ++l)
-        if (link_free(l)) routed_stage_.ahead[(size_t) l] = std::min(off_most_, choices_.ahead(l, rows, pass_copy_ms_, max_ms));
+        if (link_free(l)) routed_stage_.ahead[(size_t) l] = std::min(off_most_, choices_.ahead(l, rows, ahead_copy_ms, max_ms));
 }
 
 // Layer `l`'s to the card, the likeliest first, once the link is free.
@@ -296,7 +303,7 @@ bool PromptPath::routed_pays(int rows) {
         most_off = std::max(most_off, n);
     }
     uint64_t pass_work_b = 0, avail_b = UINT64_MAX;
-    if (pass_staged_ <= 0 && !m_.vram_loan() && tier_can_lend_for_prompt(tier->frozen()) && tier->partial_lend()) {
+    if (!m_.vram_loan() && tier_can_lend_for_prompt(tier->frozen()) && tier->partial_lend()) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
             const uint64_t free_tot = (uint64_t) free_b + tier->lent_bytes();
@@ -309,8 +316,10 @@ bool PromptPath::routed_pays(int rows) {
         }
     }
     const uint64_t d2h_row_b = ((uint64_t) g.n_used + (uint64_t) g.n_latent) * 4;
+    const double cold_slope =
+        routed_cold_card_slope_ms(sm_count_, d2h_row_b, m_.pack().experts[0].blob_bytes, copy_ms_.locked);
     double card_layer = card_rows_ > 0
-                            ? routed_measured_card_layer_ms(rows, card_ms_, card_rows_, card_reads_)
+                            ? routed_measured_card_layer_ms(rows, card_ms_, card_rows_, card_reads_, cold_slope)
                             : routed_cold_card_layer_ms(rows, sm_count_, d2h_row_b, m_.pack().experts[0].blob_bytes,
                                                         copy_ms_.locked);
     if (pass_ms_ > 0 && (card_rows_ <= 0 || rows > card_rows_ / std::max(card_reads_, 1.0)))
@@ -323,9 +332,24 @@ bool PromptPath::routed_pays(int rows) {
         bool locked = true;   // the driver page-locks whole layers
         for (int e = 0; e < g.n_expert; ++e)
             if ((off[(size_t) e] = tier->locate(l, e).dev == nullptr)) ++n, locked = tier->pinned_blob(l, e) != nullptr;
+        int n_routed = n;
+        if (avail_b != UINT64_MAX) {
+            const int disp = routed_loan_displaced(g.n_moe, g.n_expert, tier->main_card_homes(), g.n_expert - n,
+                                                   pass_work_b, 0, m_.stage_slot(), avail_b);
+            for (int r = g.n_expert - 1, marked = 0; r >= 0 && marked < disp; --r) {
+                const int e = tier->ranked(l, r);
+                if (e >= 0 && e < g.n_expert && !off[(size_t) e]) {
+                    off[(size_t) e] = 1;
+                    ++marked;
+                    ++n_routed;
+                }
+            }
+        }
         const double copy_ms = copy_ms_.of(locked);
-        const int early = link_free(l) ? std::min(n, choices_.ahead(l, rows, pass_copy_ms_, card_layer)) : 0;
-        const RoutedSplit s = choices_.expect(l, off.data(), rows, std::min(n, RoutedStage::kOwn), bk::cpu::MAXT, copy_ms, job_ms_, early);
+        // Do not credit speculative ahead-of-choices prefetch in the pay/don't-pay decision: ahead hits are a runtime
+        // optimization once routed mode is chosen, whereas assuming oracle prefetch bypasses kOwn on wide prompts.
+        const RoutedSplit s =
+            choices_.expect(l, off.data(), rows, std::min(n_routed, RoutedStage::kOwn), bk::cpu::MAXT, copy_ms, job_ms_, 0);
         routed_stage_.own[(size_t) l] = RoutedStage::own_for(s.copies);
         split += routed_layer_ms(s, copy_ms, job_ms_);
         const int staged = avail_b == UINT64_MAX
@@ -533,8 +557,12 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         // (a system out of threads runs it when the merge asks for it)
         cpu_fut_ = std::async(std::launch::async | std::launch::deferred, [this, f, pool, rows, LT] {
             const auto t = std::chrono::steady_clock::now();
-            for (int r = 0; r < rows; ++r)
-                if (quant_[(size_t) r]) bk::cpu::native_quant_act(*f, lat_h_ + (size_t) r * LT, acts_ + (size_t) r * act_stride_);
+            routed_quant_rows(
+                rows, quant_.data(),
+                [pool](int blocks, bk::cpu::ExpertPool::ParallelFn fn, void* ctx) { pool->parallel_for(blocks, fn, ctx); },
+                [this, f, LT](int r) {
+                    bk::cpu::native_quant_act(*f, lat_h_ + (size_t) r * LT, acts_ + (size_t) r * act_stride_);
+                });
             pool->run_split_multi_native(*f, jobs_.data(), (int) jobs_.size());
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
         });

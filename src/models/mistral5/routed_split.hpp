@@ -200,13 +200,15 @@ public:
     RoutedSplit expect(int l, const uint8_t* off, int rows, int room, int job_rows, double copy_ms, double job_ms, int ahead = 0) {
         const float* c = chosen_.data() + (size_t) l * experts_;
         const float* p = prior_.data() + (size_t) l * experts_;
-        const double denom = rows_[(size_t) l] + kEvenRows;
+        const double seen = rows_[(size_t) l];
+        const double prior_rows = kEvenRows + 0.25 * std::max(0.0, (double) rows - seen);
+        const double denom = seen + prior_rows;
         expected_.assign((size_t) experts_, 0);
         rates_.assign((size_t) experts_, 0.);
         candidates_.clear();
         for (int e = 0; e < experts_; ++e) {
             if (!off[e]) continue;
-            const double rate = (c[e] + kEvenRows * p[e]) / denom;
+            const double rate = (c[e] + prior_rows * p[e]) / denom;
             if (rate <= 0) continue;
             rates_[(size_t) e] = rate;
             candidates_.push_back(e);
@@ -301,26 +303,80 @@ inline int routed_pass_staged(int off, int staged, int most_off, int n_moe, int 
 
 inline constexpr double kColdCardFixedMs = 0.25;
 inline constexpr double kColdCardSmMs = 0.115;
+inline constexpr double kCardSlopePriorRows = 512.0;
+
+/// On-card experts per layer displaced when a routed read borrows `work_bytes + stage_slots * slot_bytes` above
+/// `avail_bytes` from a partially-lendable tier.
+inline int routed_loan_displaced(int n_moe, int n_expert, int main_homes, int on_card, uint64_t work_bytes,
+                                 int stage_slots, uint64_t slot_bytes, uint64_t avail_bytes) {
+    if (n_moe <= 0 || slot_bytes == 0 || on_card <= main_homes) return 0;
+    const uint64_t need = work_bytes + (uint64_t) std::max(0, stage_slots) * slot_bytes;
+    if (need <= avail_bytes) return 0;
+    const uint64_t per_layer_b = (uint64_t) n_moe * slot_bytes;
+    const int disp = (int) std::min<uint64_t>((uint64_t) std::max(0, n_expert),
+                                              (need - avail_bytes + per_layer_b - 1) / per_layer_b);
+    return std::min(disp, std::max(0, on_card - std::max(0, main_homes)));
+}
+
+/// Hardware-derived per-row device work and readback slope before routed reads have measured wider prompts.
+inline double routed_cold_card_slope_ms(int sm_count, uint64_t d2h_row_bytes, uint64_t blob_bytes, double copy_ms) {
+    const double gpu_per_row = kColdCardSmMs / (double) std::max(sm_count, 1);
+    const double d2h_per_row =
+        (blob_bytes > 0 && copy_ms > 0) ? copy_ms * (double) d2h_row_bytes / (double) blob_bytes : 0.0;
+    return gpu_per_row + d2h_per_row;
+}
 
 /// Estimated per-layer device work and choice/activation readback before any routed read has measured it.
 inline double routed_cold_card_layer_ms(int rows, int sm_count, uint64_t d2h_row_bytes, uint64_t blob_bytes,
                                         double copy_ms) {
     if (rows <= 0) return 0;
-    const double gpu_per_row = kColdCardSmMs / (double) std::max(sm_count, 1);
-    const double d2h_per_row =
-        (blob_bytes > 0 && copy_ms > 0) ? copy_ms * (double) d2h_row_bytes / (double) blob_bytes : 0.0;
-    return kColdCardFixedMs + (double) rows * (gpu_per_row + d2h_per_row);
+    return kColdCardFixedMs + (double) rows * routed_cold_card_slope_ms(sm_count, d2h_row_bytes, blob_bytes, copy_ms);
 }
 
 /// Extrapolate weighted-average per-layer device time (`card_ms / card_reads` at `card_rows / card_reads` rows) to `rows`
-/// rows without multiplying fixed per-layer launch and sync overhead across wider reads.
-inline double routed_measured_card_layer_ms(int rows, double card_ms, double card_rows, double card_reads) {
+/// rows without multiplying fixed per-layer launch and sync overhead across wider reads. When `cold_slope > 0`, short
+/// reads shrink toward the hardware per-row slope with weight `kCardSlopePriorRows`.
+inline double routed_measured_card_layer_ms(int rows, double card_ms, double card_rows, double card_reads,
+                                            double cold_slope = -1.0) {
     if (rows <= 0 || card_rows <= 0) return -1;
     const double w = card_reads > 0 ? card_reads : 1.0;
     const double mean_ms = card_ms / w, mean_rows = card_rows / w;
     const double fixed = std::min(0.8 * mean_ms, kColdCardFixedMs);
-    const double slope = std::max(0.0, (mean_ms - fixed) / mean_rows);
+    const double meas_row_ms = std::max(0.0, mean_ms - fixed);
+    const double slope = cold_slope > 0
+                             ? (meas_row_ms + kCardSlopePriorRows * cold_slope) / (mean_rows + kCardSlopePriorRows)
+                             : meas_row_ms / mean_rows;
     return fixed + slope * (double) rows;
+}
+
+/// Minimum row count to dispatch routed activation quantization across the CPU pool (chunked by `kRoutedQuantChunk`).
+inline constexpr int kRoutedQuantParallelRows = 64;
+inline constexpr int kRoutedQuantChunk = 16;
+
+/// Quantize flagged rows (`quant[r] != 0`) over `[0, rows)` via `quant_row(r)`, dispatching chunks of
+/// `kRoutedQuantChunk` rows through `parallel_for(n_chunks, fn, ctx)` once `rows >= kRoutedQuantParallelRows`.
+template <class ParallelFor, class QuantRow>
+inline void routed_quant_rows(int rows, const char* quant, ParallelFor&& parallel_for, QuantRow&& quant_row) {
+    if (rows <= 0) return;
+    if (rows < kRoutedQuantParallelRows) {
+        for (int r = 0; r < rows; ++r)
+            if (quant[(size_t) r]) quant_row(r);
+        return;
+    }
+    struct Ctx {
+        const char* quant;
+        int rows;
+        QuantRow* fn;
+    } ctx{quant, rows, &quant_row};
+    auto chunk_fn = [](void* p, int block) {
+        const auto& c = *static_cast<const Ctx*>(p);
+        const int r0 = block * kRoutedQuantChunk;
+        const int r1 = std::min(c.rows, r0 + kRoutedQuantChunk);
+        for (int r = r0; r < r1; ++r)
+            if (c.quant[(size_t) r]) (*c.fn)(r);
+    };
+    const int blocks = (rows + kRoutedQuantChunk - 1) / kRoutedQuantChunk;
+    parallel_for(blocks, chunk_fn, &ctx);
 }
 
 /// Whether a routed read is expected to take less than a pass that copies every off-card expert in. All in milliseconds, summed over
