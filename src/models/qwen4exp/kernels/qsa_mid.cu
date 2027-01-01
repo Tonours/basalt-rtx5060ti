@@ -195,7 +195,7 @@ bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out, int 
     // dense_tc's whole-tile layout for this shape: more tiles than SMs (not the one-tile path), two tiles in 90 KB; and
     // SMs enough for the gate half's share beside the attention
     const int sms = sms_now();
-    return sms >= 128 && (n_out + 15) / 16 > sms && 2 * 16 * (n_in / 256) * sb <= 90 * 1024;
+    return sms >= 32 && (n_out + 15) / 16 > sms && 2 * 16 * (n_in / 256) * sb <= 90 * 1024;
 }
 
 void qsa_qproj_half(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int half,
