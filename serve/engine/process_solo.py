@@ -11,7 +11,7 @@ from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied, EngineError
 from serve.engine.media_file import MEDIA_NEEDED, MediaFile
-from serve.prompt import PromptText
+from serve.prompt import PromptContinuation, PromptText
 from serve.engine.process_control import ProgressDeadline, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
 
@@ -106,19 +106,56 @@ class EngineSolo:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         text = ids if isinstance(ids, PromptText) else None
+        cont = ids if isinstance(ids, PromptContinuation) else None
         if text is not None and (embeddings or not self.info.get("text_prompt")):
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
             text = None
+        if cont is not None and (embeddings or not self.info.get("text_prompt")):
+            ids = cont.ids()
+            cont = None
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
                                              pin_session=pin_session, stamps=stamps)
             return
-        self._start_read()
-        if text is not None:
+        scope = stamps.get("_prompt_scope") if isinstance(stamps, dict) else None
+        can_hold = (scope is not None and not embeddings and self.info.get("text_prompt")
+                    and getattr(self, "prompt_q", None) is not None and hasattr(self, "prompt_lock"))
+        if text is not None and can_hold:
+            handle, n, born = self._hold_prompt(text, None)
+            held = {"handle": handle, "gen": born}
+            scope.update(held=held, base=text)
+            stamps["_prompt_held"] = held
+            max_new = text.settle(n, int(max_new), self.max_context)
+            yield None
+            run = self._run
+            self._start_read()
+            clip = " clip=1" if text.clip else ""
+            payload = f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{clip} #{handle}\n"
+        elif cont is not None and can_hold:
+            held = scope.get("held")
+            if held is None or scope.get("base") is not cont.base or held["gen"] != self.gen:
+                if held is not None:
+                    self._free_prompt(held)
+                handle, _, born = self._hold_prompt(cont.base, None)
+                held = {"handle": handle, "gen": born}
+                scope.update(held=held, base=cont.base)
+                stamps["_prompt_held"] = held
+            run = self._run
+            self._start_read()
+            keys = self.sampling_keys(sampling or {})
+            if cont.clip and " clip=1" not in keys:
+                keys += " clip=1"
+            tail_ref = "+" + ",".join(str(int(t)) for t in cont.tail) if cont.tail else ""
+            payload = f"GEN {int(max_new)}{keys} #{held['handle']}{tail_ref}\n"
+        elif text is not None:
+            self._start_read()
             clip = " clip=1" if text.clip else ""
             payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
                        f"{text.nbytes}{text.header_words()}\n{text.text}")
         else:
+            if cont is not None:
+                ids = cont.ids()
+            self._start_read()
             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
                 f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
             cached = getattr(ids, "geni_str", None)

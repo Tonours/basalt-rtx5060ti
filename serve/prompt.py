@@ -196,6 +196,32 @@ def tokens_known(prompt) -> bool:
     return not isinstance(prompt, PromptText) or prompt.n is not None
 
 
+class PromptContinuation:
+    """A PromptText held by the engine under a handle, extended with generated or inserted token ids (`tail`).
+
+    Avoids re-tokenizing `base` in Python (`base.ids()`) on multi-pass continuations when the engine already holds
+    `base` by handle and reported its token count (`base.n`).
+    """
+
+    def __init__(self, base: PromptText, tail):
+        self.base = base
+        self.tail = list(tail)
+        self.clip = base.clip
+
+    @property
+    def n(self) -> int | None:
+        return None if self.base.n is None else self.base.n + len(self.tail)
+
+    def ids(self) -> list[int]:
+        return self.base.ids() + self.tail
+
+    def __len__(self) -> int:
+        return len(self.base) + len(self.tail)
+
+    def __add__(self, other) -> PromptContinuation:
+        return PromptContinuation(self.base, self.tail + list(other))
+
+
 def primed(events, prompt):
     """`events` (a generator) advanced until a text prompt's token count is settled, so an error the count finds (a
     prompt over the context) is raised before a stream's headers go out, as it was when the server counted the

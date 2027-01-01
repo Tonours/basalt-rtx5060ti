@@ -307,6 +307,7 @@ struct JsonKeyAccess {
         if (!st.active_ || !st.g_ || !st.arena_ || st.set_id_ == 0) return false;
         const Grammar& g = *st.g_;
         GrammarState::Arena& a = *st.arena_;
+        a.ensure_init();
         const size_t key_begin = jk.stack.back().key_begin;
         const size_t key_end = jk.keys.size();
         const uint16_t* ascii_cls = g.ascii_classes();

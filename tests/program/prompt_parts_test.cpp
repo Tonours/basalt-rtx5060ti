@@ -904,6 +904,25 @@ int run_prompt_parts_test() {
         select_slot_checkpoints(many, std::vector<int32_t>(70, 1), same, kept, -1, -1, 5);
         check(lens(kept) == L({10, 30, 40, 50, 60}) && lens(many) == L({20}),
               "slot_limit keeps the root and the latest turn ends up to that limit");
+
+        check(checkpoint_anchor(many) == many.size(),
+              "checkpoint_anchor returns checks.size() sentinel when no checkpoint is marked anchor");
+        std::vector<Ck> anchored{ck(10, R), ck(20, T), ck(30, P), ck(40, T), ck(50, T)};
+        check(checkpoint_anchor(anchored) == anchored.size(),
+              "checkpoint_anchor does not mistake the system root for a turn anchor");
+        anchored[1].anchor = true;
+        anchored[2].anchor = true;   // a stride is never selected as a turn anchor
+        check(checkpoint_anchor(anchored) == 1,
+              "checkpoint_anchor selects the marked non-stride turn anchor");
+        anchored[3].anchor = true;
+        check(checkpoint_anchor(anchored) == 3,
+              "checkpoint_anchor selects the latest marked anchor when multiple exist");
+
+        std::vector<Ck> dst{ck(10, R, 1), ck(20, T, 2)}, src_merge{ck(20, T, 9)};
+        src_merge[0].anchor = true;
+        merge_slot_checkpoints(src_merge, dst, same);
+        check(dst.size() == 2 && dst[1].anchor && dst[1].used == 9,
+              "merge_slot_checkpoints propagates anchor and fresher stamp onto matching prefixes");
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

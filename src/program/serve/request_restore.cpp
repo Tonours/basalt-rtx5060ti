@@ -392,6 +392,7 @@ Flow Request::restore() {
         }
     }
     mark_first_phase(FirstTokenTiming::Ram);
+    bool disk_cut = false;
     if (from_disk) {
         // The read is part of the restore: the `CONV restored_ms` figure, and the server's restore seconds, start here
         // rather than after the file has been read, or a restore from disk looks as quick as one from RAM.
@@ -443,6 +444,7 @@ Flow Request::restore() {
             incoming.emplace(std::move(image));
             in_tokens = on_disk.tokens;
             in_live = true;
+            disk_cut = !on_disk.live;
         }
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_adapter);
@@ -530,9 +532,10 @@ Flow Request::restore() {
             if (runtime_.checks.empty()) {
                 const BSlot& src = runtime_.bs[(size_t) slot_source];
                 const std::vector<ConvCheckpoint>& chain = slot_chain != nullptr ? *slot_chain : src.checks;
+                const auto& resumed_ids = slot_ck != nullptr && !copied_tail ? slot_ck->ids : src.ids;
+                const auto& resumed_imgs = slot_ck != nullptr && !copied_tail ? slot_ck->imgs : src.imgs;
                 const size_t root = slot_root_checkpoint(
-                    chain, slot_ck, slot_ck != nullptr ? slot_ck->ids : src.ids,
-                    slot_ck != nullptr ? slot_ck->imgs : src.imgs,
+                    chain, slot_ck, resumed_ids, resumed_imgs,
                     [this](const std::vector<ImgKey>& m, int64_t l) { return runtime_.imgs_below(m, l); },
                     [](const int32_t* a, size_t n_ids, const int32_t* b) {
                         return basalt::core::conversation_ids_equal(a, n_ids, b);
@@ -540,6 +543,14 @@ Flow Request::restore() {
                 if (root < chain.size()) {
                     runtime_.checks.push_back(chain[root]);
                     runtime_.checks.back().used = ++runtime_.check_clock;
+                }
+                if (slot_ck == nullptr || copied_tail) {
+                    const size_t anc = checkpoint_anchor(chain);
+                    if (anc < chain.size() && anc != root && &chain[anc] != slot_ck &&
+                        chain[anc].ids.size() < resumed_ids.size() && starts_with(chain[anc].ids, chain[anc].imgs)) {
+                        runtime_.checks.push_back(chain[anc]);
+                        runtime_.checks.back().used = ++runtime_.check_clock;
+                    }
                 }
             }
             if (slot_ck != nullptr) {
@@ -604,9 +615,12 @@ Flow Request::restore() {
         resume = in_tokens;
         from_live = in_live;
         retain_image();
-        if (incoming->recycle_segments)
-            runtime_.conversations->recycle_slot(std::move(*incoming),
-                runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) runtime_.live.size())));
+        if (incoming->recycle_segments) {
+            const size_t held = incoming->bytes();
+            runtime_.conversations->recycle_slot(
+                std::move(*incoming),
+                runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) runtime_.live.size()), held));
+        }
     }
     if (incoming) {
         drop_incoming();   // its running state and checkpoints are in the session now
@@ -664,7 +678,7 @@ Flow Request::restore() {
     mark_first_phase(FirstTokenTiming::Restore);
     // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it
     // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end
-    turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
+    turn_anchor = !from_live || disk_cut || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);

@@ -32,6 +32,7 @@ class ControlCancelTest(unittest.TestCase):
     def test_stop_during_prompt_read(self):
         cancel = threading.Event()
         eng = self._engine(["PP 256 4096 1 100.0", "PP 512 4096 2 100.0", "PP 768 4096 3 100.0", "DONE 0"])
+        eng.CONTROL_BEAT_S = 0.0
         gen = eng._control(cancel, lambda t: None)
         self.assertIsNone(next(gen))               # first PP line, nothing cancelled yet
         self.assertEqual(eng.sent, [])

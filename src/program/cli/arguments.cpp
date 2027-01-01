@@ -221,13 +221,16 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_prefault_mib: o.conversation_cache_prefault_mib = v.number; break;
     case Flag::conversation_cache_mib: o.conversation_cache_mib = v.number; break;
     case Flag::conversation_cache_page_lock: o.conversation_cache_page_lock = text == "on"; break;
-    case Flag::conversation_cache_min_free_mib: o.conversation_cache_min_free_mib = v.number; break;
+    case Flag::conversation_cache_min_free_mib:
+        o.conversation_cache_min_free_mib = v.number;
+        o.conversation_cache_min_free_given = true;
+        break;
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
     case Flag::conversation_cache_min_tokens: o.conversation_cache_min_tokens = (int) v.number; break;
     case Flag::conversation_idle_seconds: o.conversation_idle_seconds = (int) v.number; break;
     case Flag::conversation_cache_disk_min_tokens: o.conversation_cache_disk_min_tokens = (int) v.number; break;
-    case Flag::ram_reserve_mib: o.ram_reserve_mib = v.number; break;
+    case Flag::ram_reserve_mib: o.ram_reserve_mib = v.number; o.ram_reserve_given = true; break;
     case Flag::checkpoint_pool_mib: o.checkpoint_pool_mib = v.number; break;
     case Flag::conversation_cache_slots: o.conversation_cache_slots = (int) v.number; break;
     case Flag::conversation_cache_eviction:
@@ -378,6 +381,9 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         basalt::log::error("basalt", "--plan-reclaim-mib: only with --gpu-plan");
         return 2;
     }
+    o.conversation_cache_min_free_mib = resolve_conversation_cache_min_free_mib(
+        o.conversation_cache_min_free_given, o.conversation_cache_min_free_mib,
+        o.ram_reserve_given, o.ram_reserve_mib);
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");

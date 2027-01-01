@@ -20,6 +20,9 @@
 
 namespace basalt::program::grammar {
 
+struct JsonValue;
+struct RequestGrammar;
+
 struct PackVocab {
     std::shared_ptr<const Vocab> vocab;
     int32_t think_open = -1;          ///< the token that opens a thinking block, or -1
@@ -67,6 +70,7 @@ public:
     /// from the first answer token, the reply's thinking blocks pass (unless the request says "think": false) and the
     /// grammar holds the answer block.
     bool begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err);
+    bool begin(const JsonValue& grammar_req, const int64_t* prompt, size_t n_prompt, std::string& err);
     bool on() const { return on_; }
 
     /// Feeds out[first..rows) in order and returns the first row the grammar does not allow, or -1. The state has then
@@ -170,6 +174,7 @@ private:
     };
     enum class Hold { pass, refused, started };
 
+    bool begin_from(RequestGrammar rg, const int64_t* prompt, size_t n_prompt);
     // 1: fed, 0: not allowed
     bool feed(int32_t token) { return feed_state(state_, token); }
     bool feed_state(State& s, int32_t token) const;

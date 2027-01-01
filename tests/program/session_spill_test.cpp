@@ -8,6 +8,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/program/flag_rules.hpp"
 
 #include <algorithm>
 #include <array>
@@ -54,6 +55,8 @@ void fill_state_bytes(uint8_t* dst, size_t n, uint64_t seed) {
 
 struct FakeSession final : basalt::model::ModelSession {
     bool can_stream = true;
+    bool use_park_pool = false;
+    int64_t min_disk_tokens = 1;
     size_t run_bytes = 4096;
     size_t head_dim = 32;
     int save_cells_calls = 0;
@@ -87,18 +90,26 @@ struct FakeSession final : basalt::model::ModelSession {
     std::array<std::vector<uint8_t>, kLayers> v_buf_{};
 
     size_t row_bytes() const { return head_dim * 2; }
+    size_t layer_row_bytes(size_t l) const { return (use_park_pool && l == 0) ? 16384 : row_bytes(); }
 
     void write_cell(int64_t pos, int32_t tok) {
         if (pos < 0 || pos > 1000000) return;
-        const size_t rb = row_bytes();
-        const size_t end = (size_t) (pos + 1) * rb;
         for (size_t l = 0; l < kLayers; ++l) {
+            const size_t rb = layer_row_bytes(l);
+            const size_t end = (size_t) (pos + 1) * rb;
             if (k_buf_[l].size() < end) k_buf_[l].resize(end, 0);
             if (v_buf_[l].size() < end) v_buf_[l].resize(end, 0);
             uint64_t hk = mix64(acc_, ((uint64_t) pos << 8) | l);
             uint64_t hv = mix64(hk, (uint64_t) (uint32_t) tok ^ 0xa5a55a5aull);
             uint8_t* kp = k_buf_[l].data() + (size_t) pos * rb;
             uint8_t* vp = v_buf_[l].data() + (size_t) pos * rb;
+            if (rb > 256) {
+                std::memcpy(kp, &hk, sizeof(hk));
+                std::memcpy(vp, &hv, sizeof(hv));
+                std::memcpy(kp + rb - sizeof(hk), &hk, sizeof(hk));
+                std::memcpy(vp + rb - sizeof(hv), &hv, sizeof(hv));
+                continue;
+            }
             for (size_t j = 0; j < rb; ++j) {
                 if ((j & 7u) == 0 && j > 0) {
                     hk = mix64(hk, j);
@@ -111,11 +122,30 @@ struct FakeSession final : basalt::model::ModelSession {
     }
 
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
-    int64_t disk_min_tokens() const override { return 1; }
+    int64_t disk_min_tokens() const override { return min_disk_tokens; }
     bool streams_cells() const override { return can_stream; }
     size_t running_bytes() const override { return run_bytes; }
     size_t cells_bytes(int64_t positions) const override {
-        return (size_t) positions * kLayers * row_bytes() * 2;
+        size_t total = 0;
+        for (size_t l = 0; l < kLayers; ++l) total += (size_t) positions * layer_row_bytes(l) * 2;
+        return total;
+    }
+    size_t park_cells_bytes(int64_t positions, size_t& full_segments) const override {
+        full_segments = 0;
+        if (!use_park_pool) return cells_bytes(positions);
+        for (size_t l = 0; l < kLayers; ++l)
+            full_segments += 2 * (((size_t) positions * layer_row_bytes(l)) / basalt::core::ConversationBuffer::segment_bytes);
+        return cells_bytes(positions);
+    }
+    std::vector<size_t> park_prefault_sizes(int64_t positions) const override {
+        std::vector<size_t> sizes;
+        if (!use_park_pool || positions <= 0) return sizes;
+        for (size_t l = 0; l < kLayers; ++l) {
+            const size_t nbytes = (size_t) positions * layer_row_bytes(l);
+            basalt::core::ConversationBuffer::append_prefault_sizes(sizes, nbytes);
+            basalt::core::ConversationBuffer::append_prefault_sizes(sizes, nbytes);
+        }
+        return sizes;
     }
 
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& req) override {
@@ -178,21 +208,26 @@ struct FakeSession final : basalt::model::ModelSession {
     }
 
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
+        return save_park_cells(kv, positions, nullptr);
+    }
+
+    basalt::model::Result save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                          basalt::core::ConversationSegmentPool* pool) override {
         ++save_cells_calls;
-        const size_t nbytes = (size_t) positions * row_bytes();
         kv.clear();
         kv.reserve(kLayers);
         for (size_t l = 0; l < kLayers; ++l) {
+            const size_t nbytes = (size_t) positions * layer_row_bytes(l);
             if (k_buf_[l].size() < nbytes || v_buf_[l].size() < nbytes)
                 return {basalt::model::Status::Error, "KV cells shorter than positions"};
             basalt::core::ConversationKv layer;
             layer.format = 0;
             layer.cells = positions;
             layer.heads = 1;
-            layer.head_dim = (int64_t) head_dim;
+            layer.head_dim = (int64_t) (layer_row_bytes(l) / 2);
             layer.page_size = 1;
-            layer.k.resize(nbytes);
-            layer.v.resize(nbytes);
+            layer.k.resize_for_overwrite(nbytes, use_park_pool ? pool : nullptr);
+            layer.v.resize_for_overwrite(nbytes, use_park_pool ? pool : nullptr);
             layer.k.visit(0, nbytes, [&](uint8_t* dst, size_t c, size_t at) {
                 std::memcpy(dst, k_buf_[l].data() + at, c);
                 return true;
@@ -242,8 +277,8 @@ struct FakeSession final : basalt::model::ModelSession {
         if (positions < 0 || positions > 1000000 || kv.size() != kLayers) return {basalt::model::Status::Error, "wrong KV layer count"};
         ++restore_calls;
         last_restored_pos = positions;
-        const size_t nbytes = (size_t) positions * row_bytes();
         for (size_t l = 0; l < kLayers; ++l) {
+            const size_t nbytes = (size_t) positions * layer_row_bytes(l);
             k_buf_[l].resize(nbytes);
             v_buf_[l].resize(nbytes);
             if (!kv[l].k.read(k_buf_[l].data(), 0, nbytes) || !kv[l].v.read(v_buf_[l].data(), 0, nbytes))
@@ -728,6 +763,192 @@ void test_refused_park_keeps_superseded_prefix(bool oversized) {
     CHECK(e.rt->live.size() == 5);
 }
 
+void test_ram_reserve_floor_coupling_and_pool_credit() {
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr size_t kSeg = basalt::core::ConversationBuffer::segment_bytes;
+    struct RestoreReserve {
+        uint64_t prev = basalt::platform::ram_reserve();
+        ~RestoreReserve() { basalt::platform::set_ram_reserve(prev); }
+    } restore;
+
+    // 1. Floor coupling to --ram-reserve-mib 512 and override by explicit --conversation-cache-min-free-mib.
+    EngineCfg cfg;
+    cfg.disk_mib = 0;
+    EngineInstance e(cfg);
+    e.sess->use_park_pool = true;
+    e.opts.conversation_cache_min_tokens = 1;
+    e.opts.conversation_cache_min_free_mib = basalt::model::flag_default::conversation_cache_min_free_mib;
+    e.opts.ram_reserve_mib = 512;
+    e.opts.ram_reserve_given = true;
+    basalt::platform::set_ram_reserve(512 * kMiB);
+    const auto coupled = e.rt->untiered_park_floor();
+    CHECK(e.rt->park_min_free_bytes() == 512 * kMiB && coupled.host == 512 * kMiB && coupled.cgroup == 512 * kMiB);
+    basalt::platform::HostMemory tight{};
+    tight.host_available = tight.host_pinnable = tight.available = tight.pinnable = 1800 * kMiB;
+    const auto r_coupled = basalt::core::conversation_memory_reading(tight, coupled);
+    CHECK(r_coupled.floor == 512 * kMiB &&
+          (bool) basalt::core::conversation_admission(true, 512 * kMiB, r_coupled.available, 0, r_coupled.floor));
+    e.opts.conversation_cache_min_free_mib = 3072;
+    e.opts.conversation_cache_min_free_given = true;
+    CHECK(e.rt->park_min_free_bytes() == 3072 * kMiB && e.rt->untiered_park_floor().host == 3072 * kMiB);
+    const auto r_override = basalt::core::conversation_memory_reading(tight, e.rt->untiered_park_floor());
+    CHECK(!basalt::core::conversation_admission(true, 512 * kMiB, r_override.available, 0, r_override.floor));
+
+    // 2. check_park_pool_ram() retention and pool_bytes() credit during RAM admission.
+    e.opts.conversation_cache_min_free_mib = basalt::model::flag_default::conversation_cache_min_free_mib;
+    e.opts.conversation_cache_min_free_given = false;
+    e.rt->conversations.emplace(48 * kMiB, 4);
+    e.rt->bs.resize(1);
+    auto seed_pool = [&] {
+        e.rt->conversations->segment_pool().clear(false);
+        for (int i = 0; i < 2; ++i) {
+            basalt::core::ConversationBuffer seg;
+            seg.resize(kSeg, (uint8_t) (i + 1));
+            e.rt->conversations->segment_pool().recycle(seg, 2 * kSeg);
+        }
+        CHECK(e.rt->conversations->pool_bytes() == 2 * kSeg);
+    };
+    seed_pool();
+    const auto reading0 = basalt::core::conversation_memory_reading(e.rt->untiered_park_floor());
+    CHECK(reading0.has_value());
+    if (!reading0 || reading0->available <= 544 * kMiB) return;
+    CHECK(e.rt->check_park_pool_ram() && e.rt->conversations->pool_bytes() == 2 * kSeg);
+    e.opts.conversation_cache_min_free_mib = (int64_t) ((reading0->available >> 20) + 256);
+    e.opts.conversation_cache_min_free_given = true;
+    CHECK(!e.rt->check_park_pool_ram() && e.rt->conversations->pool_bytes() == 0);
+    // 1,024 live tokens -> 2 * 16 MiB full segments + ~1.4 MiB tails; 16 MiB headroom rejects uncredited capture.
+    e.run_gen(1, make_tokens(1024, 31));
+    const auto live_copy = e.rt->live;
+    bool uncredited_refused = false, credited_parked = false, replacement_parked = false;
+    for (int attempt = 0; attempt < 5 && !uncredited_refused; ++attempt) {
+        const auto cur = basalt::core::conversation_memory_reading(basalt::core::ConversationFloor{});
+        if (!cur || cur->available < 64 * kMiB) break;
+        e.opts.conversation_cache_min_free_mib = (int64_t) ((cur->available >> 20) - 16);
+        e.opts.conversation_cache_min_free_given = true;
+        e.rt->clear_park_refusal(-1);
+        (void) e.rt->park_idle_slot(-1);
+        uncredited_refused = e.rt->conversations->size() == 0 && e.rt->live == live_copy;
+    }
+    CHECK(uncredited_refused);
+    for (int attempt = 0; attempt < 5 && !credited_parked; ++attempt) {
+        seed_pool();
+        const auto cur = basalt::core::conversation_memory_reading(basalt::core::ConversationFloor{});
+        if (!cur || cur->available < 64 * kMiB) break;
+        e.opts.conversation_cache_min_free_mib = (int64_t) ((cur->available >> 20) - 16);
+        e.opts.conversation_cache_min_free_given = true;
+        CHECK(e.rt->park_recycle_limit(2, 2 * kSeg) == 2 * kSeg);
+        e.rt->clear_park_refusal(-1);
+        (void) e.rt->park_idle_slot(-1);
+        credited_parked = e.rt->conversations->size() == 1 && e.rt->live.empty() && e.rt->conversations->pool_bytes() == 0;
+    }
+    CHECK(credited_parked);
+    // Tiered replacement in park_current recycles the evicted entry's 2 * 16 MiB segments and admits under 16 MiB headroom.
+    e.opts.conversation_cache_min_free_mib = 0;
+    e.run_gen(1, make_tokens(1024, 53));
+    auto next_turn = e.rt->live;
+    next_turn.push_back(99);
+    for (int attempt = 0; attempt < 5 && !replacement_parked; ++attempt) {
+        const auto cur = basalt::core::conversation_memory_reading(basalt::core::ConversationFloor{});
+        if (!cur || cur->available < 64 * kMiB) break;
+        e.opts.conversation_cache_min_free_mib = (int64_t) ((cur->available >> 20) - 16);
+        e.opts.conversation_cache_min_free_given = true;
+        CHECK(e.rt->park_current(0, 0));
+        replacement_parked = e.rt->conversations->size() == 1 &&
+                             e.rt->conversations->best(next_turn, {}, 0).tokens == 1024;
+    }
+    CHECK(replacement_parked);
+}
+
+void test_disk_fallback_below_model_floor(const std::string& base_dir) {
+    const auto prompt_a = make_tokens(2016, 101);   // 2,016 + 32 - 1 = 2,047 live tokens (< 8,192 model disk floor)
+    const auto prompt_b = make_tokens(2016, 202);
+    const auto extra64 = make_tokens(64, 303);
+    auto make_sub8k = [](const std::string& dir, int disk_min = -1, int64_t min_free = 0) {
+        EngineCfg cfg;
+        cfg.cache_dir = dir;
+        cfg.disk_mib = 256;
+        auto inst = std::make_unique<EngineInstance>(cfg);
+        inst->sess->min_disk_tokens = 8192;
+        inst->opts.conversation_cache_disk_min_tokens = disk_min;
+        inst->opts.conversation_cache_min_tokens = 256;
+        inst->opts.conversation_cache_mib = 32;
+        inst->opts.conversation_cache_min_free_mib = min_free;
+        inst->opts.conversation_cache_min_free_given = min_free > 0;
+        inst->rt->conversations.emplace(32u << 20, 4);
+        inst->rt->conversations->set_spill(true);
+        inst->rt->bs.resize(1);
+        return inst;
+    };
+
+    // 1. to_ram == true skips disk write below 8,192 tokens, then at_exit spills to disk and restores on restart.
+    const std::string dir1 = base_dir + "-sub8k-ram-then-exit";
+    remove_dir(dir1);
+    std::vector<int32_t> reply_a;
+    {
+        auto e = make_sub8k(dir1);
+        reply_a = e->run_gen(32, prompt_a);
+        CHECK(e->rt->spill_to_disk(/*at_exit=*/false, 1) == 0 && e->rt->disk.stats().written == 0);
+        (void) e->run_gen(32, prompt_b);
+        e->rt->disk.flush();
+        CHECK(e->rt->conversations->size() == 1 && e->rt->disk.stats().written == 0);
+        (void) e->rt->park_idle_slot(-1);
+        e->rt->disk.flush();
+        CHECK(e->rt->conversations->size() == 2 && e->rt->disk.stats().written == 0);
+        e->quit();
+        CHECK(e->rt->disk.stats().written == 2);
+    }
+    {
+        auto reopened = make_sub8k(dir1);
+        std::vector<int32_t> follow = prompt_a;
+        follow.insert(follow.end(), reply_a.begin(), reply_a.end());
+        follow.insert(follow.end(), extra64.begin(), extra64.end());
+        (void) reopened->run_gen(16, follow);
+        CHECK(reopened->sess->restore_calls == 1 && reopened->sess->last_restored_pos == 2015);
+        reopened->quit();
+    }
+    remove_dir(dir1);
+
+    // 2. !to_ram falls back to disk for 2,047-token conversations across park_current, park_idle_slot, and pool_park.
+    for (int which = 0; which < 3; ++which) {
+        const std::string dir = base_dir + "-sub8k-fb-" + std::to_string(which);
+        remove_dir(dir);
+        {
+            auto e = make_sub8k(dir, -1, INT32_MAX);
+            const auto ra = e->run_gen(32, prompt_a);
+            if (which == 0) (void) e->run_gen(16, prompt_b);
+            else if (which == 1) { (void) e->rt->park_idle_slot(-1); CHECK(e->rt->live.empty()); }
+            else { CHECK(e->rt->pool_park(-1, /*yield=*/true) && e->rt->live.empty()); }
+            e->rt->disk.flush();
+            CHECK(e->rt->conversations->size() == 0 && e->rt->disk.stats().written == 1);
+            std::vector<int32_t> follow = prompt_a;
+            follow.insert(follow.end(), ra.begin(), ra.end());
+            follow.insert(follow.end(), extra64.begin(), extra64.end());
+            (void) e->run_gen(16, follow);
+            CHECK(e->sess->restore_calls == 1 && e->sess->last_restored_pos == 2015);
+        }
+        remove_dir(dir);
+    }
+
+    // 3. Explicit --conversation-cache-disk-min-tokens (4,096) and --conversation-cache-min-tokens (256) are honored.
+    const std::string dir3 = base_dir + "-sub8k-explicit";
+    remove_dir(dir3);
+    {
+        auto e = make_sub8k(dir3, 4096, INT32_MAX);
+        (void) e->run_gen(32, prompt_a);
+        CHECK(!e->rt->pool_park(-1, /*yield=*/true) && e->rt->live_ok && !e->rt->live.empty());
+        CHECK(!e->rt->park_idle_slot(-1));
+        e->quit();
+        CHECK(e->rt->disk.stats().written == 0);
+    }
+    {
+        auto short_conv = make_sub8k(dir3, -1, INT32_MAX);
+        (void) short_conv->run_gen(16, make_tokens(112, 404));   // 127 tokens < 256 min_tokens
+        short_conv->quit();
+        CHECK(short_conv->rt->disk.stats().written == 0);
+    }
+    remove_dir(dir3);
+}
+
 }  // namespace
 
 int main() {
@@ -753,6 +974,8 @@ int main() {
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
     test_refused_park_keeps_superseded_prefix(true);
     test_refused_park_keeps_superseded_prefix(false);
+    test_ram_reserve_floor_coupling_and_pool_credit();
+    test_disk_fallback_below_model_floor(base_dir);
     for (bool pool : {false, true}) {
         const auto dir = base_dir + "-idle";
         test_idle_park(dir, pool, true, ParkMode::Auto, 128, true);

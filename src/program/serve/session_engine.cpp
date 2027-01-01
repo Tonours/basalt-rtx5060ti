@@ -189,6 +189,7 @@ bool SessionRuntime::read_window_ready() {
 
 bool SessionRuntime::beside_window_ready() {
     if ((halted() && !(stop_req.load() && !stdin_lost.load() && !ram_stopped())) || !batch_on()) return false;
+    answer_left();
     std::lock_guard<std::mutex> lk(in_mu);
     return prompt_read_queue(in_lines, bs);
 }

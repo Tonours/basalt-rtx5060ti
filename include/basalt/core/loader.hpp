@@ -182,12 +182,43 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-/// Minimum range and free-RAM margin required before a load uses and retains the OS page cache.
+/// A sub-range of a device file read mirrored directly from staging into a host item's destination.
+struct MirrorSpan {
+    uint64_t dev_off = 0;    ///< byte offset within the device item
+    uint64_t len = 0;        ///< bytes copied from the device item's staging buffer
+    uint64_t host_off = 0;   ///< byte offset within the host item
+    uint8_t* dst = nullptr;  ///< host destination address for `dev_off`
+    size_t host_item = 0;    ///< index of the host item in the plan
+};
+
+/// A non-mirrored sub-range of a host file read that still reads from the file.
+struct HostReadRange {
+    uint64_t off = 0;   ///< byte offset within the host item
+    uint64_t len = 0;   ///< bytes to read from the file
+};
+
+/// Result of splitting host file reads against overlapping device file reads in the same plan.
+struct MirrorPlan {
+    std::vector<std::vector<MirrorSpan>> device_mirrors;   ///< indexed by device item
+    std::vector<std::vector<HostReadRange>> host_gaps;     ///< indexed by host item (populated when mirrored_bytes[i] > 0)
+    std::vector<uint64_t> mirrored_bytes;                  ///< bytes of each host item covered by device_mirrors
+};
+
+/// Matches host `Conv::Copy` file reads against overlapping device `Conv::Copy` file reads in the same file, splitting
+/// partially overlapping host items into mirrored spans (copied from device staging) and non-mirrored file-read gaps.
+MirrorPlan plan_host_mirrors(const std::vector<LoadItem>& items);
+
+/// Minimum range and free-RAM margins required before a load uses and retains the OS page cache.
+/// Loads that also place weights in host RAM (`extra_host_bytes > 0`) keep a larger margin (`kPageCacheMarginBytes`)
+/// so cached file pages do not contend with resident host allocations; VRAM-only loads (`extra_host_bytes == 0`)
+/// allocate no weight RAM and require only `kVramOnlyPageCacheMarginBytes`.
 inline constexpr uint64_t kPageCacheMinBytes = 1ull << 30;
 inline constexpr uint64_t kPageCacheMarginBytes = 32ull << 30;
+inline constexpr uint64_t kVramOnlyPageCacheMarginBytes = 8ull << 30;
 
 /// Pure headroom predicate: true when `file_bytes` is at least kPageCacheMinBytes and both `available_bytes` and
-/// `cgroup_limit_bytes` cover `file_bytes + extra_host_bytes + kPageCacheMarginBytes` without overflow.
+/// `cgroup_limit_bytes` cover `file_bytes + extra_host_bytes + margin` without overflow, where `margin` is
+/// `kVramOnlyPageCacheMarginBytes` when `extra_host_bytes == 0` and `kPageCacheMarginBytes` otherwise.
 bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
                      uint64_t available_bytes, uint64_t cgroup_limit_bytes);
 

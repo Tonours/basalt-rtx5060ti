@@ -44,6 +44,7 @@ constexpr int kHistoryRows = 40;   // the MTP rows of the slots of one draft_bat
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
 constexpr int kAdaptedRows = 1024;   // the rows of a prompt chunk whose MLP goes at a time when an adapter changes it
+constexpr int kStopEvery = 4;      // blocks between looks for a stop inside a prompt pass
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
@@ -396,7 +397,7 @@ private:
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = 0,
+    bool body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = 0,
               int64_t prompt_end = 0, const std::function<void(size_t)>& progress = {});
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);

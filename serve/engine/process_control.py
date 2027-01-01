@@ -5,6 +5,7 @@ import queue
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
@@ -54,6 +55,47 @@ class WakeEvent(threading.Event):
                 fn()
             except Exception:
                 pass
+
+
+@dataclass(frozen=True)
+class _CtlOutcome:
+    """Immutable snapshot of a control-channel run handed from its pump thread before releasing `ctl`."""
+    kind: str                       # "solo" | "solo_yielded" | "badm" | "wait" | "yielded" | "gone" | "error"
+    cont: bool = False
+    received: int = 0
+    yielded_read: tuple | None = None
+    ctl_epoch: int = 0
+    passed_delta: int = 0
+    reserved: int | None = None
+    reserved_gen: int | None = None
+    run: object = None
+    exc: BaseException | None = None
+
+
+class _CombinedEvent:
+    """Set when either the caller's cancel event or an internal generator-close abort event fires."""
+
+    def __init__(self, primary, secondary: WakeEvent) -> None:
+        self._a, self._b = primary, secondary
+
+    def is_set(self) -> bool:
+        return self._a.is_set() or self._b.is_set()
+
+    def set(self) -> None:
+        self._a.set()
+
+    def clear(self) -> None:
+        self._a.clear()
+
+    def add_callback(self, fn) -> None:
+        if hasattr(self._a, "add_callback"):
+            self._a.add_callback(fn)
+        self._b.add_callback(fn)
+
+    def remove_callback(self, fn) -> None:
+        if hasattr(self._a, "remove_callback"):
+            self._a.remove_callback(fn)
+        self._b.remove_callback(fn)
 
 
 def _attach_wake(ev, q: queue.Queue):
@@ -507,11 +549,13 @@ class EngineControl:
         self._kill_silent(proc)
         return EngineSilent(f"{what}; the server ended the engine")
 
-    def _control(self, cancel, on_token, stop_when=None, idle=None, stop_soon=None, prompt_len=0):
+    CONTROL_BEAT_S = 10.0
+
+    def _control(self, cancel, on_token, stop_when=None, idle=None, stop_soon=None, prompt_len=0, born=None):
         """Read the control lines of a GEN/BGEN, yielding None as heartbeat and False per token (on_token gets the id).
         Ends at DONE (solo) or BADM; `stop_when()` true sends STOP once, and so does `stop_soon` once set (checked
-        as well whenever the consumer comes back). `idle()` runs whenever no line came for 0.5 s: a prompt read
-        beside the slots' windows sends no progress line."""
+        as well whenever the consumer comes back). `idle()` runs whenever no line came for 0.5 s and on each PP/PL
+        line so prefix progress and BYIELD do not wait for the keep-alive interval."""
         stopped = False
         proc, lines = getattr(self, "proc", None), self.lines
         clock = ProgressDeadline(self.silence_s, prompt_len)
@@ -522,6 +566,9 @@ class EngineControl:
         detach_stop = _attach_wake(stop_soon, lines)
         try:
             while True:
+                if born is not None and (self.gen != born or not self.alive()):
+                    self._end_read()
+                    return
                 if not stopped and stop_soon is not None and stop_soon.is_set() and self._ctl_mode == "solo":
                     self._send("STOP")
                     stopped = True
@@ -534,18 +581,20 @@ class EngineControl:
                     self._ctl_erred = True
                     raise self._batch_timeout(proc, "the engine stopped answering a batch admission or solo run")
                 if line is _NO_LINE:                 # no line within the wait: heartbeat/idle only
+                    if born is not None and (self.gen != born or not self.alive()):
+                        self._end_read()
+                        return
                     if cancel.is_set() and not stopped:
                         self._send("STOP")
                         stopped = True
                     if idle is not None:
                         idle()
-                    if time.monotonic() - beat >= 10.0:
+                    if time.monotonic() - beat >= self.CONTROL_BEAT_S:
                         beat = time.monotonic()
                         yield None
                     continue
                 if line is _WAKE:
                     continue
-                beat = time.monotonic()
                 pump.note_line()
                 if line is None:
                     raise self._died()
@@ -553,6 +602,7 @@ class EngineControl:
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
+                    beat = time.monotonic()
                     if self.progress is not None:
                         self._end_read()
                     clock.token()
@@ -573,7 +623,11 @@ class EngineControl:
                         # stop during the prompt read, not after the first token
                         self._send("STOP")
                         stopped = True
-                    yield None
+                    if idle is not None:
+                        idle()
+                    if time.monotonic() - beat >= self.CONTROL_BEAT_S:
+                        beat = time.monotonic()
+                        yield None
                 elif line.startswith("PL "):
                     self._note_live(line)
                     f = line.split()
@@ -583,7 +637,11 @@ class EngineControl:
                     if not stopped and cancel.is_set():
                         self._send("STOP")
                         stopped = True
-                    yield None
+                    if idle is not None:
+                        idle()
+                    if time.monotonic() - beat >= self.CONTROL_BEAT_S:
+                        beat = time.monotonic()
+                        yield None
                 elif line.startswith("RESUME "):
                     self._note_resume(line)
                     f = line.split()

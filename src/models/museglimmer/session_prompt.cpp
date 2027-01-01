@@ -78,6 +78,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         m_.pair_encoder().release();
     }
     std::vector<PromptPath::PictureRows> pics;    // the piece's
+    bool aborted = false;
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
         const bool stop = r.stop && r.stop();
@@ -97,12 +98,15 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int next = pipeline && (!drafted || taps_wait) && !stop && left > kRows ? std::min(grid, left) : 0;
             const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
             const bool kv_only = true;
+            bool completed = true;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics);
+                else completed = sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics, r.stop);
                 staged = next > 0;
-                if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
-                else if (ds_) note_skip(*ds_, at, n);
+                if (completed) {
+                    if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                    else if (ds_) note_skip(*ds_, at, n);
+                }
             } catch (const std::exception& e) {
                 drain_split_prompt_error(e.what());
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
@@ -110,6 +114,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (const cudaError_t e = cudaStreamSynchronize(ps); e != cudaSuccess)
                 return {model::Status::Error, core::cuda_error_message("museglimmer", "the prompt failed", e)};
+            if (!completed) {
+                head_rows_ = 0;
+                aborted = true;
+                break;
+            }
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
@@ -143,7 +152,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, core::cuda_error_message("museglimmer", "the prompt failed at the final sync", e)};
     if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
-    stale_ = false;
+    if (!aborted) stale_ = false;
     return {};
 }
 

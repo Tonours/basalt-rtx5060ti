@@ -2,6 +2,7 @@
 #include "basalt/program/grammar/grammar.hpp"
 
 #include "grammar_arena.hpp"
+#include "grammar_cache.hpp"
 #include "grammar_pattern_set.hpp"
 
 #include <algorithm>
@@ -84,6 +85,7 @@ void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_
     if (start_node + 1 >= end_node) return;
 
     Arena& a = *arena_;
+    a.ensure_init();
     const Grammar& g = *g_;
     const uint16_t* ascii_cls = g.ascii_classes();
     const size_t depth_cap = (size_t) v.max_depth_ + 1;
@@ -418,6 +420,42 @@ void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std:
     walk_range<false>(v, 0, root_set_id, u, out);
 }
 
+void GrammarState::compute_active_mask(const Vocab& vocab, std::vector<uint32_t>& dst) const {
+    const size_t n = vocab.size();
+    const size_t n_words = bitmask_words(n);
+    Arena& a = *arena_;
+    dst.assign(n_words, 0u);
+    if (set_id_ != 0) walk(vocab, set_id_, utf8_, dst);
+    const bool has_token = utf8_.n_remain == 0 && set_id_ != 0 && a.set_has_token(set_id_);
+    if (has_token) {
+        for (uint32_t s : a.set_at(set_id_)) {
+            if (s == 0 || !a.is_token(a.node_at(s).elem)) continue;
+            const Element& t = a.el(a.node_at(s).elem);
+            if (t.type == ElemType::TokenNot) {
+                for (size_t id = 0; id < n; ++id) {
+                    if (id != t.value && !vocab.bytes((int32_t) id).empty())
+                        dst[id >> 5] |= 1u << (unsigned) (id & 31u);
+                }
+            }
+        }
+    }
+    const bool end_ok = accepting();
+    for (int32_t e : vocab.end_ids()) {
+        if (e < 0 || (size_t) e >= n) continue;
+        const uint32_t bit = 1u << (unsigned) ((uint32_t) e & 31u);
+        if (end_ok) dst[(size_t) e >> 5] |= bit;
+        else dst[(size_t) e >> 5] &= ~bit;
+    }
+    if (has_token) {
+        for (uint32_t s : a.set_at(set_id_)) {
+            if (s == 0 || !a.is_token(a.node_at(s).elem)) continue;
+            const Element& t = a.el(a.node_at(s).elem);
+            if (t.type == ElemType::Token && t.value < n)
+                dst[(size_t) t.value >> 5] |= 1u << (unsigned) (t.value & 31u);
+        }
+    }
+}
+
 const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<uint32_t>& scratch, bool use_cache) const {
     const size_t n = vocab.size();
     const size_t n_words = bitmask_words(n);
@@ -427,94 +465,12 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
             if ((n & 31u) != 0u) scratch.back() &= (1u << (unsigned) (n & 31u)) - 1u;
             return scratch.data();
         }
+        Arena& a = *arena_;
+        const CompiledBundle& bundle = a.bundle_for(vocab, g_, triggers_, patterns_);
         const bool has_words = std::any_of(triggers_.words.begin(), triggers_.words.end(),
                                            [](const std::string& w) { return !w.empty(); });
         if (has_words && !patterns_) {
-            Arena& a = *arena_;
-            Arena::WordCache* wc = nullptr;
-            for (Arena::WordCache& c : a.word_caches) {
-                if (c.vocab == vocab.id()) {
-                    c.used = ++a.tick;
-                    wc = &c;
-                    break;
-                }
-            }
-            if (!wc) {
-                if (a.word_caches.size() < Arena::kWordCache) {
-                    a.word_caches.emplace_back();
-                    wc = &a.word_caches.back();
-                } else {
-                    auto oldest = std::min_element(
-                        a.word_caches.begin(), a.word_caches.end(),
-                        [](const Arena::WordCache& x, const Arena::WordCache& y) { return x.used < y.used; });
-                    *oldest = Arena::WordCache{};
-                    wc = &*oldest;
-                }
-                wc->vocab = vocab.id();
-                wc->used = ++a.tick;
-                wc->base_mask.assign(n_words, ~0u);
-                if ((n & 31u) != 0u) wc->base_mask.back() &= (1u << (unsigned) (n & 31u)) - 1u;
-
-                const int32_t rset = root_set();
-                const int32_t wrset = word_root_set();
-                auto is_trigger_tok = [&](int32_t id) {
-                    return !triggers_.tokens.empty() &&
-                           std::find(triggers_.tokens.begin(), triggers_.tokens.end(), id) != triggers_.tokens.end();
-                };
-
-                size_t min_word_len = SIZE_MAX;
-                wc->words.resize(triggers_.words.size());
-                for (size_t wi = 0; wi < triggers_.words.size(); ++wi) {
-                    const std::string& w = triggers_.words[wi];
-                    if (w.empty()) continue;
-                    if (w.size() < min_word_len) min_word_len = w.size();
-                    Arena::WordCache::WordInfo& info = wc->words[wi];
-                    int32_t st = wrset;
-                    Utf8 u;
-                    if (st != 0 && feed(w, st, u)) {
-                        info.after_set = st;
-                        info.after_utf8 = u;
-                    }
-                    info.suffix_node.assign(w.size(), 0u);
-                    for (size_t k = 1; k < w.size(); ++k)
-                        info.suffix_node[k] = find_trie_node(vocab, std::string_view(w).substr(k));
-                }
-
-                // Mask out tokens whose own bytes contain a trigger word and fail the grammar immediately.
-                for (size_t id = 0; id < n; ++id) {
-                    if (is_trigger_tok((int32_t) id)) continue;
-                    const std::string& b = vocab.bytes((int32_t) id);
-                    if (b.size() < min_word_len) continue;
-                    size_t min_q = std::string::npos;
-                    for (const std::string& w : triggers_.words) {
-                        if (w.empty() || b.size() < w.size()) continue;
-                        const size_t q = b.find(w);
-                        if (q != std::string::npos && q < min_q) min_q = q;
-                    }
-                    if (min_q == std::string::npos) continue;
-                    int32_t st = wrset;
-                    Utf8 u;
-                    if (st == 0 || !feed(std::string_view(b).substr(min_q), st, u))
-                        wc->base_mask[id >> 5] &= ~(1u << (unsigned) (id & 31u));
-                }
-
-                for (int32_t t : triggers_.tokens) {
-                    if (t < 0 || (size_t) t >= n) continue;
-                    int32_t st = rset;
-                    Utf8 u;
-                    const bool ok = advance(st, u, vocab.bytes(t), t);
-                    wc->token_checks.push_back({t, ok});
-                    const uint32_t bit = 1u << (unsigned) ((uint32_t) t & 31u);
-                    if (ok) wc->base_mask[(size_t) t >> 5] |= bit;
-                    else wc->base_mask[(size_t) t >> 5] &= ~bit;
-                }
-
-                // Vocab omits end_ids from its trie, so track any end_id with non-empty text for boundary checks.
-                for (int32_t e : vocab.end_ids()) {
-                    if (e < 0 || (size_t) e >= n || is_trigger_tok(e)) continue;
-                    if (!vocab.bytes(e).empty()) wc->non_empty_end_ids.push_back(e);
-                }
-            }
+            const Arena::WordCache& wc = bundle.ensure_word_cache(vocab);
 
             // Collect active boundary overlaps where a suffix of tail_ matches a proper prefix of a trigger word.
             struct Overlap {
@@ -533,7 +489,7 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
                     const std::string& w = triggers_.words[wi];
                     if (w.size() <= 1) continue;
                     const size_t max_k = (std::min)(prev_tail, w.size() - 1);
-                    const Arena::WordCache::WordInfo& info = wc->words[wi];
+                    const Arena::WordCache::WordInfo& info = wc.words[wi];
                     for (size_t k = 1; k <= max_k; ++k) {
                         if (tail_.compare(prev_tail - k, k, w, 0, k) != 0) continue;
                         has_any_boundary = true;
@@ -551,14 +507,14 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
                 }
             }
 
-            const bool need_end_check = has_any_boundary && !wc->non_empty_end_ids.empty();
+            const bool need_end_check = has_any_boundary && !wc.non_empty_end_ids.empty();
             if (n_ov == 0 && !need_end_check) {
-                if (use_cache) return wc->base_mask.data();
-                scratch = wc->base_mask;
+                if (use_cache) return wc.base_mask.data();
+                scratch = wc.base_mask;
                 return scratch.data();
             }
 
-            scratch = wc->base_mask;
+            scratch = wc.base_mask;
             if (n_ov > 0) {
                 Overlap* ovs = heap_ov.empty() ? stack_ov : heap_ov.data();
                 if (n_ov > 1) {
@@ -588,7 +544,7 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
             if (need_end_check) {
                 const int32_t wrset = word_root_set();
                 std::string buf = tail_;
-                for (int32_t id : wc->non_empty_end_ids) {
+                for (int32_t id : wc.non_empty_end_ids) {
                     const std::string& b = vocab.bytes(id);
                     buf.resize(prev_tail);
                     buf.append(b.data(), b.size());
@@ -609,11 +565,23 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
                 }
             }
 
-            for (const Arena::WordCache::TokenCheck& tc : wc->token_checks) {
+            for (const Arena::WordCache::TokenCheck& tc : wc.token_checks) {
                 const uint32_t bit = 1u << (unsigned) ((uint32_t) tc.id & 31u);
                 if (tc.ok) scratch[(size_t) tc.id >> 5] |= bit;
                 else scratch[(size_t) tc.id >> 5] &= ~bit;
             }
+            return scratch.data();
+        }
+        if (!patterns_) {
+            const std::vector<uint32_t>& tm = bundle.ensure_token_only_mask(vocab);
+            if (use_cache) return tm.data();
+            scratch = tm;
+            return scratch.data();
+        }
+        if (patterns_->all_have_prefix && tail_.empty()) {
+            const Arena::PatternCache& pc = bundle.ensure_pattern_cache(vocab);
+            if (use_cache) return pc.empty_tail_mask.data();
+            scratch = pc.empty_tail_mask;
             return scratch.data();
         }
         scratch.assign(n_words, ~0u);
@@ -626,7 +594,6 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
             if (!advance(st, u, vocab.bytes(t), t))
                 scratch[(size_t) t >> 5] &= ~(1u << ((uint32_t) t & 31u));
         }
-        if (!patterns_) return scratch.data();
         std::string buf = tail_;
         const size_t prev_tail = buf.size();
         auto is_trigger_tok = [&](int32_t id) {
@@ -675,57 +642,9 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
             if (!ok) scratch[id >> 5] &= ~(1u << (unsigned) (id & 31u));
         };
         if (patterns_->all_have_prefix) {
-            Arena& a = *arena_;
-            Arena::PatternCache* pc = nullptr;
-            for (Arena::PatternCache& c : a.pattern_caches) {
-                if (c.vocab == vocab.id()) {
-                    c.used = ++a.tick;
-                    pc = &c;
-                    break;
-                }
-            }
-            if (!pc) {
-                if (a.pattern_caches.size() < Arena::kPatternCache) {
-                    a.pattern_caches.emplace_back();
-                    pc = &a.pattern_caches.back();
-                } else {
-                    auto oldest = std::min_element(
-                        a.pattern_caches.begin(), a.pattern_caches.end(),
-                        [](const Arena::PatternCache& x, const Arena::PatternCache& y) { return x.used < y.used; });
-                    *oldest = Arena::PatternCache{};
-                    pc = &*oldest;
-                }
-                pc->vocab = vocab.id();
-                pc->used = ++a.tick;
-                for (const std::string& w : triggers_.words) {
-                    if (!w.empty()) pc->reqs.push_back({w, w.size(), {}});
-                }
-                for (size_t i = 0; i < patterns_->literal_prefix.size(); ++i) {
-                    pc->reqs.push_back({patterns_->literal_prefix[i], patterns_->max_bytes[i], {}});
-                }
-                for (Arena::PatternCache::ReqInfo& ri : pc->reqs) {
-                    for (size_t k = 1; k < ri.req.size(); ++k) {
-                        const uint32_t node = find_trie_node(vocab, std::string_view(ri.req).substr(k));
-                        if (node != 0) ri.suffixes.push_back({k, node});
-                    }
-                }
-                for (size_t id = 0; id < n; ++id) {
-                    const std::string& b = vocab.bytes((int32_t) id);
-                    if (b.empty()) continue;
-                    for (const Arena::PatternCache::ReqInfo& ri : pc->reqs) {
-                        if (b.size() >= ri.req.size() && b.find(ri.req) != std::string::npos) {
-                            pc->contain_ids.push_back((int32_t) id);
-                            break;
-                        }
-                    }
-                }
-                for (int32_t e : vocab.end_ids()) {
-                    if (e < 0 || (size_t) e >= n || is_trigger_tok(e)) continue;
-                    if (!vocab.bytes(e).empty()) pc->non_empty_end_ids.push_back(e);
-                }
-            }
+            const Arena::PatternCache& pc = bundle.ensure_pattern_cache(vocab);
             bool full_scan = false;
-            for (const Arena::PatternCache::ReqInfo& ri : pc->reqs) {
+            for (const Arena::PatternCache::ReqInfo& ri : pc.reqs) {
                 const size_t lo = ri.max_bytes > 0 && prev_tail >= ri.max_bytes - 1 ? prev_tail - (ri.max_bytes - 1) : 0;
                 if (tail_.find(ri.req, lo) != std::string::npos) {
                     full_scan = true;
@@ -733,12 +652,12 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
                 }
             }
             if (!full_scan) {
-                for (int32_t id : pc->contain_ids) check_candidate((size_t) id);
-                for (int32_t id : pc->non_empty_end_ids) check_candidate((size_t) id);
+                for (int32_t id : pc.contain_ids) check_candidate((size_t) id);
+                for (int32_t id : pc.non_empty_end_ids) check_candidate((size_t) id);
                 if (prev_tail > 0) {
                     const Vocab::Node* nodes = vocab.nodes_.data();
                     const uint32_t* trie_tokens = vocab.trie_tokens_.data();
-                    for (const Arena::PatternCache::ReqInfo& ri : pc->reqs) {
+                    for (const Arena::PatternCache::ReqInfo& ri : pc.reqs) {
                         for (const Arena::PatternCache::SuffixNode& sn : ri.suffixes) {
                             if (sn.k > prev_tail || tail_.compare(prev_tail - sn.k, sn.k, ri.req, 0, sn.k) != 0)
                                 continue;
@@ -756,9 +675,14 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     }
     Arena& a = *arena_;
     use_cache = use_cache && utf8_.n_remain == 0;
+    if (use_cache && a.seed && set_id_ >= 0 && (size_t) set_id_ < a.seed->sets.size()) {
+        const CompiledBundle& bundle = a.bundle_for(vocab, g_, triggers_, patterns_);
+        return bundle.ensure_seed_mask(vocab, set_id_).data();
+    }
+    const VocabKey vk{vocab.id(), vocab.fingerprint(), (uint64_t) n};
     if (use_cache) {
         for (Arena::MaskEntry& m : a.masks) {
-            if (m.vocab == vocab.id() && m.set_id == set_id_) {
+            if (m.vocab == vk && m.set_id == set_id_) {
                 m.used = ++a.tick;
                 return m.mask.data();
             }
@@ -767,49 +691,19 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     std::vector<uint32_t>* target = &scratch;
     if (use_cache) {
         if (a.masks.size() < Arena::kMaskCache) {
-            a.masks.push_back({vocab.id(), set_id_, {}, ++a.tick});
+            a.masks.push_back({vk, set_id_, {}, ++a.tick});
             target = &a.masks.back().mask;
         } else {
             auto oldest = std::min_element(a.masks.begin(), a.masks.end(),
                                            [](const Arena::MaskEntry& x, const Arena::MaskEntry& y) { return x.used < y.used; });
-            oldest->vocab = vocab.id();
+            oldest->vocab = vk;
             oldest->set_id = set_id_;
             oldest->used = ++a.tick;
             target = &oldest->mask;
         }
     }
-    std::vector<uint32_t>& dst = *target;
-    dst.assign(n_words, 0u);
-    if (set_id_ != 0) walk(vocab, set_id_, utf8_, dst);
-    const bool has_token = utf8_.n_remain == 0 && set_id_ != 0 && a.set_has_token(set_id_);
-    if (has_token) {
-        for (uint32_t s : a.sets[(size_t) set_id_]) {
-            if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
-            const Element& t = a.el(a.nodes[s].elem);
-            if (t.type == ElemType::TokenNot) {
-                for (size_t id = 0; id < n; ++id) {
-                    if (id != t.value && !vocab.bytes((int32_t) id).empty())
-                        dst[id >> 5] |= 1u << (unsigned) (id & 31u);
-                }
-            }
-        }
-    }
-    const bool end_ok = accepting();
-    for (int32_t e : vocab.end_ids()) {
-        if (e < 0 || (size_t) e >= n) continue;
-        const uint32_t bit = 1u << (unsigned) ((uint32_t) e & 31u);
-        if (end_ok) dst[(size_t) e >> 5] |= bit;
-        else dst[(size_t) e >> 5] &= ~bit;
-    }
-    if (has_token) {
-        for (uint32_t s : a.sets[(size_t) set_id_]) {
-            if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
-            const Element& t = a.el(a.nodes[s].elem);
-            if (t.type == ElemType::Token && t.value < n)
-                dst[(size_t) t.value >> 5] |= 1u << (unsigned) (t.value & 31u);
-        }
-    }
-    return dst.data();
+    compute_active_mask(vocab, *target);
+    return target->data();
 }
 
 }  // namespace basalt::program::grammar

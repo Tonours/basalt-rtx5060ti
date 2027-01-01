@@ -63,4 +63,12 @@ inline void log_vram_reserve(const char* tag, const VramReserve& r) {
     basalt::log::info(tag, "VRAM reserve: %s", vram_reserve_line(r).c_str());
 }
 
+/// Effective `--conversation-cache-min-free-mib`: an explicit value wins; otherwise an explicit smaller
+/// `--ram-reserve-mib` lowers the default floor to match the reserve the tiers and RAM guard keep.
+inline int64_t resolve_conversation_cache_min_free_mib(bool min_free_given, int64_t min_free_mib,
+                                                       bool ram_reserve_given, int64_t ram_reserve_mib) {
+    if (min_free_given || !ram_reserve_given) return min_free_mib;
+    return std::min(min_free_mib, std::max<int64_t>(0, ram_reserve_mib));
+}
+
 }  // namespace basalt::program

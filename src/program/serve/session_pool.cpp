@@ -243,17 +243,19 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
     if (stream_first && !stored) stream();
     const bool try_ram = keep && !skip_ram && !stored && (!stream_first ||
         basalt::program::serve::idle_slot_asks_ram_after_stream(stream_first, written, refused_before));
-    const size_t warm_credit = park_warm_credit(tokens, active_slot());
+    size_t warm_credit = park_warm_credit(tokens, active_slot());
     const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
     // Only the final attempt explains a refusal. A tier miss short-circuits host admission.
     std::optional<size_t> tier_charge;
     basalt::core::Admission ram_why;
     bool to_ram = try_ram && slot_park_fits(est, cks, merge_solo, warm_credit) &&
-        capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
+        capture_admit(basalt::core::conversation_net_need(est, warm_credit) + park_prefault_inflight_bytes(), floor);
     if (try_ram && !to_ram) {
-        shed_park_pool();
-        to_ram = slot_park_fits(est, cks, merge_solo, 0, &tier_charge) &&
-                 capture_admit_shedding(est + park_prefault_inflight_bytes(), floor, &ram_why);
+        warm_credit = retain_park_pool(session().park_prefault_sizes(tokens));
+        const size_t need = basalt::core::conversation_net_need(est, warm_credit) + park_prefault_inflight_bytes();
+        to_ram = slot_park_fits(est, cks, merge_solo, warm_credit, &tier_charge) &&
+                 capture_admit_shedding(need, floor, &ram_why, /*keep_pool=*/warm_credit > 0);
+        if (!to_ram) shed_park_pool();
     }
     bool capture_failed = false;
     size_t bytes = 0;
@@ -279,7 +281,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
                                   (unsigned long long) ((lock.locked + lock.skipped) >> 20),
                                   (unsigned long long) (lock.skipped >> 20));
             for (auto& sc : conversations->take_spilled())
-                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
+                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter, /*fallback=*/true))
+                    disk.put(std::move(sc), disk_queue_cap());
             release_park_heap();
         } else {
             if (!e.empty()) basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
@@ -290,12 +293,14 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester, b
     // the session; any other captures its image, held only until the writer has it. Either needs only the RAM guard's
     // floor, not the RAM tier's.
     bool to_disk = false;
-    if (!stream_first && !to_ram && keep && disk.enabled()) stored = disk_has(ids, imgs, cks, adapter);
-    if (!to_ram && !stored && disk_wants) {
-        if (!stream_first && can_stream) stream();
+    const bool fallback_wants = keep && disk.enabled() && tokens >= disk_min_floor(/*fallback=*/true);
+    const bool fallback_can_stream = fallback_wants && session().streams_cells();
+    if (!stream_first && !to_ram && fallback_wants) stored = disk_has(ids, imgs, cks, adapter, /*fallback=*/true);
+    if (!to_ram && !stored && fallback_wants) {
+        if (!stream_first && fallback_can_stream) stream();
         // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
         // the single way Basalt had before --conversation-cache-park-mode
-        if (!written && (!can_stream || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
+        if (!written && (!fallback_can_stream || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
             disk.fits(est, disk_queue_cap())) {
             basalt::core::Admission disk_why;
             if (!disk.takes(est, disk_queue_cap())) {

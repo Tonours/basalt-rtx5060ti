@@ -85,7 +85,7 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines  # noqa: F401
-from serve.engine.process_run import EngineRun, FATAL_PREFIXES  # noqa: F401
+from serve.engine.process_run import EngineRun, FATAL_PREFIXES, SlotQueue  # noqa: F401
 from serve.engine.flags import flag_int, flag_value
 from serve.engine.errors import SETTINGS_REFUSED_EXIT, EngineDied, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
@@ -371,7 +371,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
             print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
         self.ran_slots = self.batch or 1
         self.slot_order = list(range(self.batch))
-        self.slot_q = [queue.Queue() for _ in range(self.batch)]
+        self.slot_q = [SlotQueue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
         # tokens each slot holds (the engine's count, kept up to date as requests end), when it was last used, and a
         # count of its changes: what a prompt's held prefix said of the slot is stale once the slot changed
