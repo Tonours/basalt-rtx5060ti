@@ -440,6 +440,7 @@ bool FileExpertSource::plan_cache_complement(
     const uint8_t* host = nullptr;
     bool register_arena = false;   ///< ordinary memory registered with the driver after its reads
     bool attached_shared = false;
+    bool huge = true;
     std::string note;
     // One alignment for both arena paths, so one call releases it whichever way it was chosen.
     constexpr size_t kArenaAlign = 2ull << 20;
@@ -479,8 +480,8 @@ bool FileExpertSource::plan_cache_complement(
         basalt::log::info("basalt", "FileExpertSource: allocating %.2f GiB %s cache complement",
                      (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
         if (pin) {
-            // Allocation-backed pins need no portable registration. Ordinary spans are registered after the read.
-            const bool huge = !pin_reaches_cma(bytes);
+            // Allocation-backed pins need no portable registration. Ordinary spans are registered as slices land.
+            huge = !pin_reaches_cma(bytes);
             if (!huge)
                 basalt::log::info("basalt", "FileExpertSource: the complement reaches into the CMA pageblocks: base "
                                             "pages, so its pin moves no huge page");
@@ -524,6 +525,44 @@ bool FileExpertSource::plan_cache_complement(
             for (int64_t i = 0; i < count; ++i, at += stride(blob)) starts.push_back(at);
         bounds = ram_pin_slices(std::move(starts), ram_padded(bytes), alignment, 1ull << 30);
     }
+    int main_device = 0;
+    const bool device_known = cudaGetDevice(&main_device) == cudaSuccess;
+    if (!device_known) (void) cudaGetLastError();
+    uint64_t pin_allowance = 0;
+    std::string pin_budget_why;
+    const bool bounded_pin = platform::kBoundHostRegistration || host_pin_budget(pin_allowance, pin_budget_why);
+    const uint64_t register_bytes =
+        complement_shared_.valid() ? complement_shared_.capacity()
+                                   : (allocation.needs_registration() ? allocation.capacity() : 0);
+    const bool pipeline_pin = register_arena && !allocation.allocation_pinned() && !bounded_pin &&
+                              huge && device_known && bytes > 0 && register_bytes > 0 &&
+                              bounds.size() >= 2 && bounds.back() <= register_bytes;
+
+    // Set up the pending complement and per-slice completion callbacks before queueing reads so each completed
+    // slice can register with CUDA while the loader continues reading later slices from storage.
+    pending_complement_ = PendingComplement{0, false, note, pin_t0, alloc_s, 0, lend, n_slots,
+                                            lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
+                                            register_arena, std::move(bounds), pipeline_pin, main_device,
+                                            register_bytes, {}, {}, {}};
+    std::vector<LoadItem::Completion> slice_ready;
+    if (pipeline_pin) {
+        const size_t n_slices = pending_complement_.bounds.size() - 1;
+        pending_complement_.slice_state.reset(new std::atomic<int>[n_slices]);
+        for (size_t s = 0; s < n_slices; ++s) pending_complement_.slice_state[s].store(0, std::memory_order_relaxed);
+        pending_complement_.slice_dev.assign(n_slices, nullptr);
+        pending_complement_.slice_err.assign(n_slices, {});
+        if (!attached_shared) {
+            slice_ready.resize(n_slices);
+            for (size_t s = 0; s < n_slices; ++s) {
+                slice_ready[s] = std::make_shared<std::function<void()>>([this, s] {
+                    if (cudaSetDevice(pending_complement_.pin_device) == cudaSuccess)
+                        register_complement_slice(s);
+                    else
+                        (void) cudaGetLastError();   // retry on the owning thread in pin_landed_complement()
+                });
+            }
+        }
+    }
     // Experts are read straight into the arena with unbuffered reads, so the file cache neither copies them nor
     // evicts anything; ranges that are not block-aligned, or a file system without unbuffered reads, take the mapped copy.
     // Every placed expert counts its bytes — the copy lands beside the card's own copy of the same range; experts left
@@ -541,13 +580,15 @@ bool FileExpertSource::plan_cache_complement(
                 it.bytes = blob_bytes_at(layer, expert);
                 it.host = (uint8_t*) host + offsets[index];
                 it.count = it.bytes;
+                if (!slice_ready.empty()) {
+                    const size_t s = detail::complement_slice_index(pending_complement_.bounds, offsets[index]);
+                    if (s < slice_ready.size()) it.ready = slice_ready[s];
+                }
                 read_bytes += it.bytes;
                 load_plan.add(it);
             }
     }
-    pending_complement_ = PendingComplement{0, false, note, pin_t0, alloc_s, read_bytes, lend, n_slots,
-                                            lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
-                                            register_arena, std::move(bounds)};
+    pending_complement_.read_bytes = read_bytes;
     load_plan.after_reads([this](std::string&) {
         if (complement_shared_.valid() && complement_shared_.is_owner()) complement_shared_.mark_ready();
         pin_landed_complement();
@@ -584,6 +625,55 @@ bool FileExpertSource::plan_cache_complement(
     return true;
 }
 
+void FileExpertSource::register_complement_slice(size_t slice) {
+    PendingComplement& pc = pending_complement_;
+    if (!pc.pipelined || !pc.slice_state || slice + 1 >= pc.bounds.size() || complement_arena_ == nullptr) return;
+    int expected = 0;
+    if (!pc.slice_state[slice].compare_exchange_strong(expected, 3, std::memory_order_acq_rel)) return;
+    const uint64_t off = pc.bounds[slice], end = pc.bounds[slice + 1];
+    const uint64_t page = std::max<uint64_t>(1, platform::system_page_size());
+    if (end <= off || end > pc.register_bytes || off % page != 0 || end % page != 0) {
+        pc.slice_err[slice] = "invalid registration slice bounds";
+        pc.slice_state[slice].store(2, std::memory_order_release);
+        return;
+    }
+    void* at = (uint8_t*) complement_arena_ + off;
+    const cudaError_t e =
+        cudaHostRegister(at, (size_t) (end - off), cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (e != cudaSuccess) {
+        pc.slice_err[slice] = std::string("cudaHostRegister: ") + cudaGetErrorString(e);
+        (void) cudaGetLastError();
+        pc.slice_state[slice].store(2, std::memory_order_release);
+        return;
+    }
+    void* alias = nullptr;
+    const cudaError_t mapped = cudaHostGetDevicePointer(&alias, at, 0);
+    if (mapped != cudaSuccess || alias == nullptr) {
+        (void) cudaHostUnregister(at);
+        const cudaError_t code = mapped == cudaSuccess ? cudaErrorInvalidValue : mapped;
+        pc.slice_err[slice] = std::string("cudaHostGetDevicePointer: ") + cudaGetErrorString(code);
+        (void) cudaGetLastError();
+        pc.slice_state[slice].store(2, std::memory_order_release);
+        return;
+    }
+    pc.slice_dev[slice] = (const uint8_t*) alias;
+    pc.slice_state[slice].store(1, std::memory_order_release);
+}
+
+void FileExpertSource::unregister_pipelined_slices() {
+    PendingComplement& pc = pending_complement_;
+    if (!pc.pipelined || !pc.slice_state || complement_arena_ == nullptr) return;
+    const size_t n = pc.bounds.size() > 1 ? pc.bounds.size() - 1 : 0;
+    for (size_t i = 0; i < n; ++i)
+        if (pc.slice_state[i].load(std::memory_order_acquire) == 1)
+            (void) cudaHostUnregister((uint8_t*) complement_arena_ + pc.bounds[i]);
+    (void) cudaGetLastError();
+    pc.pipelined = false;
+    pc.slice_state.reset();
+    pc.slice_dev.clear();
+    pc.slice_err.clear();
+}
+
 void FileExpertSource::pin_landed_complement() {
     PendingComplement& pc = pending_complement_;
     if (!pc.pin_after_reads) return;
@@ -597,29 +687,99 @@ void FileExpertSource::pin_landed_complement() {
     std::string& note = pc.note;
     const auto reg_t0 = std::chrono::steady_clock::now();
     if (pc.register_arena) {
-        RamPin rp = complement_shared_.valid()
-                        ? pin_ram(arena, complement_shared_.capacity(), bytes, pc.bounds, /*mapped=*/true, &device)
-                        : pin_ram(complement_allocation_, pc.bounds, /*mapped=*/true, &device);
-        if (rp.allocation_backed) {
-            partial_pin = bytes;
-            note = "CUDA-pinned through host VMM";
-        } else {
-            partial_pin = std::min(bytes, rp.registered_bytes);
-            lock_off = rp.lock_off;
-            locked = rp.locked_bytes;
-            slice_at = std::move(rp.slice_starts);
-            slice_dev = std::move(rp.slice_devices);
-            if (rp.sliced || rp.capped) {
-                note = "registered " + std::to_string(partial_pin >> 20) + " MiB in " +
-                       std::to_string(slice_at.size()) + " ranges";
-                if (rp.capped) note += "; " + rp.cap_why;
-                if (!rp.refused.empty()) note += "; CUDA registration refused (" + rp.refused + ")";
-            } else if (device != nullptr) {
-                note = "page-locked and mapped";
-            } else {
-                note = "page-locking refused (" + rp.refused + ")";
+        if (pc.pipelined) {
+            const size_t n = pc.bounds.size() - 1;
+            std::vector<size_t> todo;
+            todo.reserve(n);
+            for (size_t i = 0; i < n; ++i)
+                if (pc.slice_state[i].load(std::memory_order_acquire) == 0) todo.push_back(i);
+            if (todo.size() > 1) {
+                const size_t workers = std::min<size_t>(todo.size(), 4);
+                std::atomic<size_t> next{0};
+                std::vector<std::thread> pool;
+                pool.reserve(workers - 1);
+                auto run_todo = [this, &todo, &next] {
+                    if (cudaSetDevice(pending_complement_.pin_device) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return;
+                    }
+                    for (;;) {
+                        const size_t k = next.fetch_add(1, std::memory_order_relaxed);
+                        if (k >= todo.size()) return;
+                        register_complement_slice(todo[k]);
+                    }
+                };
+                for (size_t w = 1; w < workers; ++w) pool.emplace_back(run_todo);
+                run_todo();
+                for (auto& t : pool) t.join();
             }
-            if (!rp.lock_note.empty()) note += "; " + rp.lock_note;
+            for (size_t i = 0; i < n; ++i)
+                if (pc.slice_state[i].load(std::memory_order_acquire) == 0) register_complement_slice(i);
+
+            std::vector<int> states(n, 0);
+            for (size_t i = 0; i < n; ++i) states[i] = pc.slice_state[i].load(std::memory_order_acquire);
+            const detail::ComplementPinPrefix prefix = detail::complement_pin_prefix(pc.bounds, states);
+            for (size_t j : prefix.unregister_slices)
+                (void) cudaHostUnregister((uint8_t*) arena + pc.bounds[j]);
+            if (!prefix.unregister_slices.empty()) (void) cudaGetLastError();
+
+            partial_pin = std::min(bytes, prefix.registered_bytes);
+            if (prefix.count > 0) {
+                device = pc.slice_dev[0];
+                if (prefix.count > 1) {
+                    slice_at.reserve(prefix.count);
+                    slice_dev.reserve(prefix.count);
+                    for (size_t i = 0; i < prefix.count; ++i) {
+                        slice_at.push_back(pc.bounds[i]);
+                        slice_dev.push_back(pc.slice_dev[i]);
+                    }
+                }
+            }
+            if (partial_pin < bytes) {
+                lock_off = partial_pin;
+                const auto lr = basalt::platform::lock_resident((uint8_t*) arena + lock_off, bytes - lock_off);
+                locked = lr.locked_bytes;
+                const std::string& refused = prefix.count < n ? pc.slice_err[prefix.count] : std::string();
+                if (prefix.count > 0) {
+                    note = "registered " + std::to_string(partial_pin >> 20) + " MiB in " +
+                           std::to_string(prefix.count) + " ranges";
+                    if (!refused.empty()) note += "; CUDA registration refused (" + refused + ")";
+                } else {
+                    note = "page-locking refused (" + refused + ")";
+                }
+                if (!lr.note.empty()) note += "; " + lr.note;
+            } else {
+                note = "page-locked and mapped";
+            }
+            pc.pipelined = false;
+            pc.slice_state.reset();
+            pc.slice_dev.clear();
+            pc.slice_err.clear();
+        } else {
+            RamPin rp = complement_shared_.valid()
+                            ? pin_ram(arena, complement_shared_.capacity(), bytes, pc.bounds, /*mapped=*/true, &device)
+                            : pin_ram(complement_allocation_, pc.bounds, /*mapped=*/true, &device);
+            if (rp.allocation_backed) {
+                partial_pin = bytes;
+                note = "CUDA-pinned through host VMM";
+            } else {
+                partial_pin = std::min(bytes, rp.registered_bytes);
+                lock_off = rp.lock_off;
+                locked = rp.locked_bytes;
+                slice_at = std::move(rp.slice_starts);
+                slice_dev = std::move(rp.slice_devices);
+                if (rp.sliced || rp.capped) {
+                    note = "registered " + std::to_string(partial_pin >> 20) + " MiB in " +
+                           std::to_string(slice_at.size()) + " ranges";
+                    if (rp.capped) note += "; " + rp.cap_why;
+                    if (!rp.refused.empty()) note += "; CUDA registration refused (" + rp.refused + ")";
+                } else if (device != nullptr) {
+                    note = "page-locked and mapped";
+                } else {
+                    note = "page-locking refused (" + rp.refused + ")";
+                }
+                if (!rp.lock_note.empty()) note += "; " + rp.lock_note;
+            }
         }
     } else {
         // no memory the driver could register: the copy is locked in the working set instead
@@ -651,6 +811,7 @@ void FileExpertSource::release_complement() {
     if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
     else if (pending_complement_.pinned_ok) (void) cudaFreeHost(complement_arena_);
     else {
+        unregister_pipelined_slices();
         if (complement_pin_limit_ > 0) {   // registered after the reads
             if (complement_slice_at_.empty()) (void) cudaHostUnregister(complement_arena_);
             else for (uint64_t off : complement_slice_at_) (void) cudaHostUnregister((uint8_t*) complement_arena_ + off);

@@ -130,6 +130,32 @@ int home_region_find(const std::vector<HomeRegion>& regions, uint64_t off, uint6
 /// Whether any expert's place lies in the region.
 bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets);
 
+/// The slice index `i` in `bounds` (`bounds[i] <= off < bounds[i + 1]`), or `bounds.size()` when out of range.
+inline size_t complement_slice_index(const std::vector<uint64_t>& bounds, uint64_t off) {
+    if (bounds.size() < 2 || off < bounds.front() || off >= bounds.back()) return bounds.size();
+    const auto it = std::upper_bound(bounds.begin(), bounds.end(), off);
+    return (size_t) (it - bounds.begin() - 1);
+}
+
+/// Contiguous registered prefix of sliced complement registrations plus any later slices that must be unregistered
+/// to keep `[0, registered_bytes)` a contiguous registered prefix.
+struct ComplementPinPrefix {
+    size_t count = 0;
+    uint64_t registered_bytes = 0;
+    std::vector<size_t> unregister_slices;
+};
+
+inline ComplementPinPrefix complement_pin_prefix(const std::vector<uint64_t>& bounds, const std::vector<int>& states) {
+    ComplementPinPrefix out;
+    if (bounds.size() < 2) return out;
+    const size_t n = std::min(bounds.size() - 1, states.size());
+    while (out.count < n && states[out.count] == 1) ++out.count;
+    out.registered_bytes = out.count > 0 ? bounds[out.count] : 0;
+    for (size_t j = out.count; j < n; ++j)
+        if (states[j] == 1) out.unregister_slices.push_back(j);
+    return out;
+}
+
 }  // namespace detail
 
 
@@ -534,8 +560,18 @@ private:
         size_t additional_gpu = 0;
         bool pin_after_reads = false;   ///< pinned or locked once the reads have landed
         bool register_arena = false;    ///< by a registration with the driver (else a working-set lock)
-        std::vector<uint64_t> bounds;   ///< where a refused registration may be cut
+        std::vector<uint64_t> bounds;   ///< where a registration is cut into page-aligned slices
+        bool pipelined = false;         ///< unbounded host registration: slices register as their reads land
+        int pin_device = 0;
+        uint64_t register_bytes = 0;
+        std::unique_ptr<std::atomic<int>[]> slice_state;   ///< 0 pending, 1 registered, 2 refused, 3 in-progress
+        std::vector<const uint8_t*> slice_dev;
+        std::vector<std::string> slice_err;
     } pending_complement_;
+    /// Registers one slice of a pipelined complement (at most once per slice).
+    void register_complement_slice(size_t slice);
+    /// Releases any slices already registered by pipelined read callbacks if the load fails before pin_landed_complement.
+    void unregister_pipelined_slices();
     /// Pins the landed copy: registered (mapped) where the driver takes it, the rest locked in the working set.
     void pin_landed_complement();
     /// Frees a copy whose reads failed.

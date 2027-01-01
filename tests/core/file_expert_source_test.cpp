@@ -1,4 +1,5 @@
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -692,6 +693,93 @@ void test_v8_spare_best_fit() {
 
 #include "file_expert_source_shared_test.inc"
 
+void test_complement_pipelined_pin_helpers() {
+    using basalt::core::LoadItem;
+    using basalt::core::LoadPlan;
+    using basalt::core::Loader;
+    using basalt::core::detail::ComplementPinPrefix;
+    using basalt::core::detail::complement_pin_prefix;
+    using basalt::core::detail::complement_slice_index;
+
+    const std::vector<uint64_t> bounds = {0, 4096, 12288, 20480};
+    require(complement_slice_index(bounds, 0) == 0, "slice 0 start");
+    require(complement_slice_index(bounds, 4095) == 0, "slice 0 end");
+    require(complement_slice_index(bounds, 4096) == 1, "slice 1 start");
+    require(complement_slice_index(bounds, 12287) == 1, "slice 1 end");
+    require(complement_slice_index(bounds, 12288) == 2, "slice 2 start");
+    require(complement_slice_index(bounds, 20479) == 2, "slice 2 end");
+    require(complement_slice_index(bounds, 20480) == bounds.size(), "past end out of range");
+    require(complement_slice_index({}, 0) == 0, "empty bounds out of range");
+
+    {
+        const ComplementPinPrefix p = complement_pin_prefix(bounds, {1, 1, 1});
+        require(p.count == 3 && p.registered_bytes == 20480 && p.unregister_slices.empty(),
+                "all registered slices form full prefix with nothing to unregister");
+    }
+    {
+        const ComplementPinPrefix p = complement_pin_prefix(bounds, {1, 2, 1});
+        require(p.count == 1 && p.registered_bytes == 4096 && p.unregister_slices == std::vector<size_t>{2},
+                "middle failure truncates prefix and marks later registered slices to unregister");
+    }
+    {
+        const ComplementPinPrefix p = complement_pin_prefix(bounds, {2, 1, 1});
+        require(p.count == 0 && p.registered_bytes == 0 && p.unregister_slices == std::vector<size_t>({1, 2}),
+                "first-slice failure marks all later registered slices to unregister");
+    }
+    {
+        const ComplementPinPrefix p = complement_pin_prefix(bounds, {1, 1, 0});
+        require(p.count == 2 && p.registered_bytes == 12288 && p.unregister_slices.empty(),
+                "trailing unpinned slice keeps registered prefix cleanly");
+    }
+
+    // Verify Loader::run fires per-slice LoadItem::ready callbacks once per slice before after_reads,
+    // while LoadPlan::add still coalesces adjacent reads inside each slice without crossing slice cuts.
+    TempDirectory dir;
+    const fs::path fpath = dir.path / "slices.bin";
+    constexpr size_t kTotal = 20480;
+    std::vector<uint8_t> src_bytes(kTotal);
+    for (size_t i = 0; i < kTotal; ++i) src_bytes[i] = (uint8_t) ((i * 131 + 17) & 0xff);
+    {
+        std::ofstream out(fpath, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(src_bytes.data()), (std::streamsize) src_bytes.size());
+        require((bool) out, "write synthetic slice file");
+    }
+    std::vector<uint8_t> dst_bytes(kTotal, 0);
+    std::atomic<int> fired[3]{0, 0, 0};
+    bool all_fired_before_after_reads = false;
+
+    LoadPlan plan;
+    const int fi = plan.file(fpath.string());
+    std::vector<LoadItem::Completion> ready(3);
+    for (size_t s = 0; s < 3; ++s) {
+        ready[s] = std::make_shared<std::function<void()>>([&, s] {
+            fired[s].fetch_add(1, std::memory_order_acq_rel);
+        });
+    }
+    // Queue 4 KiB chunks; slice 0 has 1 chunk, slices 1 and 2 have 2 chunks each (which coalesce inside each slice).
+    for (uint64_t off = 0; off < kTotal; off += 4096) {
+        LoadItem it;
+        it.file = fi;
+        it.off = off;
+        it.bytes = 4096;
+        it.host = dst_bytes.data() + off;
+        it.ready = ready[complement_slice_index(bounds, off)];
+        plan.add(it);
+    }
+    require(plan.items().size() == 3, "LoadPlan::add coalesced within each slice and split across slices");
+    plan.after_reads([&](std::string&) {
+        all_fired_before_after_reads = fired[0].load(std::memory_order_acquire) == 1 &&
+                                       fired[1].load(std::memory_order_acquire) == 1 &&
+                                       fired[2].load(std::memory_order_acquire) == 1;
+        return true;
+    });
+    Loader loader(4);
+    std::string err;
+    require(loader.run(plan, err), "Loader::run failed: " + err);
+    require(all_fired_before_after_reads, "all per-slice ready callbacks must fire once before after_reads");
+    require(dst_bytes == src_bytes, "loaded slice bytes must match source file");
+}
+
 }  // namespace
 
 int main() {
@@ -713,6 +801,7 @@ int main() {
         test_arena_v8_mixed_layout();
         test_v8_spare_best_fit();
         test_shared_complement_pool();
+        test_complement_pipelined_pin_helpers();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {
