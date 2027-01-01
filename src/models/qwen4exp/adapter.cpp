@@ -7,12 +7,15 @@
 #include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
 #include "models/qwen4exp/meta.hpp"
+#include "models/qwen4exp/reads_beside.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/vram_reserve.hpp"
 #include "unicode_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
@@ -90,13 +93,20 @@ public:
         return elastic;
     }
     // on one card a read goes beside the windows while every expert is on the card (Engine::read_beside_ok); else the prompt
-    // path lends the expert cache's tail and the CPU pool, which the windows use, and reads between them. A start that names
-    // an MTP drafter, or whose experts are larger than the card, never reads beside them, so it keeps lazy kernel loading
-    // (read_beside_ok asks for the eager one)
+    // path lends the expert cache's tail and the CPU pool, which the windows use, and reads between them. A start that runs
+    // an MTP drafter, streams K/V from host memory, caps the expert cache, or whose experts and fixed weights cannot fit on
+    // the card never reads beside them, so it keeps lazy kernel loading (read_beside_ok asks for the eager one).
     bool reads_beside(const program::CommonOptions& o) const override {
-        const std::string& drafter = static_cast<const Options&>(o).drafter;
-        return o.gpu_mode.find_first_not_of(" \t") == std::string::npos && drafter != "mtp" && drafter != "dmtp" &&
-               !experts_exceed_card(o);
+        const auto& qo = static_cast<const Options&>(o);
+        SingleCardBesideInputs in;
+        in.multi_gpu_mode = o.gpu_mode.find_first_not_of(" \t") != std::string::npos;
+        in.mtp_active = qo.drafter == "mtp" || qo.drafter == "dmtp";
+        in.expert_cache_cap = o.expert_cache;
+        in.kv_resident = o.kv_resident;
+        in.max_context = o.max_context;
+        in.kv_resident_min = core::qsa_kv_resident_min();
+        if (!single_card_may_read_beside(in)) return false;
+        return single_card_pack_fits_beside(qo, in);
     }
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
@@ -149,18 +159,76 @@ public:
     }
 
 private:
-    // Asked before any CUDA call. False when the pack or the card's memory cannot be read.
-    static bool experts_exceed_card(const program::CommonOptions& o) {
+    // Asked before any CUDA call. Keeps true when the pack or the card's memory cannot be read.
+    static bool single_card_pack_fits_beside(const Options& o, SingleCardBesideInputs in) {
         program::GpuSpec spec;
         core::ModelFile file;
         std::string err;
-        if (o.model.empty() || !program::parse_gpu_spec(o.gpu, spec, err) || !file.open(o.model, err)) return false;
+        if (o.model.empty() || !program::parse_gpu_spec(o.gpu, spec, err) || !file.open(o.model, err)) return true;
+        const bool spec_on = !o.spec_given || o.spec >= 2;
+        const bool has_dflash2 = !file.range("dflash2").empty();
+        const bool has_mtp = !file.range("mtp/dense").empty() && !file.range("mtp/dense.index").empty() &&
+                             !file.range("mtp/experts").empty();
+        if (o.drafter.empty() && spec_on && !has_dflash2 && has_mtp) {
+            in.mtp_active = true;
+            return false;
+        }
         bool known = false;
         const std::vector<program::GpuCard> visible = program::visible_gpus(known);
         const program::GpuChoice choice = program::choose_gpus(spec, program::GpuMode::One, "", visible, known);
-        if (!choice.error.empty() || choice.cards.empty() || (size_t) choice.cards[0] >= visible.size()) return false;
-        const uint64_t vram = visible[(size_t) choice.cards[0]].vram;
-        return vram > 0 && file.range("experts").size() > vram;
+        if (choice.error.empty() && !choice.cards.empty() && (size_t) choice.cards[0] < visible.size())
+            in.card_vram = visible[(size_t) choice.cards[0]].vram;
+        in.experts_bytes = file.range("experts").size();
+        in.head_bytes = file.range("head_i8").size();
+        in.hc_bytes = file.range("hc_fp8").size();
+        if (file.load_meta(err)) {
+            const core::Json& meta = file.meta();
+            if (const core::Json* kv = meta.get("gguf_kv")) {
+                const core::Json* nl = kv->get("qwen4exp.block_count");
+                const core::Json* ne = kv->get("qwen4exp.expert_count");
+                if (nl && ne) in.total_experts = (int64_t) nl->u64() * (int64_t) ne->u64();
+            }
+            const core::Json* tensors = meta.get("tensors");
+            auto tensor_bytes = [&](const char* name) -> uint64_t {
+                const core::Json* t = tensors ? tensors->get(name) : nullptr;
+                const core::Json* b = t ? t->get("bytes") : nullptr;
+                return b ? b->u64() : 0;
+            };
+            const core::Json* di = meta.get("dense_i8");
+            if (const core::Json* dt = di ? di->get("tensors") : nullptr; dt && dt->is_object()) {
+                for (const auto& [name, e] : dt->members) {
+                    if (name.rfind("mtp.", 0) == 0) continue;
+                    const core::Json* ni = e.get("in");
+                    const core::Json* no = e.get("out");
+                    if (ni && no) in.dense_proj_bytes += ni->u64() * no->u64();
+                }
+            }
+            const core::Json* ds = meta.get("dense_stq");
+            if (const core::Json* sec = ds ? ds->get("section") : nullptr; sec && sec->is_string())
+                in.dense_proj_bytes += file.range(sec->s).size();
+            if (in.dense_proj_bytes == 0 && tensors != nullptr) {
+                const uint64_t dense = file.range("dense").size();
+                const uint64_t host_emb = tensor_bytes("token_embd.weight") + tensor_bytes("per_layer_token_embd.weight");
+                if (dense > host_emb) in.dense_proj_bytes = dense - host_emb;
+            }
+            if (in.head_bytes == 0 && (di != nullptr || ds != nullptr)) in.head_bytes = tensor_bytes("output.weight");
+            if (in.hc_bytes == 0) in.hc_bytes = file.range("hc8").size();
+            if (has_dflash2 && spec_on && (o.drafter.empty() || o.drafter == "dflash2")) {
+                if (const core::Json* d2 = meta.get("dflash2")) {
+                    const core::Json* d2t = d2->get("tensors");
+                    const core::Json* cb = d2t ? d2t->get("candidate_selector.predecessor_codebook") : nullptr;
+                    const core::Json* cbb = cb ? cb->get("bytes") : nullptr;
+                    const uint64_t book = cbb ? cbb->u64() : 0;
+                    const uint64_t df = file.range("dflash2").size();
+                    if (df > 2 * book) in.dflash2_vram_bytes = df - 2 * book;
+                }
+            }
+            const uint64_t reserve_mib = o.vram_reserve_given
+                                             ? (uint64_t) std::max(o.vram_reserve_mib, 0)
+                                             : (uint64_t) models::kQwen4A3bReserve.mib;
+            in.vram_reserve_bytes = reserve_mib << 20;
+        }
+        return single_card_may_read_beside(in);
     }
 };
 
