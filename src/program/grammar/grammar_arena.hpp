@@ -115,27 +115,73 @@ inline uint8_t coarse_used_mask(uint64_t lo, uint64_t hi) {
     return m;
 }
 
+struct StackNode {
+    uint32_t elem;
+    uint32_t parent;
+};
+
+struct SelfLoopAsciiMask {
+    uint64_t ascii_lo = 0;  // bit b (0..63) set iff set_step_cls(set_id, ascii_cls[b]) == set_id
+    uint64_t ascii_hi = 0;  // bit b-64 (64..127) set iff set_step_cls(set_id, ascii_cls[b]) == set_id
+};
+
+struct VocabKey {
+    uint64_t id = 0;
+    uint64_t fingerprint = 0;
+    uint64_t size = 0;
+    bool operator==(const VocabKey& o) const noexcept {
+        return id == o.id && fingerprint == o.fingerprint && size == o.size;
+    }
+};
+
 }  // namespace grammar_arena_detail
 using namespace grammar_arena_detail;
+
+// Immutable initial pushdown-automaton snapshot for a compiled (Grammar, Triggers) pair: root stack sets, trigger-word
+// post-feed states, and forced-prefix transitions. Per-request Arenas read directly from Seed until an uncached
+// transition materializes their mutable tables.
+struct GrammarState::Seed {
+    int32_t root_set_id = 0;
+    int32_t word_root_set_id = 0;
+    std::vector<int32_t> word_after_set;
+    std::vector<Utf8> word_after_utf8;
+    std::vector<uint64_t> cls_ascii_lo;
+    std::vector<uint64_t> cls_ascii_hi;
+    std::vector<StackNode> nodes;
+    std::vector<std::vector<uint32_t>> sets;
+    std::vector<uint8_t> set_flags;
+    std::vector<uint32_t> self_loop_coarse;
+    std::vector<SelfLoopAsciiMask> self_loops;
+    std::vector<int32_t> closure_set;
+    std::vector<int32_t> node_step;
+    std::unordered_map<uint64_t, int32_t> node_step_overflow;
+    std::vector<int32_t> set_trans;
+    std::unordered_map<uint64_t, int32_t> set_trans_overflow;
+
+    size_t approx_bytes() const noexcept {
+        size_t b = sizeof(*this) + nodes.size() * sizeof(StackNode) + set_flags.size() +
+                   self_loop_coarse.size() * sizeof(uint32_t) + self_loops.size() * sizeof(SelfLoopAsciiMask) +
+                   closure_set.size() * sizeof(int32_t) +
+                   (node_step.size() + set_trans.size()) * sizeof(int32_t);
+        for (const auto& s : sets) b += sizeof(s) + s.size() * sizeof(uint32_t);
+        return b;
+    }
+};
 
 // A stack is a chain of interned (element, parent) nodes; the element is the next one to match in its rule
 // sequence. Node 0 is the empty stack. Closures, single-stack steps, and stack-set DFA transitions are memoized
 // by grammar character equivalence class.
 struct GrammarState::Arena {
-    struct Node {
-        uint32_t elem;
-        uint32_t parent;
-    };
-    struct SelfLoopMask {
-        uint64_t ascii_lo = 0;  // bit b (0..63) set iff set_step_cls(set_id, ascii_cls[b]) == set_id
-        uint64_t ascii_hi = 0;  // bit b-64 (64..127) set iff set_step_cls(set_id, ascii_cls[b]) == set_id
-    };
+    using Node = StackNode;
+    using SelfLoopMask = SelfLoopAsciiMask;
     static constexpr size_t kMaxFlatEntries = 4u * 1024u * 1024u;
     const Grammar* g;
     uint32_t n_cls = 1;
     uint32_t wide_base = 0;
     size_t max_flat_nodes = 0;
     size_t max_flat_sets = 0;
+    std::shared_ptr<const Seed> seed;
+    bool initialized = false;
     std::vector<uint64_t> cls_ascii_lo;           // per ASCII class [0, wide_base): bytes 0x00..0x3F
     std::vector<uint64_t> cls_ascii_hi;           // per ASCII class [0, wide_base): bytes 0x40..0x7F
     std::vector<Node> nodes;
@@ -156,7 +202,7 @@ struct GrammarState::Arena {
     std::unordered_map<uint64_t, int32_t> set_trans_overflow;
     std::vector<uint32_t> merge_scratch;
     struct MaskEntry {
-        uint64_t vocab;
+        VocabKey vocab;
         int32_t set_id;
         std::vector<uint32_t> mask;
         uint64_t used;
@@ -173,15 +219,11 @@ struct GrammarState::Arena {
             int32_t id = 0;
             bool ok = false;
         };
-        uint64_t vocab = 0;
-        uint64_t used = 0;
         std::vector<uint32_t> base_mask;
         std::vector<WordInfo> words;
         std::vector<TokenCheck> token_checks;
         std::vector<int32_t> non_empty_end_ids;
     };
-    static constexpr size_t kWordCache = 4;
-    std::vector<WordCache> word_caches;
     struct PatternCache {
         struct SuffixNode {
             size_t k = 0;          // tail suffix length (1..req.size()-1)
@@ -192,24 +234,36 @@ struct GrammarState::Arena {
             size_t max_bytes = 0;  // 0: unbounded; else match search window bound
             std::vector<SuffixNode> suffixes;
         };
-        uint64_t vocab = 0;
-        uint64_t used = 0;
         std::vector<ReqInfo> reqs;
         std::vector<int32_t> contain_ids;
         std::vector<int32_t> non_empty_end_ids;
+        std::vector<uint32_t> empty_tail_mask;
     };
-    static constexpr size_t kPatternCache = 4;
-    std::vector<PatternCache> pattern_caches;
+    struct BundleRef {
+        VocabKey vocab;
+        uint64_t used = 0;
+        std::shared_ptr<const CompiledBundle> bundle;
+    };
+    static constexpr size_t kBundleRefs = 4;
+    std::vector<BundleRef> bundle_refs;
     uint64_t tick = 0;
 
-    explicit Arena(const Grammar* gr)
-        : g(gr), n_cls(gr ? (std::max)(1u, gr->class_count()) : 1u), wide_base(gr ? gr->wide_base() : 0u) {
+    explicit Arena(const Grammar* gr, std::shared_ptr<const Seed> sd = nullptr)
+        : g(gr),
+          n_cls(gr ? (std::max)(1u, gr->class_count()) : 1u),
+          wide_base(gr ? gr->wide_base() : 0u),
+          seed(std::move(sd)) {
         max_flat_nodes = n_cls <= 256 ? kMaxFlatEntries / n_cls : 0;
         max_flat_sets = n_cls <= 256 ? kMaxFlatEntries / n_cls : 0;
-        if (gr && wide_base > 0) {
+        if (!seed) init_empty();
+    }
+
+    void init_empty() {
+        initialized = true;
+        if (g && wide_base > 0) {
             cls_ascii_lo.assign(wide_base, 0ull);
             cls_ascii_hi.assign(wide_base, 0ull);
-            const uint16_t* acls = gr->ascii_classes();
+            const uint16_t* acls = g->ascii_classes();
             for (uint32_t b = 0; b < 64u; ++b) cls_ascii_lo[acls[b]] |= 1ull << b;
             for (uint32_t b = 64u; b < 128u; ++b) cls_ascii_hi[acls[b]] |= 1ull << (b - 64u);
         }
@@ -222,20 +276,60 @@ struct GrammarState::Arena {
         self_loop_coarse.push_back(1u << 16);
         self_loops.push_back({0ull, 0ull});
         if (max_flat_sets > 0) set_trans.assign(n_cls, 0);
-        masks.reserve(kMaskCache);
-        word_caches.reserve(kWordCache);
     }
+
+    void ensure_init() {
+        if (initialized) return;
+        if (!seed) {
+            init_empty();
+            return;
+        }
+        initialized = true;
+        cls_ascii_lo = seed->cls_ascii_lo;
+        cls_ascii_hi = seed->cls_ascii_hi;
+        nodes = seed->nodes;
+        sets.assign(seed->sets.begin(), seed->sets.end());
+        set_flags = seed->set_flags;
+        self_loop_coarse = seed->self_loop_coarse;
+        self_loops = seed->self_loops;
+        closure_set = seed->closure_set;
+        node_step = seed->node_step;
+        node_step_overflow = seed->node_step_overflow;
+        set_trans = seed->set_trans;
+        set_trans_overflow = seed->set_trans_overflow;
+        interned.reserve(nodes.size());
+        for (uint32_t i = 1; i < (uint32_t) nodes.size(); ++i) {
+            interned.emplace(((uint64_t) nodes[i].elem << 32) | nodes[i].parent, i);
+        }
+        set_buckets.reserve(sets.size());
+        for (int32_t i = 1; i < (int32_t) sets.size(); ++i) {
+            set_buckets[hash_u32_vec(sets[(size_t) i])].push_back(i);
+        }
+    }
+
+    const CompiledBundle& bundle_for(const Vocab& vocab, const std::shared_ptr<const Grammar>& gr,
+                                     const Triggers& triggers, const std::shared_ptr<const PatternSet>& patterns);
 
     const Element& el(uint32_t i) const { return g->elements()[i]; }
     bool is_token(uint32_t e) const { return el(e).type == ElemType::Token || el(e).type == ElemType::TokenNot; }
     bool token_matches(uint32_t e, uint32_t id) const {
         return el(e).type == ElemType::Token ? el(e).value == id : el(e).value != id;
     }
-    bool set_has_token(int32_t set_id) const { return (set_flags[(size_t) set_id] & 1u) != 0; }
-    bool set_accepts(int32_t set_id) const { return (set_flags[(size_t) set_id] & 2u) != 0; }
-    bool set_only_empty(int32_t set_id) const { return (set_flags[(size_t) set_id] & 4u) != 0; }
+    const std::vector<uint32_t>& set_at(int32_t set_id) const {
+        return initialized ? sets[(size_t) set_id] : seed->sets[(size_t) set_id];
+    }
+    const Node& node_at(uint32_t idx) const {
+        return initialized ? nodes[idx] : seed->nodes[idx];
+    }
+    uint8_t flags_at(int32_t set_id) const {
+        return initialized ? set_flags[(size_t) set_id] : seed->set_flags[(size_t) set_id];
+    }
+    bool set_has_token(int32_t set_id) const { return (flags_at(set_id) & 1u) != 0; }
+    bool set_accepts(int32_t set_id) const { return (flags_at(set_id) & 2u) != 0; }
+    bool set_only_empty(int32_t set_id) const { return (flags_at(set_id) & 4u) != 0; }
 
     uint32_t push(uint32_t parent, uint32_t elem) {
+        ensure_init();
         uint64_t key = ((uint64_t) elem << 32) | parent;
         auto it = interned.find(key);
         if (it != interned.end()) return it->second;
@@ -250,6 +344,7 @@ struct GrammarState::Arena {
     template <typename Vec>
     int32_t intern_set_impl(Vec&& s) {
         if (s.empty()) return 0;
+        ensure_init();
         const uint64_t h = hash_u32_vec(s);
         auto& bucket = set_buckets[h];
         for (int32_t id : bucket) {
@@ -278,6 +373,7 @@ struct GrammarState::Arena {
 
     // The interned stack set (each stack ending at a character/token element, or empty) a stack expands into.
     int32_t closure_id(uint32_t s) {
+        ensure_init();
         if (closure_set[s] >= 0) return closure_set[s];
         std::vector<uint32_t> todo{s}, out;
         std::unordered_set<uint32_t> seen;
@@ -392,6 +488,7 @@ struct GrammarState::Arena {
 
     // The interned stack set after single stack `s` consumes character class `cls`; 0 when it does not match.
     int32_t step_cls(uint32_t s, uint32_t cls) {
+        ensure_init();
         const bool flat = s < max_flat_nodes;
         if (flat) {
             const int32_t cached = node_step[(size_t) s * n_cls + cls];
@@ -416,6 +513,18 @@ struct GrammarState::Arena {
     // The interned stack set after stack set `set_id` consumes character class `cls`; 0 when no stack survives.
     int32_t set_step_cls(int32_t set_id, uint32_t cls) {
         if (set_id == 0) return 0;
+        if (!initialized) {
+            if ((size_t) set_id < seed->sets.size()) {
+                if ((size_t) set_id < max_flat_sets) {
+                    const int32_t cached = seed->set_trans[(size_t) set_id * n_cls + cls];
+                    if (cached >= 0) return cached;
+                } else {
+                    const auto it = seed->set_trans_overflow.find(((uint64_t) (uint32_t) set_id << 32) | cls);
+                    if (it != seed->set_trans_overflow.end()) return it->second;
+                }
+            }
+            ensure_init();
+        }
         const bool flat = (size_t) set_id < max_flat_sets;
         if (flat) {
             const int32_t cached = set_trans[(size_t) set_id * n_cls + cls];
@@ -461,6 +570,7 @@ struct GrammarState::Arena {
     // Lazily computes the 128-bit ASCII + wide_cls self-loop mask for `set_id` (bounded by wide_base <= 128 classes).
     // May reallocate `set_trans`, `self_loop_coarse`, and `self_loops` via `set_step_cls`; callers must refresh cached pointers.
     void compute_self_loop(int32_t set_id) {
+        ensure_init();
         if (set_id <= 0 || (self_loop_coarse[(size_t) set_id] & (1u << 16)) != 0) return;
         SelfLoopMask m{};
         for (uint32_t cls = 0; cls < wide_base; ++cls) {
@@ -491,8 +601,8 @@ struct GrammarState::Arena {
         const int n_ranges = utf8_partial_ranges(value, n_remain, r_lo, r_hi);
         if (n_ranges == 0) return false;
         if (g->wide_uniform()) return set_step_cls(set_id, g->wide_base()) != 0;
-        for (uint32_t s : sets[(size_t) set_id]) {
-            if (s != 0 && !is_token(nodes[s].elem) && match_partial_ranges(nodes[s].elem, r_lo, r_hi, n_ranges))
+        for (uint32_t s : set_at(set_id)) {
+            if (s != 0 && !is_token(node_at(s).elem) && match_partial_ranges(node_at(s).elem, r_lo, r_hi, n_ranges))
                 return true;
         }
         return false;

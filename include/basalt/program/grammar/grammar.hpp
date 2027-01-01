@@ -70,11 +70,14 @@ public:
     bool wide_uniform() const { return wide_bp_.empty(); }
     uint32_t class_count() const { return n_classes_; }
     uint32_t class_rep(uint32_t cls) const { return class_rep_[cls]; }
+    /// Distinguishes this compiled grammar from every other one built in the process.
+    uint64_t id() const { return id_; }
 
 private:
     friend class GrammarParser;
     static std::shared_ptr<const Grammar> make(const std::vector<std::vector<Element>>& rules,
                                                std::map<std::string, uint32_t> ids, uint32_t root);
+    uint64_t id_ = 0;
     std::vector<Element> elems_;
     std::vector<uint32_t> rule_start_;
     std::map<std::string, uint32_t> symbols_;
@@ -97,6 +100,8 @@ public:
     const std::vector<int32_t>& end_ids() const { return end_ids_; }
     /// Distinguishes this vocabulary from every other one built in the process.
     uint64_t id() const { return id_; }
+    /// Content hash over vocabulary size, token piece lengths/bytes, and end token ids.
+    uint64_t fingerprint() const { return fingerprint_; }
     /// Longest token in the trie matching a prefix of `text`, writing its byte length to `len`; -1 if none.
     int32_t longest_match(std::string_view text, size_t& len) const;
     /// All tokens in the trie whose bytes are a non-empty prefix of `text`.
@@ -108,6 +113,7 @@ public:
 private:
     friend class GrammarState;
     uint64_t id_ = 0;
+    uint64_t fingerprint_ = 0;
     // Compact DFS-preorder trie node (16 bytes): living subtrees scan sequentially; pruned or bulk-accepted subtrees
     // jump to `skip`. A trailing sentinel node gives `nodes_[i + 1].tok_begin` and `nodes_[skip].tok_begin` unconditionally.
     struct Node {
@@ -200,12 +206,18 @@ public:
 
 private:
     friend struct JsonKeyAccess;
+    friend struct GrammarCacheAccess;
     struct Arena;
     struct PatternSet;
+    struct Seed;
+    struct CompiledBundle;
+    struct InternalTag {};
     struct Utf8 {
         uint32_t value = 0;
         int n_remain = 0;
     };
+    GrammarState(InternalTag, std::shared_ptr<const Grammar> g, std::shared_ptr<const Seed> seed,
+                 Triggers triggers, std::shared_ptr<const PatternSet> patterns);
     bool feed(const std::string_view& bytes, int32_t& set_id, Utf8& u) const;
     bool advance(int32_t& set_id, Utf8& u, std::string_view bytes, int32_t token_id) const;
     int32_t root_set() const;
@@ -216,6 +228,7 @@ private:
     void walk_range(const Vocab& v, uint32_t start_node, int32_t root_set_id, const Utf8& u,
                     std::vector<uint32_t>& out) const;
     void walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std::vector<uint32_t>& out) const;
+    void compute_active_mask(const Vocab& vocab, std::vector<uint32_t>& dst) const;
 
     std::shared_ptr<const Grammar> g_;
     std::shared_ptr<Arena> arena_;

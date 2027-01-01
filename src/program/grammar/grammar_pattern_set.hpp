@@ -3,6 +3,7 @@
 
 #include "basalt/program/grammar/grammar.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <regex>
 #include <string>
@@ -10,6 +11,162 @@
 #include <vector>
 
 namespace basalt::program::grammar {
+
+// Static upper bound on the byte length of any match of an unanchored ECMAScript regex.
+// Returns 0 (unbounded) for anchors, word boundaries, lookarounds, backreferences, open-ended quantifiers, or
+// anything exceeding kMaxBound, so the caller falls back to scanning the full tail.
+inline size_t pattern_max_match_bytes(std::string_view p) {
+    constexpr size_t kMaxBound = 4096;
+    struct Parser {
+        std::string_view s;
+        size_t i = 0;
+
+        bool disj(size_t& out) {
+            size_t best = 0;
+            for (;;) {
+                size_t cur = 0;
+                if (!alt(cur)) return false;
+                best = (std::max)(best, cur);
+                if (i < s.size() && s[i] == '|') { ++i; continue; }
+                break;
+            }
+            out = best;
+            return true;
+        }
+
+        bool alt(size_t& out) {
+            size_t total = 0;
+            while (i < s.size() && s[i] != '|' && s[i] != ')') {
+                size_t atom_len = 0;
+                if (!atom(atom_len)) return false;
+                if (!quant(atom_len)) return false;
+                if (atom_len > kMaxBound - total) return false;
+                total += atom_len;
+            }
+            out = total;
+            return true;
+        }
+
+        bool atom(size_t& out) {
+            const char c = s[i++];
+            if (c == '^' || c == '$' || c == '*' || c == '+' || c == '?' || c == '{') return false;
+            if (c == '.') { out = 1; return true; }
+            if (c == '\\') {
+                if (i >= s.size()) return false;
+                const char e = s[i++];
+                if (e == 'b' || e == 'B' || e == 'k' || (e >= '1' && e <= '9')) return false;
+                if (e == '0') {
+                    if (i < s.size() && s[i] >= '0' && s[i] <= '9') return false;
+                    out = 1;
+                    return true;
+                }
+                if (e == 'x') {
+                    if (i + 2 > s.size()) return false;
+                    for (int k = 0; k < 2; ++k) {
+                        const char h = s[i++];
+                        const bool hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                        if (!hex) return false;
+                    }
+                    out = 1;
+                    return true;
+                }
+                if (e == 'u') {
+                    if (i + 4 > s.size()) return false;
+                    for (int k = 0; k < 4; ++k) {
+                        const char h = s[i++];
+                        const bool hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                        if (!hex) return false;
+                    }
+                    out = 1;
+                    return true;
+                }
+                if (e == 'c') {
+                    if (i >= s.size()) return false;
+                    const char ch = s[i++];
+                    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))) return false;
+                    out = 1;
+                    return true;
+                }
+                out = 1;
+                return true;
+            }
+            if (c == '[') {
+                if (i < s.size() && s[i] == '^') ++i;
+                while (i < s.size() && s[i] != ']') {
+                    if (s[i] == '\\') {
+                        if (i + 1 >= s.size()) return false;
+                        i += 2;
+                        continue;
+                    }
+                    if (s[i] == '[' && i + 1 < s.size() && (s[i + 1] == ':' || s[i + 1] == '.' || s[i + 1] == '='))
+                        return false;
+                    ++i;
+                }
+                if (i >= s.size()) return false;
+                ++i;
+                out = 1;
+                return true;
+            }
+            if (c == '(') {
+                if (i < s.size() && s[i] == '?') {
+                    if (i + 1 >= s.size() || s[i + 1] != ':') return false;
+                    i += 2;
+                }
+                if (!disj(out)) return false;
+                if (i >= s.size() || s[i] != ')') return false;
+                ++i;
+                return true;
+            }
+            out = 1;
+            return true;
+        }
+
+        bool parse_uint(size_t& v) {
+            if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+            size_t n = 0;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+                const size_t d = (size_t) (s[i++] - '0');
+                if (n > (kMaxBound - d) / 10) return false;
+                n = n * 10 + d;
+            }
+            v = n;
+            return true;
+        }
+
+        bool quant(size_t& len) {
+            if (i >= s.size()) return true;
+            const char q = s[i];
+            if (q == '*' || q == '+') return false;
+            if (q == '?') {
+                ++i;
+                if (i < s.size() && s[i] == '?') ++i;
+            } else if (q == '{') {
+                ++i;
+                size_t lo = 0, hi = 0;
+                if (!parse_uint(lo)) return false;
+                hi = lo;
+                if (i < s.size() && s[i] == ',') {
+                    ++i;
+                    if (i >= s.size() || s[i] == '}') return false;
+                    if (!parse_uint(hi) || hi < lo) return false;
+                }
+                if (i >= s.size() || s[i] != '}') return false;
+                ++i;
+                if (i < s.size() && s[i] == '?') ++i;
+                if (hi > 0 && len > kMaxBound / hi) return false;
+                len *= hi;
+            } else {
+                return true;
+            }
+            if (i < s.size() && (s[i] == '*' || s[i] == '+' || s[i] == '?' || s[i] == '{')) return false;
+            return true;
+        }
+    };
+    Parser parser{p, 0};
+    size_t bound = 0;
+    if (!parser.disj(bound) || parser.i != p.size()) return 0;
+    return bound;
+}
 
 // Longest leading literal byte prefix required at the start of every match of `p`, or empty if none is guaranteed
 // (e.g. top-level alternation, leading character class, or optional first byte).
