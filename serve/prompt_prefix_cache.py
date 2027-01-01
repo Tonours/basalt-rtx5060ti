@@ -36,10 +36,11 @@ class _Entry:
     # Cumulative token count, image count, geni_str char length, and last raw token after each segment bounds[i]..bounds[i+1].
     seg_tok_ends: tuple[int, ...]
     seg_img_ends: tuple[int, ...]
-    seg_geni_ends: tuple[int, ...]
+    seg_geni_ends: tuple[int, ...] | None
     seg_last_raw: tuple[int | None, ...]
-    ids: list[int]
-    geni_str: str
+    ids: list[int] | None
+    geni_str: str | None
+    seg_spec_cut: tuple[bool, ...] = ()
 
 
 def _join_ids(ids: list[int]) -> str:
@@ -103,6 +104,17 @@ def _no_special_at(pat, max_len: int, prompt: str, c: int) -> bool:
     return True
 
 
+def _no_special_crossing(pat, max_len: int, prompt: str, c: int) -> bool:
+    if pat is None or max_len < 2 or c <= 0 or c >= len(prompt):
+        return True
+    lo = max(0, c - max_len + 1)
+    for s in range(lo, c):
+        m = pat.match(prompt, s)
+        if m is not None and m.end() > c:
+            return False
+    return True
+
+
 def _cut_is_clean(pat, max_len: int, prompt: str, plain: tuple[tuple[int, int], ...], c: int) -> bool:
     if c <= 0 or c >= len(prompt):
         return True
@@ -112,6 +124,46 @@ def _cut_is_clean(pat, max_len: int, prompt: str, plain: tuple[tuple[int, int], 
         if b > c:
             return False
     return _no_special_at(pat, max_len, prompt, c)
+
+
+def _spec_bound_is_clean(pat, max_len: int, prompt: str, plain: tuple[tuple[int, int], ...], c: int) -> bool:
+    if pat is None or max_len < 2 or c <= 0 or c > len(prompt):
+        return False
+    for a, b in plain:
+        if a >= c:
+            break
+        if b > c:
+            return False
+    return _no_special_crossing(pat, max_len, prompt, c)
+
+
+def _collect_special_ends(pat, prompt: str, plain: tuple[tuple[int, int], ...],
+                          cuts: tuple[int, ...], prefix_end: int, plen: int) -> list[int]:
+    """Unmasked special-token end offsets in (prefix_end, plen] for templates without segment cuts."""
+    if pat is None or prefix_end >= plen or len(cuts) > 1:
+        return []
+    only_cut = cuts[0] if cuts else -1
+    out: list[int] = []
+    p_idx = 0
+    n_plain = len(plain)
+    max_end = 0
+    for m in pat.finditer(prompt, prefix_end, plen):
+        st = m.start()
+        end = m.end()
+        if st < only_cut < end:
+            break
+        while p_idx < n_plain and plain[p_idx][0] <= st:
+            b = plain[p_idx][1]
+            if b > max_end:
+                max_end = b
+            p_idx += 1
+        if max_end > st:
+            continue
+        if p_idx < n_plain and plain[p_idx][0] < end:
+            continue
+        if end > prefix_end:
+            out.append(end)
+    return out
 
 
 def _select_suffix_cuts(cuts: tuple[int, ...], prefix_end: int, plen: int) -> list[int]:
@@ -155,11 +207,7 @@ def _filter_clean_bounds(pat, max_len: int, prompt: str, plain: tuple[tuple[int,
     return out
 
 
-def _thin_bounds(bounds: tuple[int, ...], tok_ends: list[int], img_ends: list[int],
-                 geni_ends: list[int], last_raw: list[int | None]):
-    n = len(bounds)
-    if n <= _MAX_BOUNDS:
-        return bounds, tuple(tok_ends), tuple(img_ends), tuple(geni_ends), tuple(last_raw)
+def _keep_bound_indices(n: int) -> list[int]:
     tail_start = max(1, n - 1 - _TAIL_CUTS)
     old_interior = range(1, tail_start)
     budget = max(0, _MAX_BOUNDS - 2 - (n - 1 - tail_start))
@@ -170,7 +218,15 @@ def _thin_bounds(bounds: tuple[int, ...], tok_ends: list[int], img_ends: list[in
     else:
         m = len(old_interior)
         kept_old = [old_interior[(i * m) // budget] for i in range(budget)]
-    keep_idx = [0, *kept_old, *range(tail_start, n)]
+    return [0, *kept_old, *range(tail_start, n)]
+
+
+def _thin_bounds(bounds: tuple[int, ...], tok_ends: list[int], img_ends: list[int],
+                 geni_ends: list[int], last_raw: list[int | None]):
+    n = len(bounds)
+    if n <= _MAX_BOUNDS:
+        return bounds, tuple(tok_ends), tuple(img_ends), tuple(geni_ends), tuple(last_raw)
+    keep_idx = _keep_bound_indices(n)
     return (
         tuple(bounds[i] for i in keep_idx),
         tuple(tok_ends[i - 1] for i in keep_idx[1:]),
@@ -305,7 +361,7 @@ class PromptPrefixCache:
 
     def _find_best_prefix(self, tok, prompt: str, plain: tuple[tuple[int, int], ...],
                           cuts: tuple[int, ...], counts: tuple[int, ...],
-                          img_spec: tuple | None) -> tuple[_Entry | None, int]:
+                          img_spec: tuple | None, *, need_ids: bool = True) -> tuple[_Entry | None, int]:
         """Return (best_entry, seg_idx) where best_entry.bounds[seg_idx] is the deepest exact shared prefix."""
         best_entry: _Entry | None = None
         best_end = 0
@@ -315,7 +371,7 @@ class PromptPrefixCache:
             return None, 0
         pat, max_len = _special_info(tok)
         for entry in reversed(self._entries.values()):
-            if entry.img_spec != img_spec or not entry.prompt:
+            if (need_ids and entry.ids is None) or entry.img_spec != img_spec or not entry.prompt:
                 continue
             ebounds = entry.bounds
             n_eb = len(ebounds) - 1
@@ -342,9 +398,12 @@ class PromptPrefixCache:
             if img_spec is not None and k >= 1:
                 cnt_diff = _first_diff_idx(counts, entry.counts)
                 k = bisect_right(entry.seg_img_ends, cnt_diff, 0, k)
+            esig = entry.seg_spec_cut
             while k >= 1 and ebounds[k] > best_end:
                 c = ebounds[k]
-                if (c == plen or _in_sorted(cuts, c)) and _cut_is_clean(pat, max_len, prompt, plain, c):
+                if ((c == plen or _in_sorted(cuts, c)) and _cut_is_clean(pat, max_len, prompt, plain, c)) or (
+                    k - 1 < len(esig) and esig[k - 1] and _spec_bound_is_clean(pat, max_len, prompt, plain, c)
+                ):
                     best_entry = entry
                     best_seg = k
                     best_end = c
@@ -352,10 +411,30 @@ class PromptPrefixCache:
                 k -= 1
         return best_entry, best_seg
 
+    def count(self, tok, prompt: str, plain, cuts, tail_ids: tuple[int, ...] = (),
+              img_counts: tuple[int, ...] | None = None,
+              img_spec: tuple | None = None,
+              expand_fn=None, refuse_fn=None) -> int:
+        return self._encode_core(
+            tok, prompt, plain, cuts, tail_ids=tail_ids,
+            img_counts=img_counts, img_spec=img_spec,
+            expand_fn=expand_fn, refuse_fn=refuse_fn, count_only=True,
+        )
+
     def encode(self, tok, prompt: str, plain, cuts, tail_ids: tuple[int, ...] = (),
                img_counts: tuple[int, ...] | None = None,
                img_spec: tuple | None = None,
                expand_fn=None, refuse_fn=None) -> CachedTokenIds:
+        return self._encode_core(
+            tok, prompt, plain, cuts, tail_ids=tail_ids,
+            img_counts=img_counts, img_spec=img_spec,
+            expand_fn=expand_fn, refuse_fn=refuse_fn, count_only=False,
+        )
+
+    def _encode_core(self, tok, prompt: str, plain, cuts, tail_ids: tuple[int, ...] = (),
+                     img_counts: tuple[int, ...] | None = None,
+                     img_spec: tuple | None = None,
+                     expand_fn=None, refuse_fn=None, *, count_only: bool = False):
         plen = len(prompt)
         plain_t = _norm_plain(plain, plen)
         cuts_t = _norm_cuts(cuts, plen)
@@ -367,9 +446,14 @@ class PromptPrefixCache:
                 self._tok = tok
                 self._gen += 1
             gen = self._gen
+            hit_found = False
+            hit_count = 0
+            hit_ids: list[int] | None = None
+            hit_geni: str | None = None
             # Exact-hit fast path before any boundary splitting or special-token scanning.
             for eid, entry in reversed(self._entries.items()):
-                if (len(entry.prompt) == plen
+                if ((count_only or entry.ids is not None)
+                        and len(entry.prompt) == plen
                         and entry.img_spec == img_spec
                         and entry.counts == counts_t
                         and entry.cuts == cuts_t
@@ -377,52 +461,90 @@ class PromptPrefixCache:
                         and entry.prompt == prompt):
                     self.hits += 1
                     self._entries.move_to_end(eid)
-                    if tail_ids:
-                        t_str = _join_ids(list(tail_ids))
-                        full_geni = (entry.geni_str + "," + t_str) if entry.geni_str else t_str
-                        return CachedTokenIds(entry.ids + list(tail_ids), full_geni)
-                    return CachedTokenIds(entry.ids, entry.geni_str)
-            best_entry, best_seg = self._find_best_prefix(tok, prompt, plain_t, cuts_t, counts_t, img_spec)
-            if best_entry is not None:
-                prefix_end = best_entry.bounds[best_seg]
-                prefix_bounds = best_entry.bounds[:best_seg + 1]
-                prefix_ids = list(best_entry.ids[:best_entry.seg_tok_ends[best_seg - 1]])
-                prefix_geni = best_entry.geni_str[:best_entry.seg_geni_ends[best_seg - 1]]
-                tok_ends = list(best_entry.seg_tok_ends[:best_seg])
-                img_ends = list(best_entry.seg_img_ends[:best_seg])
-                geni_ends = list(best_entry.seg_geni_ends[:best_seg])
-                last_raw = list(best_entry.seg_last_raw[:best_seg])
-                prev_tok = best_entry.seg_last_raw[best_seg - 1]
-                img_k = best_entry.seg_img_ends[best_seg - 1]
-                start_seg = best_seg
-                self.hits += 1
-            else:
-                prefix_end = 0
-                prefix_bounds = (0,)
-                prefix_ids = []
-                prefix_geni = ""
-                tok_ends = []
-                img_ends = []
-                geni_ends = []
-                last_raw = []
-                prev_tok = None
-                img_k = 0
-                start_seg = 0
-                self.misses += 1
+                    hit_found = True
+                    hit_count = entry.seg_tok_ends[-1] if entry.seg_tok_ends else 0
+                    hit_ids = entry.ids
+                    hit_geni = entry.geni_str
+                    break
+            if not hit_found:
+                best_entry, best_seg = self._find_best_prefix(
+                    tok, prompt, plain_t, cuts_t, counts_t, img_spec, need_ids=not count_only
+                )
+                if best_entry is not None:
+                    self.hits += 1
+                else:
+                    self.misses += 1
 
+        if hit_found:
+            if count_only:
+                return hit_count + len(tail_ids)
+            assert hit_ids is not None
+            if hit_geni is None:
+                hit_geni = _join_ids(hit_ids)
+            if tail_ids:
+                t_str = _join_ids(list(tail_ids))
+                full_geni = (hit_geni + "," + t_str) if hit_geni else t_str
+                return CachedTokenIds(hit_ids + list(tail_ids), full_geni)
+            return CachedTokenIds(hit_ids, hit_geni)
+
+        if best_entry is not None:
+            prefix_end = best_entry.bounds[best_seg]
+            prefix_bounds = best_entry.bounds[:best_seg + 1]
+            tok_cut = best_entry.seg_tok_ends[best_seg - 1]
+            tok_ends = list(best_entry.seg_tok_ends[:best_seg])
+            img_ends = list(best_entry.seg_img_ends[:best_seg])
+            last_raw = list(best_entry.seg_last_raw[:best_seg])
+            spec_cuts = (list(best_entry.seg_spec_cut[:best_seg])
+                         if best_entry.seg_spec_cut else [False] * best_seg)
+            prev_tok = best_entry.seg_last_raw[best_seg - 1]
+            img_k = best_entry.seg_img_ends[best_seg - 1]
+            start_seg = best_seg
+            if count_only:
+                prefix_geni = ""
+                geni_ends: list[int] = []
+            else:
+                assert best_entry.geni_str is not None and best_entry.seg_geni_ends is not None
+                prefix_geni = best_entry.geni_str[:best_entry.seg_geni_ends[best_seg - 1]]
+                geni_ends = list(best_entry.seg_geni_ends[:best_seg])
+        else:
+            prefix_end = 0
+            prefix_bounds = (0,)
+            tok_cut = 0
+            prefix_geni = ""
+            tok_ends = []
+            img_ends = []
+            geni_ends = []
+            last_raw = []
+            spec_cuts = []
+            prev_tok = None
+            img_k = 0
+            start_seg = 0
+
+        spec_set: set[int] = set()
         if best_entry is not None and prefix_end == plen:
             all_bounds = prefix_bounds
         elif plen == 0:
             all_bounds = (0, 0)
         else:
             pat, max_len = _special_info(tok)
-            candidates = _select_suffix_cuts(cuts_t, prefix_end, plen)
-            suffix_bounds = _filter_clean_bounds(pat, max_len, prompt, plain_t, candidates)
+            if len(cuts_t) <= 1 and pat is not None:
+                spec_ends = _collect_special_ends(pat, prompt, plain_t, cuts_t, prefix_end, plen)
+                spec_set = set(spec_ends)
+                interior_spec = [c for c in spec_ends if c < plen]
+                explicit_cand = [c for c in cuts_t if prefix_end < c < plen]
+                clean_explicit = _filter_clean_bounds(pat, max_len, prompt, plain_t, explicit_cand)
+                merged = (tuple(sorted(set(interior_spec) | set(clean_explicit)))
+                          if clean_explicit else tuple(interior_spec))
+                suffix_bounds = _select_suffix_cuts(merged, prefix_end, plen)
+            else:
+                candidates = _select_suffix_cuts(cuts_t, prefix_end, plen)
+                suffix_bounds = _filter_clean_bounds(pat, max_len, prompt, plain_t, candidates)
             all_bounds = (*prefix_bounds, *suffix_bounds, plen)
 
         new_ids: list[int] = []
-        geni_parts: list[str] = [prefix_geni] if prefix_geni else []
-        geni_len = len(prefix_geni)
+        new_count = 0
+        geni_parts: list[str] = [prefix_geni] if (not count_only and prefix_geni) else []
+        geni_len = len(prefix_geni) if not count_only else 0
         p_idx = bisect_left(plain_t, (prefix_end, 0)) if plain_t else 0
         c_idx = bisect_right(cuts_t, prefix_end) if cuts_t else 0
         n_plain = len(plain_t)
@@ -452,24 +574,57 @@ class PromptPrefixCache:
             if seg_raw:
                 prev_tok = seg_raw[-1]
             if seg_exp:
-                new_ids.extend(seg_exp)
-                s_str = _join_ids(seg_exp)
-                if geni_len > 0:
-                    geni_parts.append(",")
-                    geni_len += 1
-                geni_parts.append(s_str)
-                geni_len += len(s_str)
-            tok_ends.append(len(prefix_ids) + len(new_ids))
+                new_count += len(seg_exp)
+                if not count_only:
+                    new_ids.extend(seg_exp)
+                    s_str = _join_ids(seg_exp)
+                    if geni_len > 0:
+                        geni_parts.append(",")
+                        geni_len += 1
+                    geni_parts.append(s_str)
+                    geni_len += len(s_str)
+            tok_ends.append(tok_cut + new_count)
             img_ends.append(img_k)
-            geni_ends.append(geni_len)
+            if not count_only:
+                geni_ends.append(geni_len)
             last_raw.append(prev_tok)
+            spec_cuts.append(b1 in spec_set)
 
         if img_spec is not None and img_k != len(counts_t):
             refuse_fn("the prompt and its images do not match")
 
-        base_ids = prefix_ids + new_ids
-        base_geni = "".join(geni_parts)
-        e_bounds, e_tok, e_img, e_geni, e_last = _thin_bounds(all_bounds, tok_ends, img_ends, geni_ends, last_raw)
+        total_count = tok_cut + new_count
+        if count_only:
+            base_ids: list[int] | None = None
+        elif best_entry is not None:
+            assert best_entry.ids is not None
+            if new_ids:
+                base_ids = best_entry.ids[:tok_cut]
+                base_ids.extend(new_ids)
+            elif tok_cut == len(best_entry.ids):
+                base_ids = best_entry.ids
+            else:
+                base_ids = best_entry.ids[:tok_cut]
+        else:
+            base_ids = new_ids
+
+        base_geni = None if count_only else "".join(geni_parts)
+        n_bounds = len(all_bounds)
+        if n_bounds <= _MAX_BOUNDS:
+            e_bounds = all_bounds
+            e_tok = tuple(tok_ends)
+            e_img = tuple(img_ends)
+            e_geni = None if count_only else tuple(geni_ends)
+            e_last = tuple(last_raw)
+            e_spec = tuple(spec_cuts)
+        else:
+            keep_idx = _keep_bound_indices(n_bounds)
+            e_bounds = tuple(all_bounds[i] for i in keep_idx)
+            e_tok = tuple(tok_ends[i - 1] for i in keep_idx[1:])
+            e_img = tuple(img_ends[i - 1] for i in keep_idx[1:])
+            e_geni = None if count_only else tuple(geni_ends[i - 1] for i in keep_idx[1:])
+            e_last = tuple(last_raw[i - 1] for i in keep_idx[1:])
+            e_spec = tuple(spec_cuts[i - 1] for i in keep_idx[1:])
 
         entry = _Entry(
             prompt=prompt,
@@ -485,15 +640,36 @@ class PromptPrefixCache:
             seg_last_raw=e_last,
             ids=base_ids,
             geni_str=base_geni,
+            seg_spec_cut=e_spec,
         )
         with self._lock:
             if self._tok is tok and self._gen == gen:
-                eid = self._next_id
-                self._next_id += 1
-                self._entries[eid] = entry
-                while len(self._entries) > self._max_entries:
-                    self._entries.popitem(last=False)
+                dup_id = None
+                existing = None
+                for eid, cur in reversed(self._entries.items()):
+                    if (len(cur.prompt) == plen
+                            and cur.img_spec == img_spec
+                            and cur.counts == counts_t
+                            and cur.cuts == cuts_t
+                            and cur.plain == plain_t
+                            and cur.prompt == prompt):
+                        dup_id = eid
+                        existing = cur
+                        break
+                if dup_id is not None:
+                    if existing is not None and existing.ids is None and base_ids is not None:
+                        self._entries[dup_id] = entry
+                    self._entries.move_to_end(dup_id)
+                else:
+                    eid = self._next_id
+                    self._next_id += 1
+                    self._entries[eid] = entry
+                    while len(self._entries) > self._max_entries:
+                        self._entries.popitem(last=False)
 
+        if count_only:
+            return total_count + len(tail_ids)
+        assert base_ids is not None and base_geni is not None
         if tail_ids:
             full_ids = base_ids + list(tail_ids)
             t_str = _join_ids(list(tail_ids))

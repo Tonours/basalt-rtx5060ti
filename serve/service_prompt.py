@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,7 @@ from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT
 # what an earlier picture or video that cannot be read becomes in the prompt
 OMITTED_IMAGE = "[image omitted: it could not be read]"
 OMITTED_VIDEO = "[video omitted: it could not be read]"
+_PROMPT_CACHE_LOCK = threading.Lock()
 
 
 def continued_reply(messages, thinking: bool) -> tuple[list, str]:
@@ -391,18 +393,38 @@ class ServicePrompt:
                         times = [t + offset for t in result.times] if offset else result.times
                         spliced.append(self.dialect.video_text(times, result.rows))
         img_counts = tuple(r for r in results if isinstance(r, int)) if images else None
-        if media and type(self).encode_prompt is ServicePrompt.encode_prompt and "encode_prompt" not in self.__dict__:
+        if media and self._uses_default_encode_prompt():
             return self._encode_prompt_cached(messages, tools, kwargs, spliced, force, img_counts)
         ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
         if images:
             ids = self._expand_images(ids, list(img_counts))
         return ids
 
-    def _encode_prompt_cached(self, messages, tools, kwargs, videos=None, force=None, img_counts=None):
+    def _uses_default_encode_prompt(self) -> bool:
+        return (type(self).encode_prompt is ServicePrompt.encode_prompt
+                and getattr(self.encode_prompt, "__func__", None) is ServicePrompt.encode_prompt)
+
+    def _get_prompt_prefix_cache(self) -> PromptPrefixCache:
         cache = getattr(self, "_prompt_prefix_cache", None)
-        if cache is None:
-            cache = PromptPrefixCache(max_entries=8)
-            self._prompt_prefix_cache = cache
+        if cache is not None:
+            return cache
+        lock = getattr(self, "_prompt_cache_lock", None) or _PROMPT_CACHE_LOCK
+        with lock:
+            cache = getattr(self, "_prompt_prefix_cache", None)
+            if cache is None:
+                cache = PromptPrefixCache(max_entries=8)
+                self._prompt_prefix_cache = cache
+            return cache
+
+    def count_prompt_tokens(self, messages, tools, kwargs, force=None) -> int:
+        """Count a text prompt's tokens through the prefix cache unless encode_prompt is overridden."""
+        if self._uses_default_encode_prompt():
+            return self._encode_prompt_cached(messages, tools, kwargs, force=force, count_only=True)
+        return len(self.encode_prompt(messages, tools, kwargs, force=force))
+
+    def _encode_prompt_cached(self, messages, tools, kwargs, videos=None, force=None, img_counts=None,
+                              *, count_only: bool = False):
+        cache = self._get_prompt_prefix_cache()
         kwargs = self.thinking_kwargs(kwargs)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
@@ -416,7 +438,8 @@ class ServicePrompt:
             start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
             literal = tuple(self.tok.encode(self.dialect.image_pad, parse_special=False))
             img_spec = (pad, start, literal)
-        return cache.encode(
+        fn = cache.count if count_only else cache.encode
+        return fn(
             self.tok,
             prompt,
             plain,

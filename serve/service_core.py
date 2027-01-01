@@ -253,6 +253,9 @@ class ServiceCore:
     @tok.setter
     def tok(self, value) -> None:
         self._tok, self._literals, self._stop_ids, self._marks = value, None, None, None
+        cache = getattr(self, "_prompt_prefix_cache", None)
+        if cache is not None:
+            cache.clear()
 
     @property
     def marks(self) -> dict:
@@ -401,6 +404,8 @@ class ServiceCore:
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
+        self._prompt_cache_lock = threading.Lock()
+        self._prompt_prefix_cache = None
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
