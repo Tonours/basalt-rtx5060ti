@@ -765,12 +765,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         return
                     from serve.totals import totals_reset_file
                     with shown.status_lock:
+                        with shown._totals_io_lock:
+                            prev = totals_reset_file(shown.totals_path)
                         shown.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
                         shown.requests_done = 0
                         shown.totals_since = time.time()
                         pending_totals = shown._snapshot_totals()
-                    with shown._totals_io_lock:
-                        prev = totals_reset_file(shown.totals_path)
                     shown._write_totals(pending_totals)
                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
                     return
