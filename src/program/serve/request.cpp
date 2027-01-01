@@ -25,8 +25,11 @@ void Request::put_incoming_back() {
         const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
         // A sole untiered park belongs to the displaced conversation when one was captured.
         if (!untiered || runtime_.conversations->slot_size() == 0) {
+            const size_t held = incoming->bytes() +
+                std::min(runtime_.conversations->slot_bytes(), SIZE_MAX - incoming->bytes());
             const size_t limit = runtime_.conversations->has_recyclable_slot()
-                ? runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) incoming->live.ids.size())) : 0;
+                ? runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) incoming->live.ids.size()), held)
+                : 0;
             (void) runtime_.conversations->put_back(std::move(*incoming), runtime_.park_slots(), limit);
         }
     } else {

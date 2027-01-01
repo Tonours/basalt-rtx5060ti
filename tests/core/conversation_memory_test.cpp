@@ -140,5 +140,33 @@ int main() {
         check(exact_only.available == 72 * GiB && exact_only.floor == 4 * GiB && exact_only.cgroup,
               "explicit min_free without reserve keeps 4G cgroup floor");
     }
+    {   // tight-RAM reserve coupling + recycled pool_bytes credit
+        constexpr uint64_t MiB = 1ull << 20;
+        basalt::platform::HostMemory tight;
+        tight.host_available = tight.host_pinnable = tight.available = tight.pinnable = 1800 * MiB;
+        const ConversationFloor uncoupled = ConversationFloor::combine(
+            ConversationFloor::exact(2560 * MiB), ConversationFloor::from_reserve(512 * MiB));
+        const auto r_uncoupled = conversation_memory_reading(tight, uncoupled);
+        check(!conversation_admission(true, 512 * MiB, r_uncoupled.available, 0, r_uncoupled.floor),
+              "uncoupled 2560 MiB floor locks out 1800 MiB free RAM under --ram-reserve-mib 512");
+        const ConversationFloor coupled = ConversationFloor::combine(
+            ConversationFloor::exact(512 * MiB), ConversationFloor::from_reserve(512 * MiB));
+        const auto r_coupled = conversation_memory_reading(tight, coupled);
+        check(r_coupled.floor == 512 * MiB &&
+              (bool) conversation_admission(true, 512 * MiB, r_coupled.available, 0, r_coupled.floor),
+              "coupled 512 MiB floor retains pool and admits parks at 1800 MiB free RAM");
+        // Recycled pool_bytes reduce fresh OS RAM needed during capture admission.
+        check(conversation_net_need(1400 * MiB, 512 * MiB) == 888 * MiB &&
+              conversation_net_need(256 * MiB, 512 * MiB) == 0,
+              "conversation_net_need saturates at zero when pool covers need");
+        check(!conversation_admission(true, 512 * MiB, 1800 * MiB, 1400 * MiB, 512 * MiB),
+              "1400 MiB capture without pool credit exceeds 1288 MiB headroom");
+        check((bool) conversation_admission(true, 512 * MiB, 1800 * MiB,
+                                            conversation_net_need(1400 * MiB, 512 * MiB), 512 * MiB),
+              "1400 MiB capture with 512 MiB recycled pool credit fits 1288 MiB headroom");
+        check(!conversation_admission(true, 512 * MiB, 1800 * MiB,
+                                      conversation_net_need(1900 * MiB, 512 * MiB), 512 * MiB),
+              "1900 MiB capture still rejected when net 1388 MiB exceeds 1288 MiB headroom");
+    }
     std::printf("conversation_memory_test: %d checks passed\n", checks);
 }

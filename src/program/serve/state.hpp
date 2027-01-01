@@ -181,15 +181,18 @@ public:
                                   basalt::core::Admission* verdict = nullptr);
     /// capture_admit_reclaiming, and when RAM is still short the cached conversations are shed, each pass
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
-    /// `verdict` gets the check that decided, as capture_admit's.
-    bool capture_admit_shedding(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict = nullptr);
+    /// `keep_pool` preserves reusable segments already credited out of `need`. `verdict` gets the deciding check.
+    bool capture_admit_shedding(uint64_t need, basalt::core::ConversationFloor floor,
+                                basalt::core::Admission* verdict = nullptr, bool keep_pool = false);
+    uint64_t park_min_free_bytes() const;
     basalt::core::ConversationFloor untiered_park_floor() const;
     basalt::core::ConversationFloor guard_park_floor() const;
-    size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
+    size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt, size_t resident_bytes = 0);
     size_t park_prefault_segments(int64_t positions);
     void prefault_during_decode(int64_t positions, int slot = 0);
     void prefault_during_prefill(int64_t positions, int slot);
     size_t park_warm_credit(int64_t positions, int slot);
+    size_t retain_park_pool(const std::vector<size_t>& sizes);
     void prefault_during_idle();
     // Signal the worker to stop before prompt reads and parks, without waiting for it.
     void finish_park_prefault(bool keep);
@@ -205,7 +208,7 @@ public:
     /// capture_admit, then refuse_parking or parking_admitted by its verdict. With `shed`, a refusal by physical RAM
     /// sheds parked conversations first, as capture_admit_shedding does, and refuses only if that frees too little.
     bool admit_parking(uint64_t need, basalt::core::ConversationFloor floor, const char* what, size_t tokens,
-                       uint64_t snapshot_bytes, bool shed = false);
+                       uint64_t snapshot_bytes, bool shed = false, bool keep_pool = false);
     virtual bool park_current(size_t held, int64_t kept) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
@@ -408,8 +411,8 @@ public:
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
     virtual int64_t disk_min_tokens() const = 0;
-    // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
-    int64_t disk_min_floor() const;
+    // the disk tier's floor: --conversation-cache-disk-min-tokens when set, 0 when falling back without RAM, else the model's own
+    int64_t disk_min_floor(bool fallback = false) const;
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
     uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
@@ -424,7 +427,8 @@ public:
     /// what the boot line says the mode is.
     const char* park_mode_text() const;
     basalt::core::ConversationFloor disk_floor{};
-    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, uint64_t adapter);
+    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks,
+                  uint64_t adapter, bool fallback = false);
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};
