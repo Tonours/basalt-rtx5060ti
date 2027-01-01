@@ -3,6 +3,7 @@
     python3 -m unittest tools.test_tokenizer
     BASALT_TOKENIZER_DIR=<pack>/tokenizer python3 -m unittest tools.test_tokenizer   # also the real vocabulary
 """
+import gc
 import json
 import os
 import sys
@@ -140,6 +141,38 @@ class PieceMemo(unittest.TestCase):
         a.append(-1)
         self.assertEqual(memo.encode("hello world")[-1] == -1, False)
 
+    def test_lazy_bpe_ranks_and_untracked_piece_cache(self):
+        tokens, merges, types = self.data
+        tk = T.Tokenizer(tokens, merges, types)
+        # Construction does not eagerly build BPE merge ranks or compile pre-tokenizer regexes.
+        self.assertIsNone(tk._ranks)
+        self.assertIsNone(tk._res_cache)
+        # Control-only lookup and special-token encode do not trigger BPE initialization.
+        self.assertIn("<|im_start|>", tk.control_tokens)
+        self.assertEqual(len(tk.encode("<|im_start|>", parse_special=True)), 1)
+        self.assertIsNone(tk._ranks)
+        self.assertIsNone(tk._res_cache)
+        # First plain-text encode initializes both lazily and stores GC-untracked tuples in _piece_ids.
+        ids = tk.encode("Hello, world!")
+        self.assertIsNotNone(tk._ranks)
+        self.assertIsNotNone(tk._res_cache)
+        self.assertTrue(tk._piece_ids)
+        gc.collect(0)
+        for cached in tk._piece_ids.values():
+            self.assertIsInstance(cached, tuple)
+            self.assertFalse(gc.is_tracked(cached))
+        self.assertEqual(tk.decode(ids), "Hello, world!")
+
+    def test_lazy_ranks_still_validate_bad_merges(self):
+        b2u = T.BYTE_TO_UNICODE
+        base = [b2u[b] for b in range(256)]
+        bad_pair = T.Tokenizer(base, ["not_a_pair"], [1] * 256)
+        with self.assertRaises(ValueError):
+            bad_pair.encode("hello")
+        bad_tok = T.Tokenizer(base, ["a MISSING_TOKEN"], [1] * 256)
+        with self.assertRaises(ValueError):
+            bad_tok.encode("hello")
+
 
 class Threads(unittest.TestCase):
     """The server encodes prompts on several threads at once."""
@@ -174,7 +207,9 @@ class Threads(unittest.TestCase):
         data = synthetic(CORPUS * 2)
         texts = ["".join(CORPUS) + str(i) for i in range(16)]
         want = [make(*data).encode(t, parse_special=True) for t in texts]
-        shared = make(*data)                                # they also share one memo
+        shared = make(*data)                                # cold lazy init + shared memo across threads
+        self.assertIsNone(shared._ranks)
+        self.assertIsNone(shared._res_cache)
         with ThreadPoolExecutor(8) as pool:
             self.assertEqual(list(pool.map(lambda t: shared.encode(t, parse_special=True), texts)), want)
 
