@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "basalt/kernels/cpu/swiglu.hpp"
 
@@ -20,28 +21,61 @@ struct Mxfp4SparsePlan {
     uint16_t active_cg[kMaxChunks][kMaxGroups];
 };
 
+/// Pre-unpacked Q8_0 activations for a batch of `nt` tokens (`1 <= nt <= 8`) in contiguous interleaved block order
+/// (`blk[ib * nt + t]`, `d[ib * nt + t]`). Prepared once per unique token tuple per layer in ExpertPool so parallel
+/// row slices skip repeated token prep while reading a single contiguous L1D stream.
+struct alignas(64) Mxfp4TokBatch {
+    static constexpr int kMaxN = 16384;
+    static constexpr int kMaxT = 8;
+    struct alignas(64) Blk {
+        int8_t y[32];
+        int32_t seed[8];
+    };
+    std::vector<Blk> blk;
+    std::vector<float> d;
+    int nt = 0;
+    int nb = 0;
+};
+
 #if defined(__x86_64__) || defined(_M_X64)
 
 /// Whether a layer's geometry fits these kernels (rows a multiple of 64 values, at most 16384).
 bool mxfp4_256_fits(int n_embd, int n_ff) noexcept;
 
+/// Precomputes quantized bytes, -12 * four-wise byte sums, and FP32 block scales for `nt` Q8_0 tokens (`nt <= 8`).
+void mxfp4_256_prep_batch(const void* const* act, int nt, int n, Mxfp4TokBatch& dst);
+void mxfp4_256_prep_batch_base(const void* const* act, int nt, int n, Mxfp4TokBatch& dst);
+void mxfp4_256_prep_batch_vnni(const void* const* act, int nt, int n, Mxfp4TokBatch& dst);
+
 /// ff[t][r] = swiglu(glu, gate_r . a[t], up_r . a[t]) for rows [r0, r1); gate rows at blob, up at blob + up_off.
 void mxfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                        const void* const* act, int nt, float* const* ff, int r0, int r1);
+void mxfp4_256_gu_rows_prepped(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
+                               const Mxfp4TokBatch& batch, float* const* ff, int r0, int r1);
 
 /// out[t][r] = w_r . a[t] for rows [r0, r1).
 void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1);
+void mxfp4_256_down_rows_prepped(const uint8_t* w, size_t row_bytes, int n, const Mxfp4TokBatch& batch,
+                                 float* const* out, int r0, int r1);
 
 /// Explicit ISA rungs (`_base`: AVX2 vpmaddubsw+vpmaddwd; `_vnni`: AVX-VNNI vpdpbusd behind cpu_avxvnni_ok).
 void mxfp4_256_gu_rows_base(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                             const void* const* act, int nt, float* const* ff, int r0, int r1);
 void mxfp4_256_gu_rows_vnni(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                             const void* const* act, int nt, float* const* ff, int r0, int r1);
+void mxfp4_256_gu_rows_prepped_base(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
+                                    const Mxfp4TokBatch& batch, float* const* ff, int r0, int r1);
+void mxfp4_256_gu_rows_prepped_vnni(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
+                                    const Mxfp4TokBatch& batch, float* const* ff, int r0, int r1);
 void mxfp4_256_down_rows_base(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                               float* const* out, int r0, int r1);
 void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                               float* const* out, int r0, int r1);
+void mxfp4_256_down_rows_prepped_base(const uint8_t* w, size_t row_bytes, int n, const Mxfp4TokBatch& batch,
+                                      float* const* out, int r0, int r1);
+void mxfp4_256_down_rows_prepped_vnni(const uint8_t* w, size_t row_bytes, int n, const Mxfp4TokBatch& batch,
+                                      float* const* out, int r0, int r1);
 
 /// Precomputes active 32-column groups for up to 8 tokens (`nt <= 8`, `n_ff <= 16384`) once before down slices fan out.
 void mxfp4_256_sparse_down_plan(const float* const* ff, int nt, int n_ff, Mxfp4SparsePlan& plan);
@@ -63,15 +97,29 @@ void mxfp4_256_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff, b
 #else
 
 inline bool mxfp4_256_fits(int, int) noexcept { return false; }
+inline void mxfp4_256_prep_batch(const void* const*, int, int, Mxfp4TokBatch&) {}
+inline void mxfp4_256_prep_batch_base(const void* const*, int, int, Mxfp4TokBatch&) {}
+inline void mxfp4_256_prep_batch_vnni(const void* const*, int, int, Mxfp4TokBatch&) {}
 inline void mxfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int, float* const*,
                               int, int) {}
+inline void mxfp4_256_gu_rows_prepped(const uint8_t*, size_t, size_t, int, const SwiGlu&, const Mxfp4TokBatch&,
+                                      float* const*, int, int) {}
 inline void mxfp4_256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_down_rows_prepped(const uint8_t*, size_t, int, const Mxfp4TokBatch&, float* const*, int, int) {}
 inline void mxfp4_256_gu_rows_base(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
                                    float* const*, int, int) {}
 inline void mxfp4_256_gu_rows_vnni(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
                                    float* const*, int, int) {}
+inline void mxfp4_256_gu_rows_prepped_base(const uint8_t*, size_t, size_t, int, const SwiGlu&, const Mxfp4TokBatch&,
+                                           float* const*, int, int) {}
+inline void mxfp4_256_gu_rows_prepped_vnni(const uint8_t*, size_t, size_t, int, const SwiGlu&, const Mxfp4TokBatch&,
+                                           float* const*, int, int) {}
 inline void mxfp4_256_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 inline void mxfp4_256_down_rows_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_down_rows_prepped_base(const uint8_t*, size_t, int, const Mxfp4TokBatch&, float* const*, int,
+                                             int) {}
+inline void mxfp4_256_down_rows_prepped_vnni(const uint8_t*, size_t, int, const Mxfp4TokBatch&, float* const*, int,
+                                             int) {}
 inline void mxfp4_256_sparse_down_plan(const float* const*, int, int, Mxfp4SparsePlan&) {}
 inline void mxfp4_256_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {}
 inline void mxfp4_256_sparse_down_rows_planned(const uint8_t*, int, int, const float* const*, int, float* const*, int,

@@ -38,6 +38,7 @@
 namespace basalt::kernels::cpu {
 namespace sectors { struct Plan; }
 struct Mxfp4SparsePlan;
+struct Mxfp4TokBatch;
 
 /// One expert for the `nt` tokens of a verify window that were routed to it.  Every token's output is bitwise the
 /// single-token job's.
@@ -401,6 +402,8 @@ private:
     struct Exl3PoolBuf;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
     std::vector<std::unique_ptr<Mxfp4SparsePlan>> sparse_plan_;   ///< lazy per-expert active-group table for AVX2 sparse_down
+    std::vector<std::unique_ptr<Mxfp4TokBatch>> mxfp4_tok_batch_;   ///< lazy once-per-layer prepped Q8_0 token batches for AVX2 MXFP4
+    std::vector<int> mxfp4_job_batch_;   ///< per-expert index into mxfp4_tok_batch_ (-1 if unprepped)
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };

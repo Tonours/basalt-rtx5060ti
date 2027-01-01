@@ -116,6 +116,27 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     }
     float* ff[MAXT];
     for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+    if ((size_t) e < mxfp4_job_batch_.size() && mxfp4_job_batch_[(size_t) e] >= 0) {
+        const Mxfp4TokBatch& batch = *mxfp4_tok_batch_[(size_t) mxfp4_job_batch_[(size_t) e]];
+        if (jf.relu2_cap > 0.f) {
+            mxfp4_256_down_rows_prepped(j.blob + jf.up_off, jf.up_row, (int) jf.n_embd, batch, ff, r0, r1);
+            const float c = jf.relu2_cap;
+            if (std::isfinite(c) && c > 0.f) {
+                for (int t = 0; t < j.nt; ++t) exl3_detail::relu2_cap_avx2(ff[t], r0, r1, c);
+            } else {
+                for (int t = 0; t < j.nt; ++t)
+                    for (int r = r0; r < r1; ++r) {
+                        const float x = ff[t][r];
+                        const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
+                        ff[t][r] = v * v;
+                    }
+            }
+        } else {
+            const SwiGlu glu{jf.swiglu_limit, jf.gate_softcap, jf.up_softcap, jf.gelu};
+            mxfp4_256_gu_rows_prepped(j.blob, jf.gu_row, jf.up_off, (int) jf.n_embd, glu, batch, ff, r0, r1);
+        }
+        return;
+    }
     native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1);
 }
 
