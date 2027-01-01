@@ -35,6 +35,10 @@ constexpr int kCheckpointGrid = kChunk;
 constexpr int prompt_grid(int64_t interval, int chunk) {
     return chunk > kCheckpointGrid && interval % chunk ? kCheckpointGrid : chunk;
 }
+/// Short non-media prompt spans up to kRows rows fold into decode windows; reproducible runs keep the chunk path.
+constexpr int prompt_fold_window(bool reproducible) {
+    return reproducible ? 1 : kRows;
+}
 
 /// A DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
 /// for a lone NVFP4 or two-card session, and two blocks on one card (where multi-slot shared scratch already holds at

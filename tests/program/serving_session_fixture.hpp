@@ -34,6 +34,12 @@ struct Session final : basalt::model::ModelSession {
     int window_rows_ = 0;
     int64_t between_min_rows_ = 0, burst_rows_ = 0;
     int max_win = 1, max_lookup = 1, max_greedy_lookup = 1;
+    int batch_cap = 0, fold_win = 1, fold_rows = 0;
+    int64_t fold_limit = INT64_MAX, lag_rows = 0;
+    bool fold_headless = false;
+    int prefill_calls = 0, decode_calls = 0, headless_windows = 0, batch_calls = 0, max_batch_slots = 0;
+    std::vector<int> window_widths;
+    std::vector<int64_t> saved_positions;
     bool copy_drafts_on = false;
     int64_t limit_from = -1;
     int max_seen_window = 0;
@@ -71,9 +77,16 @@ struct Session final : basalt::model::ModelSession {
     int max_window() const override { return max_win; }
     int max_lookup_window() const override { return max_lookup; }
     int max_greedy_lookup_window() const override { return max_greedy_lookup; }
+    int batch_rows() const override { return batch_cap; }
+    int prompt_fold_window() const override { return fold_win; }
+    int prompt_fold_rows() const override { return fold_rows; }
+    int64_t prompt_fold_read_limit() const override { return fold_limit; }
+    bool prompt_fold_headless() const override { return fold_headless; }
+    int64_t checkpoint_lag_rows() const override { return lag_rows; }
     bool copy_drafts() const override { return copy_drafts_on; }
     int window_limit(int64_t pos) const override { return limit_from >= 0 && pos >= limit_from ? max_win : 0; }
     Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
+        ++prefill_calls;
         counts.full_reads += r.pos == 0;
         counts.read_tokens += r.n_tokens;
         const int64_t stop = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
@@ -92,6 +105,9 @@ struct Session final : basalt::model::ModelSession {
     }
     Result decode_window(const basalt::model::DecodeRequest& r) override {
         if (r.pos > 0 && r.pos < whole_from) return {Status::Error, "the window needs rows left short"};
+        ++decode_calls;
+        window_widths.push_back(r.n_tokens);
+        if (!r.next_token && !r.row_tokens && !r.logits) ++headless_windows;
         if (r.n_tokens > max_seen_window) max_seen_window = r.n_tokens;
         for (int i = 0; i < r.n_tokens; ++i) {
             const auto result = feed(r.tokens + i, 1, r.pos + i);
@@ -99,6 +115,15 @@ struct Session final : basalt::model::ModelSession {
             const int32_t next = next_token ? next_token(r.pos + i) : (int32_t) (state.hash % 200) + 1;
             if (r.row_tokens) r.row_tokens[i] = next;
             if (r.next_token) *r.next_token = next;
+        }
+        return {};
+    }
+    Result decode_batch(basalt::model::ModelSession* const* peers, const basalt::model::DecodeRequest* reqs, int n) override {
+        ++batch_calls;
+        if (n > max_batch_slots) max_batch_slots = n;
+        for (int i = 0; i < n; ++i) {
+            const Result res = peers[i]->decode_window(reqs[i]);
+            if (!res.ok()) return res;
         }
         return {};
     }
@@ -111,10 +136,17 @@ struct Session final : basalt::model::ModelSession {
     }
     size_t running_bytes() const override { return sizeof(Head); }
     Result running_state(int64_t pos, bool save, basalt::core::RunningState& out) override {
-        if (save && (pos != state.position || pos < whole_from)) return {Status::Error, "wrong checkpoint boundary"};
+        if (save && (pos > state.position || state.position - pos > lag_rows || pos < whole_from))
+            return {Status::Error, "wrong checkpoint boundary"};
+        if (save) saved_positions.push_back(pos);
         out = {};
         out.head.resize(sizeof(Head));
-        if (save) std::memcpy(out.head.data(), &state, sizeof state);
+        if (save) {
+            Head saved_head{};
+            for (int64_t i = 0; i < pos; ++i) saved_head.hash = step(saved_head.hash, cells[(size_t) i]);
+            saved_head.position = pos;
+            std::memcpy(out.head.data(), &saved_head, sizeof saved_head);
+        }
         return {};
     }
     Result running_restored(int64_t pos, const uint8_t* head) override {

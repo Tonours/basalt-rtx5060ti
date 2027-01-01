@@ -475,4 +475,176 @@ void serving_session_edges() {
     std::error_code error;
     check(std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(dir.c_str())), error) > 0 && !error,
           "all streaming file readers close before the store directory is removed");
+
+    // Short non-media prompt folding with lagged turn checkpoints (Muse Glimmer profile):
+    // 1..16 prefill rows fold headlessly into a single decode window (both concurrent batch admission beside an
+    // actively decoding slot and solo requests, cold at=0 or warm suffix crossing 16-row/grid boundaries), while
+    // >= 17 prefill rows and --reproducible (fold_win=1) stay on prefill_chunk.
+    for (const int max_win : {1, 16}) {
+        auto configure_glimmer = [&](Fixture& fx, int fw) {
+            fx.options.turn_token = 211;
+            fx.options.reply_role_token = 212;
+            for (auto* s : fx.sessions) {
+                s->window_rows_ = 2304;
+                s->lag_rows = 2304;
+                s->batch_cap = 32;
+                s->max_win = max_win;
+                s->fold_win = fw;
+                s->fold_rows = 16;
+                s->fold_limit = 16;
+                s->fold_headless = true;
+            }
+        };
+
+        // Reference state helper: full cold feed must match folded cells and recurrence hash.
+        Counts ref_counts;
+        auto expected_hash = [&](const std::vector<int32_t>& ids) {
+            Session ref(nullptr, ref_counts, false);
+            check(ref.feed(ids.data(), (int) ids.size(), 0).ok(), "reference recurrence feeds whole prompt");
+            return ref.state.hash;
+        };
+
+        // 1. Concurrent slot 1 admission beside actively decoding slot 0:
+        //    - cold 1 prefill row (2-token prompt),
+        //    - cold 16 prefill rows (17-token chat prompt with interior turn_at=11),
+        //    - warm suffix at=5123 crossing [5123, 5139) with 16 prefill rows and interior turn_at=5134.
+        {
+            Fixture fx(true, 16 << 20, 2);
+            configure_glimmer(fx, 16);
+            check(fx.admit(0, fx.hold(std::vector<int32_t>(64, 7)), false, 20) == 0, "slot 0 starts decoding");
+            check(fx.runtime->next_batch_window() && fx.runtime->bs[0].active && fx.runtime->bs[0].pend.empty(),
+                  "slot 0 is actively decoding with an empty pending queue");
+
+            // Case 1a: 1 prefill row (2 tokens total) on slot 1 while slot 0 decodes.
+            const std::vector<int32_t> two_tok{41, 42};
+            check(fx.admit(1, fx.hold(two_tok), false, 2) == 0, "slot 1 admits 1-row prefill prompt");
+            auto* s1 = fx.sessions[1];
+            check(s1->prefill_calls == 0 && s1->beside_calls.load() == 0 &&
+                      fx.runtime->bs[1].active && fx.runtime->bs[1].pend.size() == 1,
+                  "1-row prefill prompt skips prefill_chunk and read_beside and defers into pend");
+            const int batch_before = fx.sessions[0]->batch_calls;
+            check(fx.runtime->next_batch_window(), "shared batch round folds slot 1 beside slot 0");
+            check(fx.sessions[0]->batch_calls == batch_before + 1 && fx.sessions[0]->max_batch_slots == 2,
+                  "slot 0 and slot 1 run together in one decode_batch pass");
+            check(s1->headless_windows == 1 && s1->window_widths == std::vector<int>{1},
+                  "slot 1 folds its 1 forced prompt row headlessly");
+            while (fx.runtime->bs[1].active) check(fx.runtime->next_batch_window(), "slot 1 completes reply");
+
+            // Case 1b: 16 prefill rows (17 tokens total) with interior turn_at=11 on slot 1 while slot 0 decodes.
+            s1->prefill_calls = s1->decode_calls = s1->headless_windows = 0;
+            s1->window_widths.clear();
+            s1->saved_positions.clear();
+            std::vector<int32_t> chat17(17, 31);
+            chat17[11] = 211;
+            chat17[12] = 212;
+            check(fx.admit(1, fx.hold(chat17), false, 1) == 0, "slot 1 admits 16-row chat prompt");
+            check(s1->prefill_calls == 0 && s1->beside_calls.load() == 0 &&
+                      fx.runtime->bs[1].pend.size() == 16 && fx.runtime->bs[1].pend_check == 11,
+                  "lagged turn checkpoint keeps all 16 prefill rows deferred with pend_check=11");
+            check(fx.runtime->next_batch_window(), "first round folds up to turn_at=11");
+            check(fx.runtime->next_batch_window(), "second round folds reply header [11, 16)");
+            check(s1->headless_windows == 2 && s1->window_widths == std::vector<int>({11, 5}),
+                  "folded batch windows split cleanly at pend_check=11 even when max_window()==1");
+            check(std::find(s1->saved_positions.begin(), s1->saved_positions.end(), 11) != s1->saved_positions.end(),
+                  "turn checkpoint at 11 is saved on the slot");
+            check(fx.runtime->next_batch_window() && !fx.runtime->bs[1].active, "slot 1 decodes final prompt token");
+            std::vector<int32_t> prefix17(s1->cells.begin(), s1->cells.begin() + 17);
+            check(prefix17 == chat17, "folded 17-token chat prompt writes identical cells");
+
+            // Case 1c: Warm suffix append at=5123 crossing 16-row boundary [5123, 5139) with 16 prefill rows.
+            std::vector<int32_t> base_prefix(5123, 19);
+            check(fx.runtime->conversations->put(fx.image(base_prefix)), "5123-token prefix image parks in RAM");
+            std::vector<int32_t> warm_prompt = base_prefix;
+            warm_prompt.insert(warm_prompt.end(), 17, 53);
+            warm_prompt[5134] = 211;
+            warm_prompt[5135] = 212;
+            s1->prefill_calls = s1->decode_calls = s1->headless_windows = 0;
+            s1->window_widths.clear();
+            s1->saved_positions.clear();
+            check(fx.admit(1, fx.hold(warm_prompt), false, 1) == 5123, "slot 1 restores 5123-token prefix");
+            check(s1->prefill_calls == 0 && s1->beside_calls.load() == 0 &&
+                      fx.runtime->bs[1].pend.size() == 16 && fx.runtime->bs[1].pend_check == 5134,
+                  "warm 16-row suffix crossing 16-row boundary folds without prefill_chunk or read_beside");
+            while (fx.runtime->bs[1].active) check(fx.runtime->next_batch_window(), "warm folded suffix finishes");
+            check(s1->headless_windows == 2 && s1->window_widths == std::vector<int>({11, 5, 1}),
+                  "warm suffix folds [5123, 5134) and [5134, 5139) headlessly before decoding token 5139");
+            check(std::find(s1->saved_positions.begin(), s1->saved_positions.end(), 5134) != s1->saved_positions.end(),
+                  "warm suffix saves turn checkpoint at 5134");
+            check(std::vector<int32_t>(s1->cells.begin(), s1->cells.begin() + 5140) == warm_prompt,
+                  "warm folded suffix cells match full prompt");
+            fx.runtime->bs[0].stop = true;
+            fx.finish();
+        }
+
+        // 2. Boundary cutoff (17 prefill rows > 16) and --reproducible (fold_win=1) both stay on prefill_chunk.
+        for (const bool repro : {false, true}) {
+            Fixture fx(false, 0, 2);
+            configure_glimmer(fx, repro ? 1 : 16);
+            check(fx.admit(0, fx.hold(std::vector<int32_t>(64, 7)), false, 16) == 0, "slot 0 starts");
+            check(fx.runtime->next_batch_window(), "slot 0 decodes");
+            const std::vector<int32_t> ask(repro ? 4 : 18, 29);   // repro: 3 prefill rows; default: 17 prefill rows
+            check(fx.admit(1, fx.hold(ask), false, 1) == 0, "slot 1 admits non-folded prompt");
+            check(fx.sessions[1]->prefill_calls == 1 && fx.sessions[1]->beside_calls.load() == 1 &&
+                      fx.sessions[1]->headless_windows == 0,
+                  repro ? "--reproducible keeps short prompts on prefill_chunk"
+                        : "17 prefill rows (> kRows) stay on prefill_chunk / read_beside");
+            fx.finish();
+        }
+
+        // 3. Solo GEN (--batch 0): 16 prefill rows with interior turn_at (cold at=0 and warm at=5123) fold into one
+        //    headless 16-row decode_window, save the lagged turn checkpoint behind n-1, and match full-read state.
+        {
+            Fixture fx(false, 16 << 20, 1);
+            fx.options.batch = 0;
+            configure_glimmer(fx, 16);
+            auto& rt = *fx.runtime;
+            rt.solo_slot = rt.admit_slot = -1;
+            auto* s0 = fx.sessions[0];
+
+            std::vector<int32_t> chat17(17, 37);
+            chat17[11] = 211;
+            chat17[12] = 212;
+            rt.line = "GEN 1 temperature=0";
+            for (size_t i = 0; i < chat17.size(); ++i) rt.line += (i == 0 ? " " : ",") + std::to_string(chat17[i]);
+            {
+                SessionRequest req(rt);
+                check(req.execute() == Flow::next, "solo 17-token chat request completes");
+            }
+            check(s0->prefill_calls == 0 && s0->headless_windows == 1 &&
+                      s0->window_widths == std::vector<int>({16, 1}),
+                  "solo short chat folds 16 prefill rows into one headless decode_window");
+            check(s0->saved_positions == std::vector<int64_t>{11},
+                  "solo short chat saves lagged turn_at=11 behind the folded window");
+            check(std::vector<int32_t>(s0->cells.begin(), s0->cells.begin() + 17) == chat17,
+                  "solo folded cells match prompt");
+            Session check_state(nullptr, ref_counts, false);
+            check(check_state.feed(s0->cells.data(), (int) s0->cells.size(), 0).ok() &&
+                      check_state.state.hash == s0->state.hash &&
+                      expected_hash(s0->cells) == s0->state.hash,
+                  "solo folded recurrence state matches full cold feed");
+
+            // Warm solo suffix at=5123 with 16 prefill rows and interior turn_at=5134.
+            std::vector<int32_t> base5123(5123, 23);
+            check(rt.conversations->put(fx.image(base5123)), "solo 5123-token prefix parks in RAM");
+            std::vector<int32_t> warm = base5123;
+            warm.insert(warm.end(), 17, 61);
+            warm[5134] = 211;
+            warm[5135] = 212;
+            s0->prefill_calls = s0->decode_calls = s0->headless_windows = 0;
+            s0->window_widths.clear();
+            s0->saved_positions.clear();
+            const uint64_t warm_h = fx.hold(warm);
+            rt.line = "GEN 1 temperature=0 #" + std::to_string(warm_h);
+            {
+                SessionRequest req(rt);
+                check(req.execute() == Flow::next, "solo warm 16-row suffix completes");
+            }
+            check(s0->prefill_calls == 0 && s0->headless_windows == 1 &&
+                      s0->window_widths == std::vector<int>({16, 1}) &&
+                      std::find(s0->saved_positions.begin(), s0->saved_positions.end(), 5134) != s0->saved_positions.end(),
+                  "solo warm suffix at=5123 folds 16 rows headlessly and saves turn_at=5134");
+            check(expected_hash(s0->cells) == s0->state.hash,
+                  "solo warm folded recurrence state matches full cold feed");
+        }
+    }
 }
