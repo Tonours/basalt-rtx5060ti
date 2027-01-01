@@ -390,8 +390,8 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         }
         return true;
     };
-    uint64_t root_prefix = 0, live_prefix = 0;
-    if (cut.root >= 0 || cut.live >= 0) {
+    uint64_t root_prefix = 0, anchor_prefix = 0, live_prefix = 0;
+    if (cut.root >= 0 || cut.anchor >= 0 || cut.live >= 0) {
         Xxh64Stream ck_stream(prefix_seed);
         size_t ck_hashed = 0;
         auto ck_prefix = [&](int idx) -> uint64_t {
@@ -404,6 +404,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
             return key_of(all_ids.data(), n, all_imgs, adapter);
         };
         if (cut.root >= 0) root_prefix = ck_prefix(cut.root);
+        if (cut.anchor >= 0) anchor_prefix = ck_prefix(cut.anchor);
         if (cut.live >= 0) live_prefix = ck_prefix(cut.live);
     }
     if (cut.live < 0) {
@@ -423,7 +424,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         if (!read_state(opened.size() - 1, 0, root)) return fail("duplicate state section", opened.size() - 1);
     }
     if (cut.anchor >= 0) {
-        if (!open_part('s', check_keys[(size_t) cut.anchor], checks[(size_t) cut.anchor], checks[(size_t) cut.anchor]))
+        if (!open_part('s', check_keys[(size_t) cut.anchor], anchor_prefix, checks[(size_t) cut.anchor]))
             return fail(error, opened.size() - 1);
         if (!read_state(opened.size() - 1, 0, anchor)) return fail("duplicate state section", opened.size() - 1);
     }
