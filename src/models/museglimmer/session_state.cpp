@@ -202,17 +202,37 @@ size_t Session::cells_capture_bytes(int64_t positions, const core::ConversationK
     return peak;
 }
 
+std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
+    // The prompt may not have backed these positions yet. Match save_park_cells()'s buffer layout.
+    std::vector<size_t> sizes;
+    if (positions > 0 && positions <= m_.context()) {
+        const size_t run = (size_t) positions * cell_bytes();
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (g_.swa[(size_t) l]) continue;
+            core::ConversationBuffer::append_prefault_sizes(sizes, run);
+            core::ConversationBuffer::append_prefault_sizes(sizes, run);
+        }
+    }
+    return sizes;
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
-    return save_global(kv, positions, nullptr, nullptr);
+    return save_global(kv, positions, nullptr, nullptr, nullptr);
+}
+
+model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                       core::ConversationSegmentPool* pool) {
+    return save_global(kv, positions, pool, nullptr, nullptr);
 }
 
 model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                          core::ConversationKvReuse& reuse, size_t* reused_bytes) {
-    return save_global(kv, positions, &reuse, reused_bytes);
+    return save_global(kv, positions, nullptr, &reuse, reused_bytes);
 }
 
 model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
-                                  core::ConversationKvReuse* reuse, size_t* reused_bytes) {
+                                  core::ConversationSegmentPool* pool, core::ConversationKvReuse* reuse,
+                                  size_t* reused_bytes) {
     if (reused_bytes) *reused_bytes = 0;
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
@@ -247,8 +267,8 @@ model::Result Session::save_global(std::vector<core::ConversationKv>& kv, int64_
                 return core::cells_copy(p, (uint8_t*) dev, at, n, row, cs, true);
             });
         };
-        k.k.resize_for_overwrite(run, nullptr, skip != 0);
-        k.v.resize_for_overwrite(run, nullptr, skip != 0);
+        k.k.resize_for_overwrite(run, pool, skip != 0);
+        k.v.resize_for_overwrite(run, pool, skip != 0);
         const core::OnDevice on(m_.device_of(m_.card_of(l)));   // [split] the cells' card: its pool maps them for it alone
         if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
             return {model::Status::Error, "museglimmer: reading a cache back failed"};

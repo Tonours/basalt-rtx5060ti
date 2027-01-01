@@ -331,11 +331,11 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     img.layer_hi = h.layer_hi;
     const uint64_t adapter = (uint64_t) h.position;
     img.adapter = adapter;
+    const uint64_t prefix_seed = adapter_seed(adapter);
     // a block or state file checks out against the token prefix it belongs to as well as its bytes
-    auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
+    auto open_part = [&](char kind, uint64_t key, uint64_t prefix, int64_t position) -> bool {
         if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
         const Opened& f = opened.back();
-        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, adapter);
         if (f.h.prefix_key != prefix || f.h.position != position ||
             content_key(f.tab, f.hashes, prefix) != key) {
             error = "its bytes or its tokens do not match its key";
@@ -375,6 +375,22 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         }
         return true;
     };
+    uint64_t root_prefix = 0, live_prefix = 0;
+    if (cut.root >= 0 || cut.live >= 0) {
+        Xxh64Stream ck_stream(prefix_seed);
+        size_t ck_hashed = 0;
+        auto ck_prefix = [&](int idx) -> uint64_t {
+            const size_t n = (size_t) checks[(size_t) idx];
+            if (n >= ck_hashed) {
+                ck_stream.update(all_ids.data() + ck_hashed, (n - ck_hashed) * sizeof(int32_t));
+                ck_hashed = n;
+                return key_from_ids_hash(ck_stream.digest(), n, all_imgs);
+            }
+            return key_of(all_ids.data(), n, all_imgs, adapter);
+        };
+        if (cut.root >= 0) root_prefix = ck_prefix(cut.root);
+        if (cut.live >= 0) live_prefix = ck_prefix(cut.live);
+    }
     if (cut.live < 0) {
         bool live = false;
         for (const Section& s : opened[0].tab) live = live || (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive);
@@ -382,12 +398,12 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         if (!read_state(0, kLive, img.live)) return fail("duplicate state section", SIZE_MAX);
     }
     else {
-        if (!open_part('s', check_keys[(size_t) cut.live], checks[(size_t) cut.live], checks[(size_t) cut.live]))
+        if (!open_part('s', check_keys[(size_t) cut.live], live_prefix, checks[(size_t) cut.live]))
             return fail(error, opened.size() - 1);
         if (!read_state(opened.size() - 1, 0, img.live)) return fail("duplicate state section", opened.size() - 1);
     }
     if (cut.root >= 0) {
-        if (!open_part('s', check_keys[(size_t) cut.root], checks[(size_t) cut.root], checks[(size_t) cut.root]))
+        if (!open_part('s', check_keys[(size_t) cut.root], root_prefix, checks[(size_t) cut.root]))
             return fail(error, opened.size() - 1);
         if (!read_state(opened.size() - 1, 0, root)) return fail("duplicate state section", opened.size() - 1);
     }
@@ -480,6 +496,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
                          }});
         return true;
     };
+    Xxh64Stream block_stream(prefix_seed);
     for (int64_t b = 0; b < h.n_blocks; ++b) {
         // whether the match reaches into this block (cells, or the pooled row past the last whole one)
         const int64_t c0 = b * B;
@@ -489,7 +506,9 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
             needed = needed || c0 < k.cells || (k.pooled_rows > 0 && c0 / ib < k.pooled_rows);
         }
         if (!needed) break;
-        if (!open_part('b', blocks[(size_t) b], (b + 1) * B, b)) return fail(error, opened.size() - 1);
+        block_stream.update(all_ids.data() + c0, (size_t) B * sizeof(int32_t));
+        const uint64_t prefix = key_from_ids_hash(block_stream.digest(), (size_t) (c0 + B), all_imgs);
+        if (!open_part('b', blocks[(size_t) b], prefix, b)) return fail(error, opened.size() - 1);
         const size_t file = opened.size() - 1;
         const Opened& f = opened[file];
         if (f.h.n_kv != h.n_kv || f.h.block_cells != B) return fail("a block of another shape", file);

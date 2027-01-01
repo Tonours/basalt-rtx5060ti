@@ -272,11 +272,11 @@ public:
     bool copies_cells() const override { return true; }
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
-    bool reuses_restored_cells() const override {
-        return alone() && !m_.cut().split() && m_.kv_type() == KvType::I8 &&
-               m_.kv_host_vmm() && !m_.flags().kv_host_vmm_auto;
-    }
+    bool reuses_restored_cells() const override { return !m_.cut().split(); }
     size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
+    std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
+    model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                  core::ConversationSegmentPool* pool) override;
     model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                      core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -433,7 +433,8 @@ private:
     int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
     bool cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const;
     model::Result save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
-                              core::ConversationKvReuse* reuse, size_t* reused_bytes);
+                              core::ConversationSegmentPool* pool, core::ConversationKvReuse* reuse,
+                              size_t* reused_bytes);
 
     std::vector<int32_t> hist_;
     int64_t cells_valid_ = 0;                // completed contiguous cells; history alone does not establish them

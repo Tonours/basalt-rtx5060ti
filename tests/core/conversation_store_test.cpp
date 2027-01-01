@@ -720,6 +720,58 @@ int main() {
         CHECK(st2.best(qb.data(), qb.size(), {}, 0).tokens == 0);
         remove_dir(dir7);
     }
+    {
+        // Multi-block cold disk restore with non-zero adapter, images spanning block boundaries, and both root
+        // and live checkpoints: verifies incremental Xxh64Stream prefix hashing in load() matches write() bit-for-bit.
+        const std::string dir8 = dir + "-multiblock-stream";
+        const uint64_t adapter = 0xfeedfacecafe1234ull;
+        constexpr int64_t kTotal = 21000;   // 5 full 4096-cell blocks + 520-cell tail
+        std::vector<int32_t> ids(kTotal);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = 50000 + (int32_t) ((i * 37) % 90000);
+        const std::vector<ConversationImageKey> imgs = {
+            {120, 0x1111ull}, {4096, 0x2222ull}, {10000, 0x3333ull}, {16384, 0x4444ull}, {20500, 0x5555ull},
+        };
+        SavedConversation src = chat(ids, {{1024, Src::kRoot}, {9000, Src::kTurnEnd}, {16500, Src::kTurnEnd}});
+        src.live.imgs = imgs;
+        for (auto& ck : src.checkpoints)
+            for (const auto& im : imgs)
+                if (im.start < (int64_t) ck.ids.size()) ck.imgs.push_back(im);
+        src.adapter = adapter;
+        {
+            ConversationStore st;
+            st.set_row_cells(basalt::kernels::qsa_real_shapes().idx_block);
+            std::string err;
+            CHECK(st.open(dir8, id, 1ull << 30, err));
+            CHECK(st.put(SavedConversation(src), 1ull << 30));
+            st.flush();
+            CHECK(st.stats().written == 1);
+        }
+        {
+            // Cold reopen from disk: test checkpoint cuts (root + live state files + blocks) and full live restore.
+            ConversationStore st;
+            st.set_row_cells(basalt::kernels::qsa_real_shapes().idx_block);
+            std::string err;
+            CHECK(st.open(dir8, id, 1ull << 30, err));
+            for (const int64_t cut_at : {int64_t{9000}, int64_t{16500}, kTotal}) {
+                std::vector<int32_t> q(ids.begin(), ids.begin() + (size_t) cut_at);
+                q.push_back(-9);
+                std::vector<ConversationImageKey> qimgs;
+                for (const auto& im : imgs)
+                    if (im.start < cut_at) qimgs.push_back(im);
+                const auto m = st.best(q.data(), q.size(), qimgs, adapter);
+                CHECK(m.tokens == cut_at);
+                SavedConversation got;
+                CHECK(st.load(m, got, err));
+                CHECK(got.adapter == adapter && (int64_t) got.live.ids.size() == cut_at);
+                CHECK(got.live.imgs == qimgs);
+                CHECK(got.kv.size() == src.kv.size());
+                for (size_t i = 0; i < got.kv.size() && i < src.kv.size(); ++i) {
+                    CHECK(prefix_of(got.kv[i].k, src.kv[i].k) && prefix_of(got.kv[i].v, src.kv[i].v));
+                }
+            }
+        }
+        remove_dir(dir8);
+    }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
