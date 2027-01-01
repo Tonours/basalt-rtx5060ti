@@ -1,6 +1,8 @@
 // src/program/serve/runtime_state.cpp - the small steps of the serving state (state.hpp).
 #include "state.hpp"
 
+#include "basalt/program/flag_rules.hpp"
+
 namespace basalt::program::serve {
 
 bool StayAwakeSyncSteps::acquire() {
@@ -28,8 +30,16 @@ void Runtime::stats_window(int slot, int offered, int accepted, int tokens) {
     stats.window(slot, offered, accepted, tokens);
 }
 
-int64_t Runtime::disk_min_floor() const {
-    return o.conversation_cache_disk_min_tokens >= 0 ? o.conversation_cache_disk_min_tokens : disk_min_tokens();
+uint64_t Runtime::park_min_free_bytes() const {
+    const int64_t mib = basalt::program::resolve_conversation_cache_min_free_mib(
+        o.conversation_cache_min_free_given, o.conversation_cache_min_free_mib,
+        o.ram_reserve_given, o.ram_reserve_mib);
+    return (uint64_t) std::max<int64_t>(0, mib) << 20;
+}
+
+int64_t Runtime::disk_min_floor(bool fallback) const {
+    if (o.conversation_cache_disk_min_tokens >= 0) return o.conversation_cache_disk_min_tokens;
+    return fallback ? 0 : disk_min_tokens();
 }
 
 basalt::program::serve::ParkModeRoute Runtime::park_mode_route() const {

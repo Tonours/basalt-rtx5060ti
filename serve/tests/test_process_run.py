@@ -250,13 +250,14 @@ class ProcessRunTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.headers = [f"INFO batch_slots=2 {mode}", "READY 4096 stop"]
                 self.start()
+                e.CONTROL_BEAT_S = 0.0
                 reply = e.generate(list(range(8)), 3, {}, threading.Event())
                 shorter = mock.patch.object(e, "_shorter_waiting", return_value="solo" in mode)
                 with mock.patch.object(e, "pick_slot", return_value=1), shorter:
                     self.assertIsNone(next(reply))    # paused after prompt progress
                 self.assertEqual(self.children[-1].wait(timeout=5), 1)
                 e.pump.join(timeout=5)
-                self.assertEqual(e.slot_busy, [False, True])
+                self.assertEqual(e.slot_busy, [False, True] if "solo" in mode else [False, False])
                 self.headers = ["INFO batch_slots=1", "READY 4096 stop"]
                 self.start()
                 with self.assertRaises(EngineDied):

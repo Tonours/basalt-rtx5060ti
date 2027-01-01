@@ -183,6 +183,7 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
                 e->sources.push_back(s.meta[3] == ConversationCheckpoint::kPeriodic ||
                                              s.meta[3] == ConversationCheckpoint::kRoot
                                          ? (uint8_t) s.meta[3] : (uint8_t) ConversationCheckpoint::kTurnEnd);
+                e->anchors.push_back((s.meta[4] & kCheckAnchor) != 0 ? 1 : 0);
             }
         }
         ok = ids && imgs && refs && ids->bytes == (uint64_t) e->head.n_ids * 4 &&
@@ -341,7 +342,7 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
         };
         auto consider = [&](int64_t len) {
             if (usable(len) && (len > best.tokens || (len == best.tokens && e.used > best_used))) {
-                best = {i, len, e.id};
+                best = {i, len, e.id, len == (int64_t) e.ids.size()};
                 best_used = e.used;
             }
         };
@@ -363,14 +364,27 @@ bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector
 
 bool ConversationStore::holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, uint64_t adapter) const {
     if (!open_) return false;
+    int64_t anchor_len = 0;
+    for (const auto& c : checks)
+        if (c.anchor && (int64_t) c.ids.size() >= anchor_len) anchor_len = (int64_t) c.ids.size();
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& c : checks) {
         const int64_t len = (int64_t) c.ids.size();
         if (len <= 0) return false;
+        const auto has_anchor = [](const Entry& e, int64_t at) {
+            for (size_t j = 0; j < e.checks.size() && j < e.anchors.size(); ++j)
+                if (e.checks[j] == at && e.anchors[j]) return true;
+            return false;
+        };
         const auto covers = [&](const auto& e) {
             if (!e->mine || e->adapter != adapter || e->ids.size() < c.ids.size()) return false;
-            if (e->ids.size() != c.ids.size() && std::find(e->checks.begin(), e->checks.end(), len) == e->checks.end())
+            if (c.anchor) {
+                if (!has_anchor(*e, len)) return false;
+            } else if (e->ids.size() != c.ids.size() &&
+                       std::find(e->checks.begin(), e->checks.end(), len) == e->checks.end()) {
                 return false;
+            }
+            if (anchor_len > 0 && len > anchor_len && !has_anchor(*e, anchor_len)) return false;
             return std::equal(c.ids.begin(), c.ids.end(), e->ids.begin()) &&
                    count_imgs_below(e->imgs, len) == c.imgs.size() &&
                    std::equal(c.imgs.begin(), c.imgs.end(), e->imgs.begin());
@@ -406,12 +420,24 @@ uint64_t ConversationStore::load_bytes(const Match& m, bool kv) const {
     const Entry* ep = find_entry_locked(m);
     if (ep == nullptr) return 0;
     const Entry& e = *ep;
-    uint64_t n = (uint64_t) m.tokens * 4 * 3, state = 0;
+    uint64_t copies = 3;
+    if (e.job) {
+        std::vector<int64_t> lens;
+        std::vector<uint8_t> anc;
+        for (const auto& c : e.job->image.checkpoints) {
+            lens.push_back((int64_t) c.ids.size());
+            anc.push_back(c.anchor ? 1 : 0);
+        }
+        if (plan_cut(lens, m.tokens, anc).anchor >= 0) copies = 4;
+    } else if (plan_cut(e.checks, m.tokens, e.anchors).anchor >= 0) {
+        copies = 4;
+    }
+    uint64_t n = (uint64_t) m.tokens * 4 * copies, state = 0;
     if (e.job) {
         if (kv) return e.job->image.bytes();   // an upper bound for a copy out of the queue
         state = state_size(e.job->image.live);
         for (const auto& c : e.job->image.checkpoints) state = std::max(state, state_size(c));
-        return n + state * 3;   // its K/V stays in the queued image
+        return n + state * copies;   // its K/V stays in the queued image
     }
     for (const Section& s : e.table) {
         if (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive) state += s.bytes;
@@ -432,9 +458,9 @@ uint64_t ConversationStore::load_bytes(const Match& m, bool kv) const {
             auto it = parts_.find(part_name(identity_, 's', k));
             if (it != parts_.end()) state = std::max(state, it->second.bytes);
         }
-    // the state at the match, once more as its checkpoint, and the root; K/V left in its files passes through the
-    // read buffers
-    return n + state * 3 + (kv ? 0 : (uint64_t) kReaders * kPiece);
+    // the state at the match, once more as its checkpoint, the root, and any anchor; K/V left in its files passes
+    // through the read buffers
+    return n + state * copies + (kv ? 0 : (uint64_t) kReaders * kPiece);
 }
 
 void ConversationStore::release_locked(const std::vector<std::string>& refs) {

@@ -42,6 +42,7 @@ constexpr int64_t kDirLockWaitMs = 10000;     // the directory lock: a pass over
 constexpr int64_t kWriterLockWaitMs = 30000;  // the writer lock: one conversation write at a time
 constexpr int64_t kLiveSlack = 4096;       // a live end at most this far past the last checkpoint is stored as of it
 constexpr uint32_t kLive = 0xFFFFFFFFu;
+constexpr int64_t kCheckAnchor = 1;        // kCheck Section::meta[4] bit 0: ConversationCheckpoint::anchor
 const char* const kExt = ".bcs";
 
 enum FileKind : uint32_t { kConversationFile = 0, kBlockFile = 1, kStateFile = 2 };
@@ -253,20 +254,31 @@ enum class NameKind { kOther, kConversation, kBlock, kState };
 NameKind name_kind(const std::string& name, const std::string& prefix);
 
 // What a cut at `tokens` reads: the state there (a checkpoint's ordinal, else -1: the stored live state), the
-// K/V up to it and the chain's root (the shortest checkpoint, the end of the system prompt in practice: a new chat or
-// an edited history goes on from it).  The checkpoints between stay on disk for the prompts that match them.
+// K/V up to it, the chain's root (the shortest checkpoint, the end of the system prompt in practice: a new chat or
+// an edited history goes on from it), and the latest pre-thinking turn anchor strictly between them.  The other
+// checkpoints between stay on disk for the prompts that match them.
 struct Cut {
     int live = -1;
     int root = -1;
+    int anchor = -1;
 };
 
-inline Cut plan_cut(const std::vector<int64_t>& checks, int64_t tokens) {
+inline Cut plan_cut(const std::vector<int64_t>& checks, int64_t tokens,
+                    const std::vector<uint8_t>& anchors = {}) {
     Cut c;
     for (size_t j = 0; j < checks.size(); ++j)
         if (checks[j] == tokens) c.live = (int) j;
     int64_t shortest = tokens;
     for (size_t j = 0; j < checks.size(); ++j)
         if (checks[j] < shortest) { shortest = checks[j]; c.root = (int) j; }
+    int64_t latest = 0;
+    int latest_anchor = -1;
+    for (size_t j = 0; j < checks.size() && j < anchors.size(); ++j)
+        if (anchors[j] && checks[j] <= tokens && (latest_anchor < 0 || checks[j] >= latest)) {
+            latest = checks[j];
+            latest_anchor = (int) j;
+        }
+    if (latest_anchor >= 0 && latest_anchor != c.root && latest_anchor != c.live) c.anchor = latest_anchor;
     return c;
 }
 
@@ -347,6 +359,7 @@ struct ConversationStore::Entry {
     std::vector<int64_t> checks;              ///< checkpoint lengths, in stored order
     std::vector<uint64_t> check_keys;         ///< each checkpoint's state file
     std::vector<uint8_t> sources;             ///< what took each checkpoint (ConversationCheckpoint::Source)
+    std::vector<uint8_t> anchors;             ///< whether each checkpoint is the pre-thinking turn anchor
     std::vector<uint64_t> blocks;             ///< the K/V block files, in cell order
     std::vector<std::string> refs;            ///< the part files counted for it
     std::vector<Section> table;               ///< the file's sections (empty while queued)

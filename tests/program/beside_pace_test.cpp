@@ -212,6 +212,40 @@ void test_concurrent_pacing_and_yield_isolation() {
     beside_take(1024);
     check(beside_credit().load(std::memory_order_acquire) == INT64_MAX / 2 - 1024,
           "high-credit unpaced batch_check path deducts normally without blocking");
+
+    // 5. Stop callback interrupts beside_take immediately while waiting on credit or beside_yield.
+    reset_beside_state();
+    beside_credit().store(100, std::memory_order_release);
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> stopped_ok{false};
+    std::thread stop_worker([&] {
+        const bool ok = beside_take(500, [&] { return stop_flag.load(std::memory_order_acquire); });
+        stopped_ok.store(!ok, std::memory_order_release);
+    });
+    while (beside_need().load(std::memory_order_acquire) != 500) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    stop_flag.store(true, std::memory_order_release);
+    stop_worker.join();
+    check(stopped_ok.load(std::memory_order_acquire), "stop callback wakes a worker blocked on credit and returns false");
+    check(beside_credit().load(std::memory_order_acquire) == 100 && beside_need().load(std::memory_order_acquire) == 0,
+          "stopped beside_take leaves credit untouched and clears beside_need");
+
+    reset_beside_state();
+    beside_credit().store(500, std::memory_order_release);
+    beside_yield().store(true, std::memory_order_release);
+    stop_flag.store(false, std::memory_order_release);
+    stopped_ok.store(false, std::memory_order_release);
+    std::atomic<bool> yield_entered{false};
+    std::thread yield_stop_worker([&] {
+        yield_entered.store(true, std::memory_order_release);
+        const bool ok = beside_take(100, [&] { return stop_flag.load(std::memory_order_acquire); });
+        stopped_ok.store(!ok, std::memory_order_release);
+    });
+    while (!yield_entered.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    stop_flag.store(true, std::memory_order_release);
+    yield_stop_worker.join();
+    check(stopped_ok.load(std::memory_order_acquire) && beside_credit().load(std::memory_order_acquire) == 500,
+          "stop callback interrupts a worker paused on beside_yield without spending credit");
     reset_beside_state();
 }
 

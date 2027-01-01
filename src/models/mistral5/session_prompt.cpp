@@ -19,8 +19,6 @@
 namespace basalt::models::mistral5 {
 
 namespace {
-constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
-
 struct LiveTick {
     const model::PrefillCallbacks* callbacks;
     int rows;
@@ -107,11 +105,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             drain.queued = true;
         };
         if (!grouped) prompt_->set_kv_pass(pos0 + rows);
+        bool stopped = false;
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
-            body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
+            stopped = !body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
         }
-        bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
             progress(bi);
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up

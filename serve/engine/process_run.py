@@ -14,6 +14,21 @@ FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed ou
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 
 
+class SlotQueue(queue.Queue):
+    """Per-request queue for a batch slot's lines (`BP`, `BT`, `BDONE`).
+
+    On `BDONE`, `read_output` atomically marks `done = True`, swaps a fresh `SlotQueue` into
+    `run.slot_q[slot]`, and invokes `on_bdone` under `slot_cv` so `slot_busy[slot]` is freed as
+    soon as C++ releases the slot rather than waiting for a slow client to finish draining tokens.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.done: bool = False
+        self.bdone_fields: list[str] | None = None
+        self.on_bdone = None
+
+
 class EngineRun:
     """The reader holds only this run, even if a new child starts before the old pipe closes."""
 
@@ -152,13 +167,31 @@ class EngineRun:
                     # only a real slot window (BT with tokens) or a completion (BDONE) is shared progress; BP and an
                     # empty BT are not, so a waiting request cannot be kept alive by them
                     self.batch_progress = time.monotonic()
-                if line.startswith(("BT ", "BP ", "BDONE ")) and slot_q:   # a batch slot's own lines (BT <slot> <id> [<id> ..])
+                if line.startswith(("BT ", "BP ")) and slot_q:   # a batch slot's own lines (BT <slot> <id> [<id> ..])
                     try:
-                        slot_q[int(line.split()[1])].put(line)
-                        if line.startswith("BDONE "):       # a request that waits for KV room asks again
-                            with slot_cv:
-                                self.slot_ends += 1
-                                slot_cv.notify_all()
+                        b = int(line.split()[1])
+                        if b < 0:
+                            raise IndexError
+                        slot_q[b].put(line)
+                        continue
+                    except (IndexError, ValueError):
+                        pass
+                if line.startswith("BDONE ") and slot_q:
+                    try:
+                        fields = line.split()
+                        b = int(fields[1])
+                        if b < 0:
+                            raise IndexError
+                        with slot_cv:
+                            q = slot_q[b]
+                            if isinstance(q, SlotQueue) and q.on_bdone is not None:
+                                q.done = True
+                                q.bdone_fields = fields
+                                slot_q[b] = SlotQueue()
+                                q.on_bdone(b, fields)
+                            q.put(line)
+                            self.slot_ends += 1
+                            slot_cv.notify_all()
                         continue
                     except (IndexError, ValueError):
                         pass
@@ -173,7 +206,7 @@ class EngineRun:
             prompt_q.put(None)
             trace_q.put(None)
             cache_q.put(None)
-            for q in slot_q:
-                q.put(None)
             with slot_cv:
+                for q in slot_q:
+                    q.put(None)
                 slot_cv.notify_all()

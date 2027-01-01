@@ -572,9 +572,12 @@ class ParallelService(ParallelCase):
         # free slot, goes after the second, not before it
         self.start(3, bwait=1)
         out = {}
+        prompts = {}
 
         def go(t):
-            out[t] = self.chat(t)["choices"][0]["message"]["content"]
+            r = self.chat(t)
+            out[t] = r["choices"][0]["message"]["content"]
+            prompts[t] = r["usage"]["prompt_tokens"]
         texts = ["first question LONGREPLY", "second", "third one, with a longer prompt"]
         threads = [threading.Thread(target=go, args=(t,)) for t in texts]
         for th in threads:
@@ -588,7 +591,10 @@ class ParallelService(ParallelCase):
         self.assertIn("BWAIT", [x.split()[0] for x in log])
         lens = [int(x.split()[2]) for x in log if x.startswith("BGEN")]
         self.assertEqual(len(lens), 3, log)
-        self.assertLess(lens[1], lens[2], log)
+        bwait_idx = next(i for i, x in enumerate(log) if x.startswith("BWAIT "))
+        after_bwait = [int(x.split()[2]) for x in log[bwait_idx + 1:] if x.startswith("BGEN")]
+        self.assertEqual(len(after_bwait), 2, log)
+        self.assertEqual(after_bwait[-1], prompts[texts[2]], log)
 
     def test_a_long_prompt_gives_way_to_a_short_one(self):
         """A long solo prompt read gives way at a chunk boundary to a short request, then continues and is answered."""

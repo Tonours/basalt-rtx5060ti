@@ -720,6 +720,185 @@ int main() {
         CHECK(st2.best(qb.data(), qb.size(), {}, 0).tokens == 0);
         remove_dir(dir7);
     }
+    {
+        // Pre-thinking turn anchor round-trip across queued RAM cuts, .bcs disk cuts, streamed source writes,
+        // store restarts, and backward compatibility with legacy v0 kCheck flags (Section::meta[4] == 0).
+        const std::string dir9 = dir + "-anchor";
+        remove_dir(dir9);
+        std::vector<int32_t> aids(13500);
+        for (size_t i = 0; i < aids.size(); ++i) aids[i] = (int32_t) (i * 17 + 9);
+        const Src T = ConversationCheckpoint::kTurnEnd, R = ConversationCheckpoint::kRoot;
+        SavedConversation anchored = chat(aids, {{1000, R}, {3000, T}, {5000, T}, {7000, T}, {9000, T}});
+        anchored.checkpoints[1].anchor = true;   // pre-tool-loop turn anchor at 3000
+        SavedConversation unanchored = anchored;
+        unanchored.checkpoints[1].anchor = false;
+        std::string err;
+        {
+            ConversationStore st;
+            st.set_row_cells(4);
+            CHECK(st.open(dir9, id, 1ull << 30, err));
+            // Unanchored snapshot does not satisfy holds_checkpoints for an anchored chain.
+            CHECK(st.write(source(unanchored), err));
+            CHECK(st.holds_checkpoints(unanchored.checkpoints, 0));
+            CHECK(!st.holds_checkpoints(anchored.checkpoints, 0));
+            st.clear();
+
+            // Queued put(): verify queued RAM cuts before flush() preserve anchor across live, deeper, and exact-anchor cuts.
+            auto hold = ConversationStoreFixture::hold_writer(st);
+            CHECK(st.put(SavedConversation(anchored), 1ull << 30));
+            CHECK(st.holds_checkpoints(anchored.checkpoints, 0));
+            {
+                const auto p_deep = prompt_at(aids, 9200);
+                const auto m_deep = st.best(p_deep.data(), p_deep.size(), {}, 0);
+                CHECK(m_deep.tokens == 9000 && !m_deep.live);
+                SavedConversation got;
+                CHECK(st.load(m_deep, got, err));
+                CHECK(got.checkpoints.size() == 3 &&
+                      got.checkpoints[0].ids.size() == 1000 && !got.checkpoints[0].anchor &&
+                      got.checkpoints[1].ids.size() == 3000 && got.checkpoints[1].anchor &&
+                      same_state(got.checkpoints[1], anchored.checkpoints[1]) &&
+                      got.checkpoints[2].ids.size() == 9000 && !got.checkpoints[2].anchor &&
+                      same_state(got.checkpoints[2], anchored.checkpoints[4]));
+
+                const auto p_anc = prompt_at(aids, 3200);
+                const auto m_anc = st.best(p_anc.data(), p_anc.size(), {}, 0);
+                CHECK(m_anc.tokens == 3000 && !m_anc.live);
+                SavedConversation got_anc;
+                CHECK(st.load(m_anc, got_anc, err));
+                CHECK(got_anc.checkpoints.size() == 2 &&
+                      got_anc.checkpoints[0].ids.size() == 1000 && !got_anc.checkpoints[0].anchor &&
+                      got_anc.checkpoints[1].ids.size() == 3000 && got_anc.checkpoints[1].anchor &&
+                      same_state(got_anc.checkpoints[1], anchored.checkpoints[1]));
+            }
+            hold.unlock();
+            st.flush();
+            CHECK(st.stats().written == 2 && st.stats().files == 1);
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            // pass 0: reopen .bcs written by put(); pass 1: rewrite via streamed write() and reopen.
+            if (pass == 1) {
+                ConversationStore writer_st;
+                writer_st.set_row_cells(4);
+                CHECK(writer_st.open(dir9, id, 1ull << 30, err));
+                writer_st.clear();
+                CHECK(writer_st.write(source(anchored), err));
+            }
+            ConversationStore st;
+            st.set_row_cells(4);
+            CHECK(st.open(dir9, id, 1ull << 30, err));
+            CHECK(st.stats().files == 1 && st.holds_checkpoints(anchored.checkpoints, 0));
+
+            // 1) Full live cut (13500): retains root (1000) and anchor (3000) in out.checkpoints.
+            const auto p_live = prompt_at(aids, 13500);
+            const auto m_live = st.best(p_live.data(), p_live.size(), {}, 0);
+            CHECK(m_live.tokens == 13500 && m_live.live);
+            SavedConversation got_live;
+            CHECK(st.load(m_live, got_live, err));
+            CHECK(got_live.checkpoints.size() == 2 &&
+                  got_live.checkpoints[0].ids.size() == 1000 && got_live.checkpoints[0].source == R &&
+                  !got_live.checkpoints[0].anchor && same_state(got_live.checkpoints[0], anchored.checkpoints[0]) &&
+                  got_live.checkpoints[1].ids.size() == 3000 && got_live.checkpoints[1].source == T &&
+                  got_live.checkpoints[1].anchor && same_state(got_live.checkpoints[1], anchored.checkpoints[1]));
+
+            // 2) Deeper tool-call checkpoint cut (9000): retains root (1000), anchor (3000), and cut checkpoint (9000).
+            const auto p_deep = prompt_at(aids, 9200);
+            const auto m_deep = st.best(p_deep.data(), p_deep.size(), {}, 0);
+            CHECK(m_deep.tokens == 9000 && !m_deep.live);
+            check_kv_read(st, m_deep);
+            SavedConversation got_deep;
+            CHECK(st.load(m_deep, got_deep, err));
+            CHECK(got_deep.checkpoints.size() == 3 &&
+                  got_deep.checkpoints[0].ids.size() == 1000 && !got_deep.checkpoints[0].anchor &&
+                  got_deep.checkpoints[1].ids.size() == 3000 && got_deep.checkpoints[1].anchor &&
+                  same_state(got_deep.checkpoints[1], anchored.checkpoints[1]) &&
+                  got_deep.checkpoints[2].ids.size() == 9000 && !got_deep.checkpoints[2].anchor &&
+                  same_state(got_deep.checkpoints[2], anchored.checkpoints[4]));
+
+            // 3) Cut directly at the anchor (3000, stripped reasoning): no duplicate entry, anchor=true preserved.
+            const auto p_anc = prompt_at(aids, 3200);
+            const auto m_anc = st.best(p_anc.data(), p_anc.size(), {}, 0);
+            CHECK(m_anc.tokens == 3000 && !m_anc.live);
+            SavedConversation got_anc;
+            CHECK(st.load(m_anc, got_anc, err));
+            CHECK(got_anc.checkpoints.size() == 2 &&
+                  got_anc.checkpoints[0].ids.size() == 1000 && !got_anc.checkpoints[0].anchor &&
+                  got_anc.checkpoints[1].ids.size() == 3000 && got_anc.checkpoints[1].anchor &&
+                  same_state(got_anc.checkpoints[1], anchored.checkpoints[1]));
+        }
+        {
+            // Backward compatibility: rewrite the on-disk .bcs conversation file with legacy v0 kCheck flags
+            // (Section::meta[4] == 0) and valid header/table hashes, then reopen in a fresh ConversationStore.
+            const auto conv_files = files_of(dir9, 0);
+            CHECK(conv_files.size() == 1);
+            if (conv_files.size() == 1) {
+                struct RawHeader {
+                    char magic[8];
+                    uint32_t version, header_bytes;
+                    uint32_t file_kind, one;
+                    uint64_t identity, key, prefix_key, file_bytes;
+                    int64_t geometry[18];
+                    int64_t layer_lo, layer_hi;
+                    int64_t n_ids, n_imgs, n_checks, n_kv;
+                    int64_t block_cells, n_blocks, position;
+                    uint32_t n_sections, pad;
+                    uint64_t table_offset, table_bytes, hash_offset, hash_count;
+                    uint64_t table_hash, hashes_hash, header_hash;
+                };
+                struct RawSection {
+                    uint32_t kind, index;
+                    uint64_t offset, bytes, first_hash;
+                    int64_t meta[8];
+                };
+                static_assert(sizeof(RawSection) == 96);
+                constexpr uint32_t kRawCheckKind = 3;
+                const std::string cpath = dir9 + "/" + conv_files[0];
+                uint64_t fbytes = 0;
+                CHECK(basalt::platform::file_size(cpath, fbytes) && fbytes >= 8192);
+                std::vector<uint8_t> raw((size_t) fbytes);
+                {
+                    std::FILE* fp = basalt::platform::open_file_utf8(cpath, "rb");
+                    CHECK(fp != nullptr && std::fread(raw.data(), 1, raw.size(), fp) == raw.size());
+                    if (fp) std::fclose(fp);
+                }
+                RawHeader hdr{};
+                std::memcpy(&hdr, raw.data(), sizeof hdr);
+                std::vector<RawSection> tab(hdr.n_sections);
+                std::memcpy(tab.data(), raw.data() + hdr.table_offset, hdr.table_bytes);
+                bool cleared_flag = false;
+                for (auto& sec : tab) {
+                    if (sec.kind == kRawCheckKind && sec.meta[4] != 0) {
+                        sec.meta[4] = 0;
+                        cleared_flag = true;
+                    }
+                }
+                CHECK(cleared_flag);
+                std::memcpy(raw.data() + hdr.table_offset, tab.data(), hdr.table_bytes);
+                hdr.table_hash = conversation_store_hash(tab.data(), hdr.table_bytes, 11);
+                hdr.header_hash = 0;
+                hdr.header_hash = conversation_store_hash(&hdr, sizeof hdr, 7);
+                std::memcpy(raw.data(), &hdr, sizeof hdr);
+                {
+                    std::FILE* fp = basalt::platform::open_file_utf8(cpath, "wb");
+                    CHECK(fp != nullptr && std::fwrite(raw.data(), 1, raw.size(), fp) == raw.size());
+                    if (fp) std::fclose(fp);
+                }
+                ConversationStore legacy;
+                legacy.set_row_cells(4);
+                CHECK(legacy.open(dir9, id, 1ull << 30, err));
+                CHECK(legacy.stats().dropped == 0 && legacy.stats().files == 1);
+                CHECK(!legacy.holds_checkpoints(anchored.checkpoints, 0));
+                CHECK(legacy.holds_checkpoints(unanchored.checkpoints, 0));
+                const auto p_deep = prompt_at(aids, 9200);
+                const auto m_deep = legacy.best(p_deep.data(), p_deep.size(), {}, 0);
+                SavedConversation got_legacy;
+                CHECK(m_deep.tokens == 9000 && legacy.load(m_deep, got_legacy, err));
+                CHECK(got_legacy.checkpoints.size() == 2 &&
+                      got_legacy.checkpoints[0].ids.size() == 1000 && !got_legacy.checkpoints[0].anchor &&
+                      got_legacy.checkpoints[1].ids.size() == 9000 && !got_legacy.checkpoints[1].anchor);
+            }
+        }
+        remove_dir(dir9);
+    }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);

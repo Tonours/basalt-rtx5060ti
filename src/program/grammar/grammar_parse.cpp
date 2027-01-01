@@ -1,9 +1,11 @@
 // src/program/grammar/grammar_parse.cpp - the GBNF parser: rule checks (nullable rules, recursion cycles) and Grammar::make, parse and from_rules.
 #include "basalt/program/grammar/grammar.hpp"
 
+#include "grammar_cache.hpp"
 #include "grammar_internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -511,7 +513,9 @@ private:
 
 std::shared_ptr<const Grammar> Grammar::make(const std::vector<std::vector<Element>>& rules,
                                              std::map<std::string, uint32_t> ids, uint32_t root) {
+    static std::atomic<uint64_t> next_id{1};
     auto g = std::make_shared<Grammar>();
+    g->id_ = next_id.fetch_add(1, std::memory_order_relaxed);
     g->root_ = root;
     g->symbols_ = std::move(ids);
     for (const Rule& r : rules) {
@@ -562,6 +566,12 @@ std::shared_ptr<const Grammar> Grammar::parse(const std::string& gbnf, std::stri
         err = "grammar: the grammar text contains a raw NUL byte";
         return nullptr;
     }
+    if (!opt.token) {
+        if (auto hit = lookup_cached_grammar(opt.root, gbnf)) {
+            err.clear();
+            return hit;
+        }
+    }
     GrammarParser p;
     p.opt = opt;
     try {
@@ -570,7 +580,12 @@ std::shared_ptr<const Grammar> Grammar::parse(const std::string& gbnf, std::stri
         err = std::string("grammar: ") + e.what();
         return nullptr;
     }
-    return make(p.rules, p.ids, p.ids.at(opt.root));
+    auto g = make(p.rules, p.ids, p.ids.at(opt.root));
+    if (!opt.token && g) {
+        err.clear();
+        store_cached_grammar(opt.root, gbnf, g);
+    }
+    return g;
 }
 
 std::shared_ptr<const Grammar> Grammar::from_rules(const std::vector<std::vector<Element>>& rules, uint32_t root,

@@ -257,10 +257,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         # next pass extends exactly what it holds and reads only the close
                         soft = threading.Event() if soft_stops else None
                         more = {"stop_soon": soft} if soft is not None else {}
-                        # A thinking budget caps the pass itself, so the engine stops on the budget's token and holds
-                        # exactly what was kept: the next pass extends its live state instead of reading the overshoot
-                        # again through the prompt path (which rounds differently from decoding). A text prompt the
-                        # engine may clip learns its cap, and so its budget, from the engine's count (below).
+                        # With `stop_soon`, the pass runs up to the full answer cap and stops at the window boundary
+                        # only if thinking reaches its budget, so a reply that finishes thinking in time completes in
+                        # one pass. Engines without `stop_soon` enforce the budget through the pass cap. A text prompt
+                        # the engine may clip learns its cap, and so its budget, from the engine's count (below).
                         # If the explicit reserve already leaves only one token, clipping cannot lower that
                         # budget further. Cap the first window before the engine can draft past the boundary.
                         fixed = max_new > 1 and self.answer_room != "auto" and self.answer_room >= max_new - 1
@@ -270,7 +270,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
                             thinking and parser.state in UNOPENED and not thinking_n and not answered)
-                        capped = bool(budget) and may_think and budget - thought < cap
+                        capped = bool(budget) and (not soft_stops or fixed) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
                         # The request's own budget may cap a clipped text prompt's pass before the answer room lowers
@@ -380,7 +380,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     budget_ready = True
                                     # the pass the engine settled ends on the budget only if the budget is past its cap;
                                     # a block dialect is still "between" before its thinking block opens (same rule as may_think)
-                                    capped = bool(budget) and may_think and budget - thought >= cap
+                                    capped = bool(budget) and (not soft_stops or fixed) and may_think and budget - thought >= cap
                                 if t is None:               # a progress line or a heartbeat, neither an answer
                                     for _ev in _drain_pending():
                                         yield "event", _ev
@@ -444,7 +444,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         and not reopen_force
                                         and not one_call
                                         and not (phase_thinking and not phase_stopped)
-                                        and not budget
                                         and not thinking_closed
                                         and not rejected
                                         and state0 in ("content", "reasoning")
@@ -453,10 +452,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     if state0 == "content":
                                         pending_pieces.append(piece)
                                         continue
-                                    if not (live is not None and live.answer_now.is_set()):
+                                    if (not budget or thought + 1 < budget) and not (
+                                            live is not None and live.answer_now.is_set()):
                                         think_stagnated = watch.stagnated(piece, True, self.thinking_max_codeblocks)
                                         if not ((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens)
                                                 or think_stagnated):
+                                            if budget:
+                                                thought += 1
                                             pending_pieces.append(piece)
                                             continue
                                 raw_piece = piece

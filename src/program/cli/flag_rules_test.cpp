@@ -45,5 +45,12 @@ int main() {
     check(low_vram_advice(0) == reserve && low_vram_advice(1) == reserve, "solo and pooled single slot: reserve advice only");
     check(low_vram_advice(2) == "With 2 slots loaded, try --max-running 1 first. " + reserve, "two slots: suggest one first");
     check(low_vram_advice(3) == "With 3 slots loaded, try --max-running 2 first. " + reserve, "three slots: suggest two first");
+    // --conversation-cache-min-free-mib coupling to explicit --ram-reserve-mib
+    check(resolve_conversation_cache_min_free_mib(false, 2560, false, 2048) == 2560, "default min_free stays 2560");
+    check(resolve_conversation_cache_min_free_mib(false, 2560, true, 512) == 512, "explicit --ram-reserve-mib 512 lowers floor");
+    check(resolve_conversation_cache_min_free_mib(false, 2560, true, 0) == 0, "explicit --ram-reserve-mib 0 lowers floor to 0");
+    check(resolve_conversation_cache_min_free_mib(false, 2560, true, 4096) == 2560, "larger --ram-reserve-mib keeps cgroup cap");
+    check(resolve_conversation_cache_min_free_mib(true, 2560, true, 512) == 2560, "explicit --conversation-cache-min-free-mib wins");
+    check(resolve_conversation_cache_min_free_mib(true, 1024, true, 4096) == 1024, "explicit lower min_free kept");
     return failures != 0;
 }

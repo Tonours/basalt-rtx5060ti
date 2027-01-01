@@ -41,6 +41,7 @@ struct Session final : basalt::model::ModelSession {
     std::atomic<int> beside_calls{0};
     int64_t max_restore_positions = -1;
     std::function<void()> on_restore, on_read, on_save;
+    std::function<void(int, bool)> on_beside_slice;
     std::function<int32_t(int64_t)> next_token;
     std::vector<int32_t> cells;
     static constexpr int64_t kWindow = 128;   // window width including the current row
@@ -82,7 +83,10 @@ struct Session final : basalt::model::ModelSession {
         if (r.beside) {
             beside_calls.fetch_add(1, std::memory_order_relaxed);
             for (int l = 0; l < 8; l += 2) {
-                basalt::model::beside_take(basalt::model::beside_slice_cost(r.n_tokens, 2, 8, r.pos));
+                if (on_beside_slice) on_beside_slice(l, (bool) r.stop);
+                if (r.stop && r.stop()) return {};
+                if (!basalt::model::beside_take(basalt::model::beside_slice_cost(r.n_tokens, 2, 8, r.pos), r.stop))
+                    return {};
             }
         }
         auto result = feed(r.tokens, r.n_tokens, r.pos);

@@ -2,6 +2,7 @@
 #include "basalt/program/grammar/guard.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <cmath>
@@ -10,6 +11,7 @@
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "basalt/log.hpp"
+#include "schema_internal.hpp"
 
 namespace basalt::program::grammar {
 
@@ -38,6 +40,7 @@ const ByteAlphabet& char_to_byte() {
 }
 
 ReplyForm g_reply_form;
+std::atomic<uint64_t> g_reply_form_epoch{1};
 
 // True when a control token's literal text appears in the active tool-call form (so the grammar trie and lazy trigger
 // can match it by bytes). Single-character tokens are excluded so punctuation cannot collide.
@@ -53,8 +56,12 @@ bool in_tool_form(const ToolForm& tf, const std::string& key) {
 
 }  // namespace
 
-void set_reply_form(const ReplyForm& form) { g_reply_form = form; }
+void set_reply_form(const ReplyForm& form) {
+    g_reply_form = form;
+    g_reply_form_epoch.fetch_add(1, std::memory_order_release);
+}
 const ReplyForm& reply_form() { return g_reply_form; }
+uint64_t reply_form_epoch() noexcept { return g_reply_form_epoch.load(std::memory_order_acquire); }
 
 bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
                        const std::vector<int32_t>& end_ids, std::vector<std::string>& bytes,
@@ -223,15 +230,28 @@ std::string_view bare_recipient(std::string_view text) {
 bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err) {
     err.clear();
     on_ = false;
+    RequestGrammar rg = grammar_from_request(grammar_json, err);
+    if (!err.empty()) return false;
+    return begin_from(std::move(rg), prompt, n_prompt);
+}
+
+bool Guard::begin(const JsonValue& grammar_req, const int64_t* prompt, size_t n_prompt, std::string& err) {
+    err.clear();
+    on_ = false;
+    RequestGrammar rg = grammar_from_request(grammar_req, err);
+    if (!err.empty()) return false;
+    return begin_from(std::move(rg), prompt, n_prompt);
+}
+
+bool Guard::begin_from(RequestGrammar rg, const int64_t* prompt, size_t n_prompt) {
+    on_ = false;
     close_string_ = false;
     windows_ = misses_ = fallbacks_ = drafts_pruned_ = drafts_proposed_ = ns_ = 0;
     state_ = {};
-    RequestGrammar rg = grammar_from_request(grammar_json, err);
-    if (!err.empty()) return false;
     // A reply that may not think, outside a grammar that holds the block structure: the guard only keeps the thinking
     // block from opening.
     ban_think_ = (pv_.block_header >= 0 || pv_.think_open >= 0) && !rg.think;
-    call_names_ = rg.call_names;
+    call_names_ = std::move(rg.call_names);
     must_call_ = rg.must_call;
     first_mask_.clear();
     state_.after_header = n_prompt > 0 && prompt[n_prompt - 1] == pv_.block_header;
@@ -324,11 +344,17 @@ void Guard::build_first_mask() {
     if (!first_mask_.empty()) return;
     const size_t n = pv_.vocab->size();
     first_mask_.assign(n, (uint8_t) 0);
-    for (size_t i = 0; i < n; ++i) {
-        const std::string& b = pv_.vocab->bytes((int32_t) i);
-        if (b.empty()) continue;
-        for (const std::string& name : call_names_)
-            if (name.compare(0, b.size(), b) == 0) { first_mask_[i] = 1; break; }
+    std::vector<int32_t> prefs;
+    for (const std::string& name : call_names_) {
+        pv_.vocab->prefix_matches(name, prefs);
+        for (int32_t id : prefs) {
+            if (id >= 0 && (size_t) id < n) first_mask_[(size_t) id] = 1;
+        }
+        for (int32_t e : pv_.vocab->end_ids()) {
+            if (e < 0 || (size_t) e >= n) continue;
+            const std::string& b = pv_.vocab->bytes(e);
+            if (!b.empty() && name.compare(0, b.size(), b) == 0) first_mask_[(size_t) e] = 1;
+        }
     }
 }
 
