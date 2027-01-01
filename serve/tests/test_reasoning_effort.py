@@ -322,6 +322,32 @@ class Budget(unittest.TestCase):
         self.assertEqual(svc.answer_budget({}, 4096, 500), 500)         # a smaller budget stays
         self.assertEqual(svc.answer_budget({}, 4096, 9000), 3072 - w)
 
+    def test_wrap_up_cost_is_cached_and_invalidates(self):
+        svc = qwen_service()
+        calls = []
+        orig_encode = svc.tok.encode
+
+        def counting_encode(text, *args, **kwargs):
+            calls.append(text)
+            return orig_encode(text, *args, **kwargs)
+
+        svc.tok.encode = counting_encode
+        w1 = svc.wrap_up_cost()
+        w2 = svc.wrap_up_cost()
+        self.assertEqual(w1, w2)
+        self.assertEqual(len(calls), 1)
+        svc.answer_budget({}, 4096, None)
+        self.assertEqual(len(calls), 1)
+        # Switching mode to bare returns 0 without encoding; restoring reuses cached or recomputes accurately.
+        svc.reasoning_wrap_up_mode = "bare"
+        self.assertEqual(svc.wrap_up_cost(), 0)
+        self.assertEqual(len(calls), 1)
+        svc.reasoning_wrap_up_mode = "model"
+        self.assertEqual(svc.wrap_up_cost(), w1)
+        # Replacing tokenizer invalidates the cache.
+        svc.tok = ByteTokenizer()
+        self.assertEqual(svc.wrap_up_cost(), w1)
+
     def test_answer_room_explicit_request_opt_out(self):
         svc = qwen_service()
         for room in ("auto", 1024):

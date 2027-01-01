@@ -252,7 +252,7 @@ class ServiceCore:
 
     @tok.setter
     def tok(self, value) -> None:
-        self._tok, self._literals, self._stop_ids, self._marks = value, None, None, None
+        self._tok, self._literals, self._stop_ids, self._marks, self._wrap_up_cost_cache = value, None, None, None, None
         cache = getattr(self, "_prompt_prefix_cache", None)
         if cache is not None:
             cache.clear()
@@ -262,9 +262,14 @@ class ServiceCore:
         """Control token id -> the mark the Detokenizer writes for it: the dialect's tags its reply parser reads by id."""
         if self._marks is None:
             marks = {}
+            controls = getattr(self.tok, "control_tokens", None)
+            control_set = set(controls) if controls is not None else None
             for tag in self.dialect.marked_controls:
                 ids = self.tok.encode(tag, parse_special=True)
-                if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
+                if len(ids) != 1 or (
+                    tag not in control_set if control_set is not None
+                    else ids == self.tok.encode(tag, parse_special=False)
+                ):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
                 marks[ids[0]] = self.dialect.control_mark(tag)
             self._marks = marks
@@ -404,6 +409,7 @@ class ServiceCore:
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
+        self._wrap_up_cost_cache = None
         self._prompt_cache_lock = threading.Lock()
         self._prompt_prefix_cache = None
 
@@ -516,7 +522,16 @@ class ServiceCore:
     def wrap_up_cost(self) -> int:
         """The tokens of the wrap-up the server writes when thinking reaches its budget."""
         wrap_up = self.wrap_up_text()
-        return len(self.tok.encode(wrap_up + self.dialect.answer_lead_for(None), parse_special=True)) if wrap_up else 0
+        if not wrap_up:
+            return 0
+        text = wrap_up + self.dialect.answer_lead_for(None)
+        tok = self.tok
+        cached = getattr(self, "_wrap_up_cost_cache", None)
+        if cached is not None and cached[0] is tok and cached[1] == text:
+            return cached[2]
+        cost = len(tok.encode(text, parse_special=True))
+        self._wrap_up_cost_cache = (tok, text, cost)
+        return cost
 
     def wrap_up_fits(self, max_new: int) -> bool:
         """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with
