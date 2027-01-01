@@ -55,17 +55,17 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     // read the extent from steps on device. A grid sized for max_blocks would launch work for unused KV.
     if (active_blocks <= 0 && nq <= kVerifySegMaxT) {
         const dim3 g((unsigned) score_grid_ctas());
-        const auto go = [&](auto kernel, dim3 grid) {
-            launch_pdl(kernel, grid, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
+        const auto go = [&](auto kernel, dim3 grid, unsigned threads) {
+            launch_pdl(kernel, grid, dim3(threads), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
                        (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         };
-        if (nq == 1) go(block_scores_rg_kernel<1, 0>, g);
-        else if (nq <= 2) go(block_scores_rg_kernel<2, 0>, g);
-        else if (nq <= 4) go(block_scores_rg_kernel<4, 0>, g);
-        else {   // rows of four queries side by side, the grid's CTAs split between them, reading the same key rows: each
-                 // lane keeps four rows in flight
-            const unsigned rows = (unsigned) ((nq + 3) / 4);
-            go(block_scores_rg_kernel<4, 4>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows));
+        if (nq == 1) go(block_scores_rg_kernel<1>, g, SCORE_WARPS * 32);
+        else if (nq <= 2) go(block_scores_rg_kernel<2>, g, SCORE_WARPS * 32);
+        else if (nq <= 4) go(block_scores_rg_kernel<4>, g, SCORE_WARPS * 32);
+        else if (nq <= 8) go(block_scores_rg_kernel<8, SEG_WARPS>, g, SEG_WARPS * 32);
+        else {   // up to 16 queries per CTA row in static shared memory: single pass over pooled keys for nq <= 16
+            const unsigned rows = (unsigned) ((nq + 15) / 16);
+            go(block_scores_smem_kernel, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows), SCORE_WARPS * 32);
         }
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores rg: %s", cudaGetErrorString(e)); core::end_engine(1); }
