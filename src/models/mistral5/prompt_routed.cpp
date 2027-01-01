@@ -75,7 +75,12 @@ void PromptPath::routed_measure() {
         cudaEventCreate(&products_ev_) == cudaSuccess && cudaEventCreate(&behind_ev_) == cudaSuccess) {
         copy_ms_.probed((double) m_.pack().experts[0].blob_bytes / (gbps * 1e6), all_locked_ ? 0 : held_copy_ms());
         pass_copy_ms_ = copy_ms_.locked;
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess)
+            (void) cudaDeviceGetAttribute(&sm_count_, cudaDevAttrMultiProcessorCount, dev);
         choices_.open(g.n_moe, g.n_expert, g.n_used);
+        for (int l = 0; l < g.n_moe; ++l)
+            choices_.seed_ranked(l, [&](int r) { return m_.tier()->ranked(l, r); });
         products_.assign((size_t) g.n_moe, {});
     } else {
         cudaGetLastError();
@@ -109,6 +114,64 @@ double PromptPath::held_copy_ms() const {
     if (to) cudaFree(to);
     if (!ok) cudaGetLastError();
     return ok ? best : 0;
+}
+
+// One-shot cold-start CPU pool probe when routed_pays() runs before any decode window has populated pool->multi_bytes:
+// times a full MAXT-row native batch across distinct off-card RAM blobs using the already-open routed host buffers.
+double PromptPath::pool_job_ms() {
+    core::ExpertTier* tier = m_.tier();
+    bk::cpu::ExpertPool* pool = tier ? tier->pool() : nullptr;
+    if (!pool || !acts_ || !lat_h_ || !cpu_out_) return 0;
+    const Geometry& g = m_.geo();
+    constexpr int kWarm = 4, kProbe = 16;
+    int l0 = -1;
+    std::vector<const uint8_t*> blobs;
+    blobs.reserve(kWarm + kProbe);
+    for (int l = 0; l < g.n_moe && (int) blobs.size() < kWarm + kProbe; ++l) {
+        if (l0 >= 0 && (m_.pack().experts[(size_t) l].gu_type != m_.pack().experts[(size_t) l0].gu_type ||
+                        m_.pack().experts[(size_t) l].d_type != m_.pack().experts[(size_t) l0].d_type ||
+                        m_.pack().experts[(size_t) l].blob_bytes != m_.pack().experts[(size_t) l0].blob_bytes))
+            continue;
+        for (int e = 0; e < g.n_expert && (int) blobs.size() < kWarm + kProbe; ++e) {
+            if (tier->locate(l, e).dev) continue;
+            const uint8_t* b = tier->ram_blob(l, e);
+            if (!b) continue;
+            if (l0 < 0) l0 = l;
+            blobs.push_back(b);
+        }
+    }
+    if (l0 < 0 || blobs.empty()) return 0;
+    const bk::cpu::NativeFmt& f = tier->fmt(l0);
+    const int LT = g.n_latent, nt = bk::cpu::MAXT;
+    uint32_t rng = 0x9e3779b9u;
+    for (int i = 0; i < nt * LT; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        lat_h_[i] = ((int32_t) (rng >> 16) - 32768) * (1.0f / 32768.0f);
+    }
+    for (int r = 0; r < nt; ++r)
+        bk::cpu::native_quant_act(f, lat_h_ + (size_t) r * LT, acts_ + (size_t) r * act_stride_);
+    const int warm = (int) blobs.size() > kWarm ? kWarm : 0;
+    const int probe = (int) blobs.size() - warm;
+    std::vector<bk::cpu::ExpertJobMulti> jobs(blobs.size());
+    for (size_t i = 0; i < blobs.size(); ++i) {
+        jobs[i].blob = blobs[i];
+        jobs[i].nt = nt;
+        for (int r = 0; r < nt; ++r) {
+            jobs[i].nact[r] = acts_ + (size_t) r * act_stride_;
+            jobs[i].out[r] = cpu_out_ + (i * (size_t) nt + (size_t) r) * (size_t) LT;
+        }
+    }
+    const double saved_gu = pool->ms_multi_gu, saved_q = pool->ms_multi_q, saved_dn = pool->ms_multi_down;
+    const int64_t saved_bytes = pool->multi_bytes;
+    if (warm > 0) pool->run_split_multi_native(f, jobs.data(), warm);
+    const auto t0 = std::chrono::steady_clock::now();
+    pool->run_split_multi_native(f, jobs.data() + warm, probe);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    pool->ms_multi_gu = saved_gu, pool->ms_multi_q = saved_q, pool->ms_multi_down = saved_dn;
+    pool->multi_bytes = saved_bytes;
+    if (ms <= 0) return 0;
+    const double blob_scale = (double) m_.pack().experts[0].blob_bytes / (double) m_.pack().experts[(size_t) l0].blob_bytes;
+    return (ms / (double) probe) * blob_scale;
 }
 
 bool PromptPath::start_routed(std::string& err) {
@@ -147,9 +210,11 @@ int PromptPath::stage_of(int off) const { return routed_ ? (routed_stage_.need(o
 // the host.
 void PromptPath::plan_ahead(int rows) {
     const int layers = m_.geo().n_moe;
+    const double max_ms =
+        (rows > 0 && card_rows_ > 0) ? routed_measured_card_layer_ms(rows, card_ms_, card_rows_, card_reads_) : -1;
     routed_stage_.ahead.assign((size_t) layers + 1, 0);
     for (int l = 0; l < layers && rows > 0; ++l)
-        if (link_free(l)) routed_stage_.ahead[(size_t) l] = std::min(off_most_, choices_.ahead(l, rows, pass_copy_ms_));
+        if (link_free(l)) routed_stage_.ahead[(size_t) l] = std::min(off_most_, choices_.ahead(l, rows, pass_copy_ms_, max_ms));
 }
 
 // Layer `l`'s to the card, the likeliest first, once the link is free.
@@ -215,12 +280,41 @@ bool PromptPath::routed_pays(int rows) {
             pass_copy_ms_ = routed_retimed(pass_copy_ms_, ms, pass_link_timed_), pass_staged_ = pass_link_timed_;
         pass_link_timed_ = 0;
     }
-    if (card_rows_ <= 0) {   // no routed read yet: what the pool's batches took so far, a job an expert's weights read once
+    if (card_rows_ <= 0) {   // no routed read yet: use the pool's batches so far, or probe once on a cold start
         const bk::cpu::ExpertPool* pool = tier->pool();
         const double ms = pool->ms_multi_gu + pool->ms_multi_down;
-        if (pool->multi_bytes <= 0 || ms <= 0) return false;
-        job_ms_ = (double) m_.pack().experts[0].blob_bytes * ms / (double) pool->multi_bytes;
+        if (pool->multi_bytes > 0 && ms > 0)
+            job_ms_ = (double) m_.pack().experts[0].blob_bytes * ms / (double) pool->multi_bytes;
+        else if (job_ms_ <= 0)
+            job_ms_ = pool_job_ms();
+        if (job_ms_ <= 0) return false;
     }
+    int most_off = 0;
+    for (int l = 0; l < g.n_moe; ++l) {
+        int n = 0;
+        for (int e = 0; e < g.n_expert; ++e) n += tier->locate(l, e).dev == nullptr;
+        most_off = std::max(most_off, n);
+    }
+    uint64_t pass_work_b = 0, avail_b = UINT64_MAX;
+    if (pass_staged_ <= 0 && !m_.vram_loan() && tier_can_lend_for_prompt(tier->frozen()) && tier->partial_lend()) {
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+            const uint64_t free_tot = (uint64_t) free_b + tier->lent_bytes();
+            avail_b = free_tot > tier->free_floor() ? free_tot - tier->free_floor() : 0;
+            const int want = std::min(kMaxChunk, (rows + kMinChunk - 1) / kMinChunk * kMinChunk);
+            const uint64_t wb = work_bytes(want), sav = layout_savings(want);
+            pass_work_b = (wb > sav ? wb - sav : 0) + kMargin;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    const uint64_t d2h_row_b = ((uint64_t) g.n_used + (uint64_t) g.n_latent) * 4;
+    double card_layer = card_rows_ > 0
+                            ? routed_measured_card_layer_ms(rows, card_ms_, card_rows_, card_reads_)
+                            : routed_cold_card_layer_ms(rows, sm_count_, d2h_row_b, m_.pack().experts[0].blob_bytes,
+                                                        copy_ms_.locked);
+    if (pass_ms_ > 0 && (card_rows_ <= 0 || rows > card_rows_ / std::max(card_reads_, 1.0)))
+        card_layer = std::min(card_layer, pass_ms_ * (double) rows);
     std::vector<uint8_t> off((size_t) g.n_expert);
     routed_stage_.own.assign((size_t) g.n_moe, 0);
     double split = 0, copies = 0;
@@ -230,17 +324,18 @@ bool PromptPath::routed_pays(int rows) {
         for (int e = 0; e < g.n_expert; ++e)
             if ((off[(size_t) e] = tier->locate(l, e).dev == nullptr)) ++n, locked = tier->pinned_blob(l, e) != nullptr;
         const double copy_ms = copy_ms_.of(locked);
-        const int early = link_free(l) ? std::min(n, choices_.ahead(l, rows, pass_copy_ms_)) : 0;
+        const int early = link_free(l) ? std::min(n, choices_.ahead(l, rows, pass_copy_ms_, card_layer)) : 0;
         const RoutedSplit s = choices_.expect(l, off.data(), rows, std::min(n, RoutedStage::kOwn), bk::cpu::MAXT, copy_ms, job_ms_, early);
         routed_stage_.own[(size_t) l] = RoutedStage::own_for(s.copies);
         split += routed_layer_ms(s, copy_ms, job_ms_);
-        copies += pass_layer_ms(n, pass_staged_, locked ? pass_copy_ms_ : 0, copy_ms);
+        const int staged = avail_b == UINT64_MAX
+                               ? pass_staged_
+                               : routed_pass_staged(n, pass_staged_, most_off, g.n_moe, g.n_expert,
+                                                    tier->main_card_homes(), pass_work_b, m_.stage_slot(), avail_b);
+        copies += pass_layer_ms(n, staged, locked ? pass_copy_ms_ : 0, copy_ms);
     }
-    // a few rows cost more each than many: a pass's time bounds the reads longer than the routed ones before
-    double card = card_rows_ > 0 ? card_ms_ / card_rows_ : pass_ms_ > 0 ? pass_ms_ : -1;
-    if (pass_ms_ > 0 && rows > card_rows_) card = std::min(card, pass_ms_);
-    if (card > 0) card *= (double) rows * g.n_moe;
-    judged_ = mistral5::routed_pays(split, card, copies) || routed_first(rows, card_rows_ > 0);
+    const double card = card_layer * (double) g.n_moe;
+    judged_ = mistral5::routed_pays(split, card, copies) || (card < copies && routed_first(rows, card_rows_ > 0));
     // Only routed reads measure the pool and the card's part. One that another load held up would keep every later read out, so what
     // they measured fades a little with each read they refuse, and one is tried again.
     if (!judged_ && card_rows_ > 0) job_ms_ *= 0.99, card_ms_ *= 0.99;
@@ -356,9 +451,10 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         else if (ms > 0) products_[(size_t) products_layer_].saw(products_rows_, ms), products_ms_ = l > 0 ? ms : 0;
         products_layer_ = -1;
     }
-    if (l == 0) card_ms_ *= 0.5, card_rows_ *= 0.5;   // older reads count half as much as the next
+    if (l == 0) card_ms_ *= 0.5, card_rows_ *= 0.5, card_reads_ *= 0.5;   // older reads count half as much as the next
     card_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / g.n_moe;
     card_rows_ += (double) rows / g.n_moe;
+    if (l == 0) card_reads_ += 1.0;
     std::fill(chosen_.begin(), chosen_.end(), 0);
     for (int i = 0; i < n; ++i)
         if (const int e = ids_h_[i]; e >= 0 && e < NE) ++chosen_[(size_t) e];

@@ -248,6 +248,75 @@ int main() {
     check(near(routed_layer_ms(s, 0.5, 0.07), 50 + 35) && near(routed_layer_ms(s, 0.1, 0.07), 70), "two turns: the second after the card");
     check(near(routed_turn_units(3, 20, 8), routed_units(20, 8)), "a turn's units are those of its jobs");
 
+    // startup ranked prior: tie-breaks likely() by profile rank on cold start while conserving expected pair count
+    {
+        RoutedChoices ranked;
+        ranked.open(1, NE, K);
+        ranked.seed_ranked(0, [&](int r) { return NE - 1 - r; });   // reverse expert IDs: NE - 1 hottest
+        std::vector<int32_t> top;
+        ranked.likely(0, [](int) { return true; }, 5, top);
+        check(top.size() == 5 && top[0] == NE - 1 && top[1] == NE - 2 && top[4] == NE - 5,
+              "cold likely() follows startup profile rank");
+        const RoutedSplit s64 = ranked.expect(0, off.data(), 64, 0, JOB, 1.0, 1.0);
+        check(std::abs(s64.pool_rows - 64 * K) <= 2, "ranked prior conserves expected pairs at 64 rows");
+        // With the hottest 84 experts on the card, occupancy at 64 rows hits far fewer than kOwn=256 off-card experts.
+        std::vector<uint8_t> cold_off(NE, 1);
+        for (int r = 0; r < 84; ++r) cold_off[(size_t) (NE - 1 - r)] = 0;
+        const RoutedSplit free64 = ranked.expect(0, cold_off.data(), 64, RoutedStage::kOwn, JOB, 0.0, 1.0);
+        check(free64.pool_rows == 0 && free64.copies < RoutedStage::kOwn,
+              "off-card occupancy at 64 rows hits fewer unique experts than kOwn");
+    }
+
+    // cold full-layer pass staging displacement and card-time estimators
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        check(routed_pass_staged(428, 468, 428, 28, 512, 0, 4000 * MiB, 3342336, 2000 * MiB) == 468,
+              "measured pass_staged overrides cold estimate");
+        check(routed_pass_staged(428, 0, 428, 28, 512, 0, 1000 * MiB, 3342336, 5000 * MiB) == 428,
+              "ample VRAM displaces no extra copies");
+        const int disp = routed_pass_staged(428, 0, 428, 28, 512, 0, 2600 * MiB, 3342336, 3600 * MiB);
+        check(disp > 428 && disp <= 512, "borrowing VRAM for pass staging counts displaced copies");
+        check(routed_pass_staged(426, 0, 426, 28, 512, 86, 9000 * MiB, 3342336, 1000 * MiB) == 512 - 86,
+              "displaced copies never exceed experts past main homes");
+
+        const uint64_t d2h_b = (10ull + 768ull) * 4ull;
+        const double c64 = routed_cold_card_layer_ms(64, 46, d2h_b, 3342336, 0.139);
+        const double c4096 = routed_cold_card_layer_ms(4096, 46, d2h_b, 3342336, 0.139);
+        check(c64 > kColdCardFixedMs && c64 < 0.5 && c4096 > c64 && c4096 < 12.0,
+              "cold card layer estimate stays bounded across short and medium reads");
+        // After one 64-row routed read taking 0.39 ms/layer (0.25 ms fixed + 0.14 ms row-proportional),
+        // extrapolating to 6,000 rows peels the fixed floor instead of multiplying 0.39 * (6000 / 64) = 36.6 ms.
+        const double m6000 = routed_measured_card_layer_ms(6000, 0.39, 64.0, 1.0);
+        check(m6000 > 10.0 && m6000 < 16.0, "measured card extrapolation peels fixed per-layer sync floor");
+    }
+
+    // 28-MoE-layer top-10 cold Turn 1 crossover: routed pays across 65..6,500 rows and yields to full-layer pass above ~7K
+    {
+        constexpr int NL = 28, USED = K, ON = 84, OFF = NE - ON;
+        constexpr uint64_t BLOB = 3342336, MiB = 1ull << 20;
+        constexpr double COPY_MS = 0.139, JOB_MS = 0.055;
+        RoutedChoices cold;
+        cold.open(NL, NE, USED);
+        for (int l = 0; l < NL; ++l) cold.seed_ranked(l, [](int r) { return r; });
+        std::vector<uint8_t> off_mask(NE, 0);
+        for (int e = ON; e < NE; ++e) off_mask[(size_t) e] = 1;
+        const auto cold_pays = [&](int n) {
+            const int staged = routed_pass_staged(OFF, 0, OFF, NL, NE, 0, 2600 * MiB, BLOB, 3600 * MiB);
+            double split_sum = 0, copies_sum = 0;
+            for (int l = 0; l < NL; ++l) {
+                const RoutedSplit sp = cold.expect(l, off_mask.data(), n, std::min(OFF, RoutedStage::kOwn), JOB, COPY_MS, JOB_MS);
+                split_sum += routed_layer_ms(sp, COPY_MS, JOB_MS);
+                copies_sum += pass_layer_ms(OFF, staged, COPY_MS, COPY_MS);
+            }
+            const double card_sum =
+                NL * routed_cold_card_layer_ms(n, 46, (uint64_t) (USED + 768) * 4, BLOB, COPY_MS);
+            return routed_pays(split_sum, card_sum, copies_sum);
+        };
+        for (int n : {65, 128, 256, 512, 1024, 2048, 4096, 6500})
+            check(cold_pays(n), "cold Turn 1 routed_pays holds across 65..6,500 rows");
+        check(!cold_pays(8192) && !cold_pays(16384), "cold Turn 1 switches to full-layer pass above ~7K rows");
+    }
+
     if (failures) return 1;
     std::printf("mistral5 routed split: ok\n");
     return 0;

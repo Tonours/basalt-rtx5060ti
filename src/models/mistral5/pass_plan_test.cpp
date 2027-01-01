@@ -10,11 +10,15 @@ namespace {
 using basalt::models::mistral5::chunk_by_chunk;
 using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::kMinPassChunk;
+using basalt::models::mistral5::kPromptChunkFrom;
+using basalt::models::mistral5::kPromptChunkFromRouted;
 using basalt::models::mistral5::next_prompt_width_step;
 using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
 using basalt::models::mistral5::pass_target_chunks;
 using basalt::models::mistral5::pass_width_meets_target;
+using basalt::models::mistral5::prefill_step_window_rows;
+using basalt::models::mistral5::progress_due;
 using basalt::models::mistral5::PromptWidthStep;
 using basalt::models::mistral5::prompt_borrowable_bytes;
 using basalt::models::mistral5::prompt_chunk_from;
@@ -69,10 +73,20 @@ std::vector<int64_t> chunk_ends(int64_t from, int64_t to, int call) {
 }  // namespace
 
 int main() {
-    // where a read runs as chunks: 320 rows, two windows on a resident tensor pair, 1,024 rows beside a peer that holds enough
-    expect(prompt_chunk_from(false, false, W), 320, "one card, or a peer that holds little");
-    expect(prompt_chunk_from(true, false, W), 2 * W, "a resident tensor pair");
-    expect(prompt_chunk_from(false, true, W), 1024, "a peer placement with most experts on the cards");
+    // where a read runs as chunks: 320 rows, 64 on one card with routed reads open, two windows on a resident tensor pair, 1,024 beside a peer
+    expect(prompt_chunk_from(false, false, W), kPromptChunkFrom, "one card, or a peer that holds little");
+    expect(prompt_chunk_from(false, false, W, true), kPromptChunkFromRouted, "one card with routed prompt reads open");
+    expect(prompt_chunk_from(true, false, W, true), 2 * W, "a resident tensor pair overrides routed_ready");
+    expect(prompt_chunk_from(false, true, W, true), 1024, "a peer placement with most experts on the cards overrides routed_ready");
+    expect(prefill_step_window_rows(32, W, false, false), 32, "solo 32-row verify window used for window prefill");
+    expect(prefill_step_window_rows(16, W, false, false), 16, "16-row verify window keeps 16-row window prefill");
+    expect(prefill_step_window_rows(32, W, true, false), W, "--reproducible clamps window prefill back to base_rows");
+    expect(prefill_step_window_rows(32, W, false, true), W, "--diag-tier-frozen clamps window prefill back to base_rows");
+    expect(pass_chunks(R + 32, R, 2, 0, 32), 1, "a 32-row window tail goes to the 32-row window kernels");
+    expect(pass_chunks(R + 33, R, 2, 0, 32), 2, "one row over a 32-row window stays a chunk");
+    expect(progress_due(32, 32, 64, 32, 64 * W), 0, "first 32-row window does not force mid-read progress sync");
+    expect(progress_due(64, 32, 64, 32, 64 * W), 1, "final 32-row window reports completion");
+    expect(progress_due(65, 65, 200, 32, 64 * W), 1, "a 65-row routed chunk reports progress");
     // 14,336 experts, 512 a layer
     expect(prompt_peer_resident(10752, 14336, 128, 512), true, "75% on the cards, 25% of a layer on the peers");
     expect(prompt_peer_resident(10751, 14336, 128, 512), false, "one expert short on the cards");

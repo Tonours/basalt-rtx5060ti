@@ -40,13 +40,14 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                            const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text,
                            int64_t kv_end) {
     const int E = g_.n_embd;
+    const int win_rows = window_step_rows();
     const bool grouped = images && n_images > 0;
     const bool tail = !grouped && rows <= chunk_from();
     if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err, 0, kv_end > 0 ? kv_end : pos0 + rows)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
         if (prompt_->began() && m_.tier()->ext_lent_bytes() > 0 && !prompt_end(err)) return false;
-        rows = std::min(kRows, rows);
+        rows = std::min(win_rows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
             return false;
@@ -58,7 +59,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const int R = prompt_->chunk_rows();
     if (prompt_->routed()) rows = std::min(rows, R);   // a chunk at a time: nothing is copied in for more than one
     // (a window-sized tail uses the window kernels)
-    const int fits = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);
+    const int fits = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), win_rows);
     const int S = grouped ? n_images + (text ? 1 : 0) : whole_rest(rows, R, fits, chunk_from());
     rows = grouped ? rows : std::min(rows, S * R);
     Work& w = prompt_->work();
@@ -189,7 +190,12 @@ int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGri
 
 // Keep the prompt path stable across placement changes. Chunks and windows round differently.
 int Session::chunk_from() const {
-    return prompt_chunk_from(m_.tp2() && !m_.experts_off(), m_.prompt_peer_windows(), kRows);
+    const bool routed = !m_.tp2() && prompt_ && prompt_->routed_ready();
+    return prompt_chunk_from(m_.tp2() && !m_.experts_off(), m_.prompt_peer_windows(), kRows, routed);
+}
+
+int Session::window_step_rows() const {
+    return prefill_step_window_rows(w_.R, kRows, m_.flags().reproducible, m_.flags().diag_tier_frozen);
 }
 
 // The bytes the expert copies a lend closed need to open again, or that PromptPath::begin() lacks for its work
@@ -258,6 +264,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
     int done = 0;
     bool windows = false;
+    const int win_rows = window_step_rows();
     prompt_->judge_routed();
     // With other slots the chunks end on the grid wherever the read starts (behind a cached prefix or a picture), also when a pass
     // of them comes in one call: the rows up to the next grid line go first, as a chunk of their own.
@@ -297,13 +304,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         done = t0;
         // A full pass has settled the recurrent state and left the last row for the next MTP input.
         // Windows still owe rows, and the final boundary already has the caller's own checkpoint.
-        if (r.checkpoint && !windows && n > kRows && t0 < r.n_tokens && win_rows_ == 0 &&
+        if (r.checkpoint && !windows && n > win_rows && t0 < r.n_tokens && win_rows_ == 0 &&
             win_pos_ == r.pos + t0 && (!m_.mtp() || mtp_next_ == win_pos_ - 1)) {
             core::RunningState st;
             running_view(st);
             if (!r.checkpoint(win_pos_, st, err)) return {model::Status::Error, "mistral5: " + err};
         }
-        if (r.progress && progress_due(t0, n, r.n_tokens, kRows, 64 * kRows)) {
+        if (r.progress && progress_due(t0, n, r.n_tokens, win_rows, 64 * kRows)) {
             if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess) {
                 head_rows_ = 0;
                 return {model::Status::Error, "mistral5: the prompt failed before reporting progress: " + core::cuda_error_text(e)};
@@ -511,6 +518,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
+    const int win_rows = window_step_rows();
     bool windows = false;
     prompt_->judge_routed();
     prompt_->ride(0);   // a picture's rows are chunks of their own
@@ -523,7 +531,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;
-        if (callbacks.progress && progress_due(t0, n, n_rows, kRows, 64 * kRows)) {
+        if (callbacks.progress && progress_due(t0, n, n_rows, win_rows, 64 * kRows)) {
             if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
             callbacks.progress(t0);
         }
