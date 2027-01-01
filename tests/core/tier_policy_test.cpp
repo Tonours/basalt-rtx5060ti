@@ -1,5 +1,6 @@
 // tests/core/tier_policy_test.cpp - the tier admission and placement rules on synthetic id streams.
 #include "basalt/core/ram_classes.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <algorithm>
@@ -936,6 +937,52 @@ int main() {
         CHECK(g.allow(14, 15, 1, 6, false));
         g.next_window();
         CHECK(g.allow(0, 15, 0, 6, false));
+    }
+
+    // Disjoint main + RAM homes (18 + 494 = 512, 0 file) and heterogeneous-MTP depth-interleaved ext_phys tail cuts.
+    {
+        const Homes hd = plan_homes(512, 18, 0, 494, 500), hr = plan_homes(512, 0, 0, 512, 512);
+        CHECK(hd.main == 18 && hd.ram == 494 && hd.file == 0 && hr.main == 0 && hr.ram == 512 && hr.file == 0);
+        CHECK(basalt::core::plan_reserve(2ull << 30, false) == (2ull << 30) + basalt::core::kSingleCardPostPlanHostBytes);
+        CHECK(basalt::core::plan_reserve(2ull << 30, true) == (2ull << 30) + basalt::core::kPostPlanHostBytes);
+        CHECK(basalt::core::plan_reserve(0, false) == 0 && basalt::core::plan_reserve(0, true) == 0);
+        constexpr int kL = 29;
+        std::vector<uint64_t> blob(kL, 3342336ull);
+        blob[28] = 1981952ull;
+        std::vector<float> w(kL, 1.0f);
+        w[0] = 0.25f, w[28] = 1.9f;
+        std::vector<int64_t> counts = layer_slots(18 + 85, w, 18 + 8, 512), elo(kL + 1, 0);
+        for (int l = 0; l < kL; ++l) counts[(size_t) l] -= 18, elo[(size_t) l + 1] = elo[(size_t) l] + counts[(size_t) l];
+        CHECK(counts[28] > counts[1] && counts[1] > counts[0]);
+        const int64_t ne = elo.back();
+        std::vector<int32_t> order((size_t) ne), ext_phys((size_t) ne);
+        std::vector<int> layer_of((size_t) ne);
+        std::vector<int64_t> k_of((size_t) ne), logical((size_t) ne), slot_bytes((size_t) ne);
+        for (int l = 0; l < kL; ++l)
+            for (int64_t k = 0; k < counts[(size_t) l]; ++k) {
+                const size_t idx = (size_t) (elo[(size_t) l] + k);
+                layer_of[idx] = l, k_of[idx] = k, order[idx] = (int32_t) idx;
+                logical[idx] = (int64_t) ((blob[(size_t) l] + 255ull) & ~255ull);
+            }
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            return k_of[(size_t) a] != k_of[(size_t) b] ? k_of[(size_t) a] < k_of[(size_t) b]
+                                                        : layer_of[(size_t) a] < layer_of[(size_t) b];
+        });
+        std::vector<uint64_t> off((size_t) ne + 1, 0);
+        for (int64_t i = 0; i < ne; ++i) {
+            ext_phys[(size_t) order[(size_t) i]] = (int32_t) i;
+            slot_bytes[(size_t) i] = logical[(size_t) order[(size_t) i]];
+            off[(size_t) i + 1] = off[(size_t) i] + (uint64_t) slot_bytes[(size_t) i];
+        }
+        CHECK(layer_of[(size_t) order[(size_t) ne - 1]] == 28);
+        for (int l = 0; l < kL; ++l)
+            for (int64_t k = 0; k < counts[(size_t) l]; ++k) {
+                const int32_t p = ext_phys[(size_t) (elo[(size_t) l] + k)];
+                CHECK(off[(size_t) p + 1] - off[(size_t) p] == ((blob[(size_t) l] + 255ull) & ~255ull));
+                if (k > 0) CHECK(p > ext_phys[(size_t) (elo[(size_t) l] + k - 1)]);
+                for (int64_t K : {ne - 1, ne / 2, int64_t{1}})
+                    CHECK(p < K ? off[(size_t) p] + blob[(size_t) l] <= off[(size_t) K] : off[(size_t) p] >= off[(size_t) K]);
+            }
     }
 
     if (g_fail) return 1;

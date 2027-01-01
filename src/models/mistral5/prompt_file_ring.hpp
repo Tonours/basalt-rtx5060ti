@@ -24,6 +24,8 @@ public:
     struct Expert {
         uint64_t at = 0, bytes = 0;    ///< its place in the file
         int k = 0;                     ///< its slot in the layer's staging
+        uint64_t down_off = 0;         ///< column-major MXFP4 down offset when n_embd > 0 && n_ff > 0
+        int n_embd = 0, n_ff = 0;
     };
     /// An expert that landed in a bank.
     struct Landed {
@@ -53,7 +55,8 @@ public:
 
     /// `path` is the pack, `fd` a descriptor of it, `end` where its experts end. `host` holds bytes(largest, banks) on a kAlign
     /// boundary and stays the caller's: it may go once the ring is closed.
-    bool open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err);
+    bool open(const std::string& path, int fd, uint64_t end, uint8_t* host, int banks, uint64_t largest, std::string& err,
+              platform::FileCache cache = platform::FileCache::BypassOnLinux);
     bool is_open() const { return reads_ != nullptr; }
     /// Whether an open ring's reads go around the file cache.
     bool unbuffered() const { return reads_->unbuffered(); }

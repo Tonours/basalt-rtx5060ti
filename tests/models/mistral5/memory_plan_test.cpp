@@ -68,8 +68,19 @@ bool open_pack(const std::string& path, Pack& p, std::string&) {
     p.geo.n_expert = experts;
     p.geo.n_used = 10;
     p.geo.n_latent = 768;
+    p.geo.n_vocab = 1024;
     p.geo.context_length = 262144;
     p.experts.assign(layers, ExpertLayer{39, 39, 0, blob});
+    if (path == "mtp") {
+        p.geo.mtp_layers = 1;
+        p.geo.mtp_depth = 1;
+        p.experts.push_back(ExpertLayer{39, 39, 0, 1981952});
+        for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj",
+                              "attn_qkv", "attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b",
+                              "moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up",
+                              "shexp_up", "shexp_down"})
+            p.tensors[std::string("mtp.") + k].bytes = 4096;
+    }
     for (const char* name : {"output", "output_norm", "readout"}) p.tensors[name].bytes = 4096;
     p.tensors["token_embd"].bytes = GiB;   // page-locked beside the tier
     return true;
@@ -130,7 +141,7 @@ int main() {
         basalt::models::mistral5::plan_memory(ask, p);
         // A spill here needs the 4 GiB floor (two full layers are smaller). Count the spare and its pins too.
         const uint64_t pinned = p.host.expert_bytes + unit;
-        const uint64_t used = basalt::core::plan_reserve(basalt::platform::ram_reserve()) + pinned +
+        const uint64_t used = basalt::core::plan_reserve(basalt::platform::ram_reserve(), peer > 0) + pinned +
                               basalt::core::pin_tracking_bytes(pinned);
         const bool cache_fits = ram + gpu + peer >= experts || used + basalt::core::kMinFileCacheBytes <= available;
         if (p.reason.empty() && p.why.empty() && p.cards.size() == (peer ? 2u : 1u) && p.cards[0].experts == gpu * layers &&
@@ -156,10 +167,11 @@ int main() {
 
     // Keep the file cache beside both reserves, pin tracking and one spare, even with a large cap.
     available = 12 * GiB;
-    check(0, 43, 86);
+    check(0, 57, 86);
     check(GiB, 11, 86);
-    check(4 * GiB, 43, 86);   // 45 slots fit the cap alone
-    check(30 * GiB, 43, 86);
+    check(4 * GiB, 45, 86);
+    check(6 * GiB, 57, 86);   // 68 slots fit the cap alone
+    check(30 * GiB, 57, 86);
 
     // The routed reads' host room: counted where the start opens it, and only from RAM the experts leave. The same start with
     // --reproducible never opens it, so the two plans differ by the room or by nothing.
@@ -191,7 +203,7 @@ int main() {
     ask.req.expert_cache = 0;
     available = 52 * GiB;
     want(Counted, "RAM to spare");
-    container = 50 * GiB;
+    container = 49 * GiB;
     want(None, "a container that holds every expert and not the room");
     if (plan(false).host.expert_bytes != experts * unit) std::fprintf(stderr, "the container does not hold every expert\n"), ++failures;
     container = ~uint64_t{0};
@@ -243,16 +255,17 @@ int main() {
         want(Counted, "the boundary");
         const MemoryPlan p = plan(false);
         const uint64_t taken = p.host.total() + spare;
-        const uint64_t used = basalt::core::plan_reserve(basalt::platform::ram_reserve()) + taken + basalt::core::pin_tracking_bytes(taken);
+        const uint64_t used =
+            basalt::core::plan_reserve(basalt::platform::ram_reserve(), false) + taken + basalt::core::pin_tracking_bytes(taken);
         if (p.host.expert_bytes == ram * unit && used <= available + 64 && used + 64 >= available) return;
         std::fprintf(stderr, "routed room at the boundary, %llu bytes: %llu used\n", (unsigned long long) available, (unsigned long long) used);
         ++failures;
     };
-    boundary(0, experts, 0, 50 * GiB, 60 * GiB);                             // copies on the card: no spare place
+    boundary(0, experts, 0, 48 * GiB, 60 * GiB);                             // copies on the card: no spare place
     ask.req.kv_host_vmm = true;                                              // the KV cells in RAM go before the room
-    boundary(0, experts, 0, 50 * GiB, 60 * GiB);
+    boundary(0, experts, 0, 48 * GiB, 60 * GiB);
     ask.req.kv_host_vmm = false;
-    boundary(experts * unit - 1, experts - 86, unit, 41 * GiB, 60 * GiB);    // homes: one a layer
+    boundary(experts * unit - 1, experts - 86, unit, 40 * GiB, 60 * GiB);    // homes: one a layer
     ask.req.resident_budget = 0;
     available = 12 * GiB;
 
@@ -287,6 +300,30 @@ int main() {
             std::fprintf(stderr, "host KV plan mismatch: dev_tok=%llu host_tok=%llu dev_pin=%llu host_pin=%llu\n",
                          (unsigned long long) p_dev.cards[0].kv_per_token, (unsigned long long) p_host.cards[0].kv_per_token,
                          (unsigned long long) p_dev.host.pinned, (unsigned long long) p_host.host.pinned);
+            ++failures;
+        }
+    }
+    // Heterogeneous MTP (28 main MoE layers + 1 smaller MTP layer) fits all 512 experts in VRAM + RAM on a tight single-card host.
+    {
+        const uint64_t mtp_unit = unit + 1981952ull;
+        basalt::model::MemoryAsk m_ask;
+        m_ask.req.paths = {"mtp"};
+        m_ask.req.spec = 2;
+        m_ask.req.vram_reserve_given = true;
+        m_ask.req.vram_reserve_mib = 512;
+        m_ask.cards = {{0, 0, 6 * GiB + 512 * (1ull << 20) + 22 * (1ull << 20) + 18 * mtp_unit, 16 * GiB}};
+        m_ask.context = 32768;
+        m_ask.kv = "fp8";
+        available = 49 * GiB;
+        m_ask.host_available = available;
+        basalt::model::MemoryPlan mp;
+        basalt::models::mistral5::plan_memory(m_ask, mp);
+        const int64_t gpu_per_layer = mp.cards.empty() ? 0 : mp.cards[0].experts / 29;
+        const int64_t ram_per_layer = (int64_t) (mp.host.expert_bytes / mtp_unit);
+        if (!mp.reason.empty() || !mp.why.empty() || gpu_per_layer != 18 || ram_per_layer != 494 ||
+            gpu_per_layer + ram_per_layer != experts) {
+            std::fprintf(stderr, "heterogeneous MTP fit failed: gpu=%lld ram=%lld reason=%s why=%s\n",
+                         (long long) gpu_per_layer, (long long) ram_per_layer, mp.reason.c_str(), mp.why.c_str());
             ++failures;
         }
     }

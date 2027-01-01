@@ -207,7 +207,7 @@ const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) 
 
 bool ExpertTier::can_lend_ext() const {
     return !tier_failed_ && s_.weight_home_copies && ext_per_layer_ > 0 && ext_lent_bytes_ == 0 && lent_bytes_ == 0 &&
-           !ext_phys_.empty() && homes_.main > 0 && homes_.file == 0 && peers_.empty() && !direct_vram_ssd_ &&
+           !ext_phys_.empty() && homes_.main > 0 && cover_ > 0 && peers_.empty() && !direct_vram_ssd_ &&
            !s_.shared_pool && !s_.diag_tier_frozen && s_.diag_tier_ram < 0 && s_.diag_tier_vram < 0 &&
            cap_per_layer_ < 0 && exact_per_layer_ <= 0 && !any_per_expert() && ext_.valid();
 }

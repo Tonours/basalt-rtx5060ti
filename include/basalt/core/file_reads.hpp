@@ -24,11 +24,14 @@ public:
     enum class State : uint8_t { Pending, Ready, Failed };
     using ReadState = std::atomic<State>;
 
-    /// `bytes` of the file at `off` go to `dst`. An optional state is published after every piece of the blob lands.
+    /// `bytes` of the file at `off` go to `dst`. An optional transform runs before `state` is published Ready.
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
         ReadState* state = nullptr;
+        void (*transform)(uint8_t*, int, int) = nullptr;
+        uint8_t* transform_ptr = nullptr;
+        int n_embd = 0, n_ff = 0;
     };
 
     FileReads() = default;

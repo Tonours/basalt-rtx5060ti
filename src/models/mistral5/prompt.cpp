@@ -828,56 +828,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     return true;
 }
 
-bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
-    if (!began_) {
-        const bool has_def = m_.tier() && m_.tier()->has_deferred_restore();
-        return core::drain_deferred_on_end(began_, defer_peer, has_def,
-                                           [&] { return restore_tier(st, err, /*boundary=*/-1, /*defer_peer=*/false); });
-    }
-    began_ = aged_ = false;
-    tier_epoch_ = 0;
-    routed_end();
-    const cudaError_t se = cudaStreamSynchronize(st);
-    const cudaError_t ce = copy_ ? cudaStreamSynchronize(copy_) : cudaSuccess;
-    free_all();
-    if (se != cudaSuccess || ce != cudaSuccess) {
-        err = std::string("prompt stream sync failed before tier restore: ") +
-              cudaGetErrorString(se != cudaSuccess ? se : ce);
-        return false;
-    }
-    return restore_tier(st, err, boundary_, defer_peer);
-}
-
-uint64_t PromptPath::held_bytes() const {
-    if (!began_) return 0;
-    return work_bytes(rows_) + (staging_ ? staging_bytes() : 0);
-}
-
-bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary, bool defer_peer) {
-    if (!m_.experts()->release_copies(st, err)) return false;
-    core::ExpertTier* tier = m_.tier();
-    if (boundary >= 0) {
-        if (!tier->reclaim_to(boundary, err)) return false;
-        defer_peer = false;
-    } else {
-        // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
-        bool no_room = false;
-        if (!tier->reclaim(err, true, &no_room, defer_peer)) {
-            if (!no_room) return false;
-            basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
-            err.clear();
-        }
-        if (!m_.vram_loan() && !tier->grow(/*live_fit=*/true)) {
-            err = "cannot restore the expert tier copies after the prompt";
-            return false;
-        }
-    }
-    if (!m_.experts()->prompt_begin(st, err, /*drain_restore=*/!defer_peer)) return false;
-    if (cudaStreamSynchronize(st) == cudaSuccess) return true;
-    err = "cannot restore the expert tables after the prompt";
-    return false;
-}
-
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
@@ -936,8 +886,7 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
             queue(b, x);
         } else if (!x.file || !file_on_) {
             uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
-            if (const cudaError_t e = cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
-                e != cudaSuccess) {
+            if (const cudaError_t e = copy_unringed_expert(l, x, to); e != cudaSuccess) {
                 (void) cudaGetLastError();
                 batch_dst_.clear();
                 batch_src_.clear();

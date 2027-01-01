@@ -117,6 +117,8 @@ int FileReads::next_landed(const ReadState* states, const int* index, bool* read
 }
 
 void FileReads::complete(const Blob& blob, bool ok) {
+    if (ok && blob.bytes > 0 && blob.transform && blob.transform_ptr)
+        blob.transform(blob.transform_ptr, blob.n_embd, blob.n_ff);
     if (!blob.state) return;
     {
         std::lock_guard<std::mutex> lock(mu_);

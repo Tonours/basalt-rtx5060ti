@@ -22,7 +22,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     bool best_empty = false;
     const int64_t nb = base_slots();
     const bool disposable_ties = s_.prefer_copy_on_cold_tie && homes_too && homes_.main > 0 && ext_live_n(layer) > 0 &&
-                                 homes_.file == 0 && peers_.empty() && !direct_vram_ssd_ &&
+                                 cover_ > 0 && peers_.empty() && !direct_vram_ssd_ &&
                                  !s_.diag_tier_frozen && s_.diag_tier_ram < 0 && s_.diag_tier_vram < 0 &&
                                  free_place(layer, need_bytes) >= 0;
     const size_t base = (size_t) layer * n_expert_;

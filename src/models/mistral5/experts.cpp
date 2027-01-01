@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/doorbell_nap.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
@@ -89,6 +90,7 @@ struct TierExperts::Impl {
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
     std::vector<int> job_miss;           // [pairs] a job's expert among the layer's distinct ones off the cards
+    std::vector<uint8_t> raw_stage;      // permuted staging for unpinned mapped-file misses when sparse_down is on
     std::vector<kernels::NativeExpertLayout> layouts;   // per-layer expert layout for peer cards
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::vector<uint8_t> peer_ran;          // [card] a launch of this visit is outstanding on it
@@ -124,13 +126,33 @@ struct TierExperts::Impl {
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
+    const uint8_t* stage_raw_miss(int layer, int e, const cpu::NativeFmt& f, int slot) {
+        if (const uint8_t* r = tier->ram_blob(layer, e)) return r;
+        const uint8_t* hb = tier->host_blob(layer, e);
+        if (!hb || !f.sparse_down) return hb;
+        const size_t stride = (f.bytes + 63u) & ~size_t(63u);
+        uint8_t* dst = raw_stage.data() + (size_t) slot * stride;
+        std::memcpy(dst, hb, f.bytes);
+        cpu::mxfp4_permute_down_colmajor(dst + f.down_off, (int) f.n_embd, (int) f.n_ff);
+        return dst;
+    }
+
     // The pool computes the visit's jobs whose experts are in RAM while the others are read, then each late one's as it lands.
     void finish_visit(int layer, const cpu::NativeFmt& f, int nj, const int32_t* missed, int nm, bool* reading) {
+        if (f.sparse_down && nm > 0) {
+            bool any_unpinned = false;
+            for (int m = 0; m < nm && !any_unpinned; ++m)
+                any_unpinned = !reading[m] && tier->ram_blob(layer, missed[m]) == nullptr;
+            if (any_unpinned) {
+                const size_t need = (size_t) nm * ((f.bytes + 63u) & ~size_t(63u));
+                if (raw_stage.size() < need) raw_stage.resize(need);
+            }
+        }
         bool landed[core::ExpertTier::kMaxK];
         std::string err;
         const bool all = compute_as_landed(
             jobs.data(), job_miss.data(), nj, reading, landed, nm,
-            [&](int miss) { return tier->host_blob(layer, missed[miss]); },
+            [&](int miss) { return stage_raw_miss(layer, missed[miss], f, miss); },
             [&](cpu::ExpertJobMulti* first, int n) {
                 tier->pool()->start_split_multi_native(f, first, n);
                 tier->pool()->finish_split_multi_native();
@@ -197,6 +219,18 @@ struct TierExperts::Impl {
         if (tier->visit_reads()) {
             finish_visit(layer, f, nj, missed, nm, reading);
         } else if (nj > 0) {
+            if (f.sparse_down && nm > 0) {
+                bool any_unpinned = false;
+                for (int m = 0; m < nm && !any_unpinned; ++m)
+                    any_unpinned = tier->ram_blob(layer, missed[m]) == nullptr;
+                if (any_unpinned) {
+                    const size_t need = (size_t) nm * ((f.bytes + 63u) & ~size_t(63u));
+                    if (raw_stage.size() < need) raw_stage.resize(need);
+                    const uint8_t* staged[core::ExpertTier::kMaxK];
+                    for (int m = 0; m < nm; ++m) staged[m] = stage_raw_miss(layer, missed[m], f, m);
+                    for (int i = 0; i < nj; ++i) jobs[(size_t) i].blob = staged[job_miss[(size_t) i]];
+                }
+            }
             // Heavy multi-row jobs first so worker straggler tails stay bounded on mixed-nt visits.
             if (rows > 1 && rows <= kRows && ps.empty() && nj > 1) {
                 for (int i = 1; i < nj; ++i) {

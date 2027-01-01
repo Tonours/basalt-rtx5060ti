@@ -531,6 +531,7 @@ private:
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                            float* rows, bool reading);
+    const uint8_t* cpu_blob_for(int layer, int e, const kernels::cpu::NativeFmt& f, const uint8_t* host, int slot);
     /// Visit reads follow their own clock. Frozen tiers retain stamp order even with VRAM counters.
     const uint16_t* ram_looks(size_t base) const {
         return visit_reads_ || frozen() || looks_.empty() ? nullptr : &looks_[base];
@@ -794,6 +795,7 @@ private:
     size_t act_stride_ = 0;                 ///< bytes per token's activation (native_act_stride)
     static constexpr int kMaxJobs = kMaxK + kMaxRows * 8 / kernels::cpu::MAXT;   ///< a window's experts, split in jobs of MAXT rows
     kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxJobs];   ///< the CPU share started and not yet joined
+    std::vector<uint8_t> cpu_raw_stage_;    ///< permuted staging for unpinned mapped-file misses when sparse_down_ is on
     bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
 
     int route_tail_skip_ = 0;

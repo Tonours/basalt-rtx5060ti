@@ -462,6 +462,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
     t.resident_budget = req.resident_budget;
+    t.several_cards = req.gpus.cards.size() > 1 || ask.cards.size() > 1;
     if (req.mmap_experts) t.diag_tier_ram = 0;
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
@@ -491,7 +492,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (p.why.empty() && p.cards.size() == 1 && !req.reproducible && !req.diag_tier_frozen && fit.file == 0 && fit.start < g.n_expert) {
         const RoutedRoom room = routed_room(g.n_expert, g.n_used, g.n_latent);
         const uint64_t spare = fit.main > 0 ? fit.one_each_ram : 0;
-        if (routed_room_opens(core::ram_tier_room(hm, t.ram_reserve, true, core::plan_reserve(t.ram_reserve) - t.ram_reserve),
+        if (routed_room_opens(core::ram_tier_room(hm, t.ram_reserve, true,
+                                                  core::plan_reserve(t.ram_reserve, p.cards.size() > 1) - t.ram_reserve),
                               p.host.total() + spare, room)) {
             p.host.pinned += room.pinned();
             p.host.pageable += room.pageable;
