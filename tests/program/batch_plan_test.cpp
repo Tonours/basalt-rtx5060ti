@@ -148,6 +148,25 @@ void prompt_windows() {
         check(b.end == 16384 && b.between, "the least chunk leaves a read beside running slots on its grid");
     }
     {
+        // Spilled single-card lone grid (alone_rows=16384, alone_min_rows=16384): 71K and 128K lone reads yield
+        // on 16K boundaries with every chunk >= 16384 and no short tail.
+        for (const int64_t total : {int64_t(71000), int64_t(128000)}) {
+            int64_t at = 0;
+            int parts = 0;
+            bool ok = true;
+            while (at < total) {
+                const PromptGridSlice s = plan_prompt_grid(at, total, true, false, 8192, 16384, kInf, false, 16384);
+                ok = ok && s.grid == 16384 && !s.between && !s.beside && s.end > at && s.end - at >= 16384;
+                at = s.end;
+                ++parts;
+            }
+            check(ok && parts >= 4, "16K lone grid slices long spilled prompts cleanly for BYIELD");
+        }
+        const PromptGridSlice short_lone = plan_prompt_grid(0, 24000, true, false, 8192, 16384, kInf, false, 16384);
+        check(short_lone.end == 24000 && short_lone.next_n == 0,
+              "16K lone grid keeps a 24K prompt whole instead of leaving a short tail");
+    }
+    {
         // Beside running slots with a least chunk: every read is covered, no chunk is short unless the read is, none grows.
         bool covered = true, least = true, bounded = true, tiled = true;
         for (int64_t from : {0, 1, 100, 6143, 6144, 6145, 8000, 8191, 8192, 12000})

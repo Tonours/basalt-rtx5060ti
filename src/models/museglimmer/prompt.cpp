@@ -369,8 +369,9 @@ void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vect
     forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false, adapter);
 }
 
-void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
-                       int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics) {
+bool PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
+                       int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics,
+                       const std::function<bool()>& stop) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const int32_t* pos = stage(tokens, rows, pos0, st);
@@ -386,7 +387,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
         check_stage(cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4,
                                    cudaMemcpyHostToDevice, st),
                     st, "picture copy");
-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps, kv_only);
+    return forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps, kv_only, stop);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -471,8 +472,9 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
     }
 }
 
-void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
-                         cudaStream_t st, bool paced, int adapter, bool taps, bool kv_only) {
+bool PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
+                         cudaStream_t st, bool paced, int adapter, bool taps, bool kv_only,
+                         const std::function<bool()>& stop) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const bool mx8 = m.pack().mx8;
@@ -583,10 +585,19 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     if (use_kv_prefetch) start_prefetch(next_global(l0));
     constexpr int kSlice = 2;
     for (int l = l0; l < l1; ++l) {
-        if (paced && l % kSlice == 0) {
-            const int i = l / kSlice;
-            if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
-            model::beside_take(model::beside_slice_cost(rows, std::min(kSlice, l1 - l), g.n_layers, pos0));
+        if (l % kSlice == 0) {
+            if (stop && stop()) {
+                if (prefetched_l >= 0 && kv_copy_) cudaStreamSynchronize(kv_copy_);
+                return false;
+            }
+            if (paced) {
+                const int i = l / kSlice;
+                if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
+                if (!model::beside_take(model::beside_slice_cost(rows, std::min(kSlice, l1 - l), g.n_layers, pos0), stop)) {
+                    if (prefetched_l >= 0 && kv_copy_) cudaStreamSynchronize(kv_copy_);
+                    return false;
+                }
+            }
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
@@ -709,6 +720,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
+    return true;
 }
 
 }  // namespace basalt::models::museglimmer

@@ -609,7 +609,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
             }
-            if (beside && r.ok()) progress_line("PP", end);
+            if (beside && r.ok() && !runtime_.halted()) progress_line("PP", end);
             if (!runtime_.halted()) {
                 runtime_.burst_held += end - at;
                 at = end;
@@ -737,7 +737,16 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     const int64_t base = pr.pos;
     req.progress = [&reached, base](int k) { reached.store(base + k); };
     req.live = nullptr;
-    req.stop = nullptr;
+    std::atomic<bool> stop_flag{pr.stop && pr.stop()};
+    if (pr.stop) {
+        req.stop = [&stop_flag, this] {
+            return stop_flag.load(std::memory_order_acquire) ||
+                   runtime_.stop_req.load(std::memory_order_acquire) ||
+                   runtime_.stdin_lost.load(std::memory_order_acquire);
+        };
+    } else {
+        req.stop = nullptr;
+    }
     req.beside = true;
     std::atomic<bool> done{false};
     basalt::model::Result res;
@@ -746,7 +755,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     auto& unpaced = basalt::model::beside_unpaced();
     const auto share = [&, step = ses.beside_step_tokens()] { return basalt::model::step_tokens(rt_.last_round_rows, step); };
     const bool paced = ses.prefill_beside_paced();
-    const bool ready0 = paced && !failed && rt_.read_window_ready();
+    const bool ready0 = paced && !failed && rt_.beside_window_ready();
     credit.store(basalt::model::beside_initial_credit(share(), ready0), std::memory_order_release);
     need.store(0, std::memory_order_release);
     unpaced.store(!ready0, std::memory_order_release);
@@ -784,6 +793,8 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     int64_t baseline_round_us = 0;
     auto last_round = Clock::now();
     while (!done.load(std::memory_order_acquire)) {
+        if (pr.stop && !stop_flag.load(std::memory_order_relaxed) && pr.stop())
+            stop_flag.store(true, std::memory_order_release);
         ses.beside_service();
         if (!paced) {
             if (!failed && rt_.beside_window_ready()) {
@@ -794,7 +805,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
             }
             continue;
         }
-        if (!failed && rt_.read_window_ready()) {
+        if (!failed && rt_.beside_window_ready()) {
             unpaced.store(false, std::memory_order_release);
             const int64_t s = share();
             const int64_t waited_us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - last_round).count();
