@@ -89,6 +89,8 @@ def _is_word(ch: str) -> bool:
 def _find_bare_header(buf: str, after: int) -> int:
     """Start index of the earliest bare header at/after `after` whose `to=...<|message|>` core is at most
     `_BARE_HEADER_MAX` characters (matching `_bare_tail`'s incremental lookback contract), or -1."""
+    if buf.isascii() or buf.find(M_MESSAGE, after) < 0:
+        return -1
     pos = after
     while h := _BARE_HEADER.search(buf, pos):
         # Count the spelled-out marker even though the detokenizer sends it as one character.
@@ -102,7 +104,12 @@ def _find_bare_header(buf: str, after: int) -> int:
 def _bare_tail(buf: str, prev_word: bool = False) -> int:
     """How many characters at the end of `buf` may still grow into a bare header of at most `_BARE_HEADER_MAX`
     core characters (held back while they stream; bounded so `self.buf` never grows past `_BARE_HEADER_MAX`)."""
-    for m in _BARE_START.finditer(buf, max(0, len(buf) - _BARE_HEADER_MAX)):
+    if not buf:
+        return 0
+    start = max(0, len(buf) - _BARE_HEADER_MAX)
+    if not buf[-1].isspace() and buf.find("t", start) < 0:
+        return 0
+    for m in _BARE_START.finditer(buf, start):
         rest = buf[m.start():]
         if m.start() == 0 and prev_word and not rest[0].isspace():
             continue
@@ -376,6 +383,8 @@ class GlimmerParser:
 
     def _end(self) -> tuple[int, int]:
         """Where the current message ends: (index, marker length), or (-1, 0) while it goes on."""
+        if self.buf.isascii():
+            return -1, 0
         ends = [(i, len(m)) for m in (M_EOM, M_EOT, M_START) if (i := self.buf.find(m)) >= 0]
         if self.state == "call":
             # A bare header follows the block's end; once that end is consumed (after_calls), the next
@@ -402,7 +411,7 @@ class GlimmerParser:
         keep = _bare_tail(self.buf, self._prev_word)
         if len(self.buf) > keep:
             chunk = self.buf[:len(self.buf) - keep]
-            out.append(Event(kind, chunk.replace(M_MESSAGE, MESSAGE)))
+            out.append(Event(kind, chunk if chunk.isascii() else chunk.replace(M_MESSAGE, MESSAGE)))
             self._prev_word = _is_word(chunk[-1])
             self.buf = self.buf[len(self.buf) - keep:]
         return False

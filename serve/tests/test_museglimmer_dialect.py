@@ -770,6 +770,21 @@ class QuotedMarkers(unittest.TestCase):
             self.assertEqual(self.text_of(events), {"reasoning": "", "content": answer}, chunk)
             self.assertEqual(merged(events)[-1], ("call", "get_weather", {"city": "a<|eom|><|start|>b"}), chunk)
 
+    def test_bare_header_and_ascii_fast_path_streaming_parity(self):
+        # Mix ASCII prose, non-ASCII prose, stray M_MESSAGE, `to=` false starts, and a real bare header.
+        reply = (
+            " to=self" + M_MESSAGE
+            + "Thinking about to=nothing and café " + M_MESSAGE + " still thinking."
+            + " to=user" + M_MESSAGE
+            + "Final answer with tabs\tand total=42 and café."
+            + M_EOT
+        )
+        whole = self.text_of(parse_written(reply, None))
+        self.assertEqual(whole["reasoning"], "Thinking about to=nothing and café <|message|> still thinking.")
+        self.assertEqual(whole["content"], "Final answer with tabs\tand total=42 and café.")
+        for chunk in (1, 2, 3, 5, 13):
+            self.assertEqual(self.text_of(parse_written(reply, chunk)), whole, chunk)
+
 
 if __name__ == "__main__":
     unittest.main()

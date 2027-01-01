@@ -12,7 +12,6 @@ Output : an ordered list of ``EncodeSegment`` -- each a chunk of text tagged wit
 
 from __future__ import annotations
 
-import copy
 import json
 import re
 from dataclasses import dataclass
@@ -176,7 +175,7 @@ class Qwen4ChatEncoder:
         if preserve_thinking is None:
             preserve_thinking = True
 
-        msgs = copy.deepcopy(messages)
+        msgs = [dict(m) for m in messages]
 
         for m in msgs:
             # `developer` role is rendered as a system turn
