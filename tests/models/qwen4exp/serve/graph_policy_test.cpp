@@ -100,6 +100,31 @@ int main() {
     }
     check(bounds_ok, "batch_graph_rows_for preserves tail mode, kDmCap bounds and bucket idempotence across all shapes");
 
+    // ---- 5. Prompt warmup lengths cover streamed and routed-only regimes without redundant oversized chunks
+    {
+        const WarmPromptLengths w_fast = warm_prompt_lengths(16384, 2048, 65536);
+        check(w_fast.n1 == 2049 && w_fast.n2 == 1025,
+              "large auto chunk with 2048 stream_all_min warms 2049 (streamed) + 1025 (routed-only)");
+        const WarmPromptLengths w_mid = warm_prompt_lengths(16384, 4096, 65536);
+        check(w_mid.n1 == 4097 && w_mid.n2 == 1025,
+              "large auto chunk with 4096 stream_all_min warms 4097 (streamed) + 1025 (routed-only)");
+        const WarmPromptLengths w_slow = warm_prompt_lengths(16384, 8192, 65536);
+        check(w_slow.n1 == 8193 && w_slow.n2 == 1025,
+              "large auto chunk with 8192 stream_all_min warms 8193 (streamed) + 1025 (routed-only)");
+        const WarmPromptLengths w_sub = warm_prompt_lengths(4096, 8192, 65536);
+        check(w_sub.n1 == 1025 && w_sub.n2 == 513,
+              "chunk below stream_all_min skips streamed pass and warms 1025 (FP4) + 513 (MMQ)");
+        const WarmPromptLengths w_tp = warm_prompt_lengths(8192, 1024, 65536);
+        check(w_tp.n1 == 1025 && w_tp.n2 == 513,
+              "1024 stream_all_min avoids duplicate n2 and warms 1025 (streamed FP4) + 513 (MMQ)");
+        const WarmPromptLengths w_small = warm_prompt_lengths(512, 2048, 65536);
+        check(w_small.n1 == 513 && w_small.n2 == 0,
+              "small explicit chunk below fp4_min runs one warmup pass without a duplicate");
+        const WarmPromptLengths w_cap = warm_prompt_lengths(16384, 2048, 1026);
+        check(w_cap.n1 == 1024 && w_cap.n2 == 0,
+              "tight max_context clamps n1 to max_context - 2 and drops duplicate n2");
+    }
+
     if (failures) std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }
