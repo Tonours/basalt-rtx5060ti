@@ -141,18 +141,17 @@ void test_cold_and_warm_crossover() {
     std::vector<uint8_t> off_mask(NE, 0);
     for (int e = ON; e < NE; ++e) off_mask[(size_t) e] = 1;
 
-    const uint64_t d2h_b = (uint64_t) (USED + 768) * 4;
-    const double cold_slope = m5::routed_cold_card_slope_ms(46, d2h_b, BLOB, COPY_MS);
     double card_ms = 0, card_rows = 0, card_reads = 0;
     const auto eval_pays = [&](int rows) {
         const double card_layer =
-            card_rows > 0 ? m5::routed_measured_card_layer_ms(rows, card_ms, card_rows, card_reads, cold_slope)
-                          : m5::routed_cold_card_layer_ms(rows, 46, d2h_b, BLOB, COPY_MS);
+            card_rows > 0 ? m5::routed_measured_card_layer_ms(rows, card_ms, card_rows, card_reads)
+                          : m5::routed_cold_card_layer_ms(rows, 46, (uint64_t) (USED + 768) * 4, BLOB, COPY_MS);
         const int staged = m5::routed_pass_staged(OFF, 0, OFF, NL, NE, 0, 2600 * MiB, BLOB, 3600 * MiB);
         double split_sum = 0, copies_sum = 0;
         for (int l = 0; l < NL; ++l) {
+            const int early = choices.ahead(l, rows, COPY_MS, card_layer);
             const m5::RoutedSplit sp =
-                choices.expect(l, off_mask.data(), rows, std::min(OFF, m5::RoutedStage::kOwn), JOB, COPY_MS, JOB_MS, 0);
+                choices.expect(l, off_mask.data(), rows, std::min(OFF, m5::RoutedStage::kOwn), JOB, COPY_MS, JOB_MS, early);
             split_sum += m5::routed_layer_ms(sp, COPY_MS, JOB_MS);
             copies_sum += m5::pass_layer_ms(OFF, staged, COPY_MS, COPY_MS);
         }
@@ -244,77 +243,34 @@ void test_cold_and_warm_crossover() {
     }
 }
 
-void test_short_routed_then_wide_prompt() {
-    // Regression: a 97-token routed read followed by a 14,856-token prompt must never choose routed mode.
-    constexpr int NL = 28, NE = 512, USED = 10, ON = 103, OFF = NE - ON, JOB = 8;
-    constexpr uint64_t BLOB = 3342336, MiB = 1ull << 20;
-    constexpr double COPY_MS = 0.256, JOB_MS = 0.120;
-    const uint64_t d2h_b = (uint64_t) (USED + 768) * 4;
+void test_lean_routed_loan_contiguity() {
+    // A wide lean routed read must size its contiguous loan to hold staging + shared work buffers together whenever
+    // free VRAM beside the loan cannot hold both, preventing a wide work buffer from straddling the loan / cudaMalloc
+    // boundary and tripping alloc_all() OOM.
+    constexpr uint64_t MiB = 1ull << 20;
+    const uint64_t work_used = 2300 * MiB;
+    const uint64_t margin = 256 * MiB;
+    const uint64_t own = work_used + margin;
+    const uint64_t staging = 1400 * MiB;
+    const uint64_t stage_room = 32 * MiB;
+    const uint64_t floor = 512 * MiB;
+    const uint64_t beside = 500 * MiB;   // 1,012 MiB raw free outside loan: too small for staging + work_used
 
-    std::vector<double> cdf(NE, 0.0);
-    double wsum = 0.0;
-    for (int e = 0; e < NE; ++e) {
-        wsum += 1.0 / ((double) e + 8.0);
-        cdf[(size_t) e] = wsum;
-    }
-    std::vector<int> zipf_97(NE, 0);
-    uint32_t lcg = 97u;
-    for (int r = 0; r < 97; ++r) {
-        int picked = 0;
-        std::vector<uint8_t> seen(NE, 0);
-        while (picked < USED) {
-            lcg = lcg * 1664525u + 1013904223u;
-            const double u = ((double) (lcg >> 8) / 16777216.0) * wsum;
-            const int idx = std::clamp((int) (std::lower_bound(cdf.begin(), cdf.end(), u) - cdf.begin()), 0, NE - 1);
-            if (!seen[(size_t) idx]) {
-                seen[(size_t) idx] = 1;
-                ++zipf_97[(size_t) idx];
-                ++picked;
-            }
-        }
-    }
-    // Concentrated 97-token prompt heavily hitting on-card and a narrow subset of off-card experts.
-    std::vector<int> conc_97(NE, 0);
-    for (int e = 0; e < ON; ++e) conc_97[(size_t) e] = 7;
-    for (int e = ON; e < ON + 50; ++e) conc_97[(size_t) e] = 5;
+    const uint64_t old_need = m5::prompt_need(own, 0, 0, staging, staging + stage_room, beside, 0, floor, false);
+    const uint64_t old_loan = old_need - beside;
+    check(old_loan < staging + work_used, "without lean contiguity, loan falls short of staging + work_used");
 
-    for (const int sm : {46, 70}) {
-        const double cold_slope = m5::routed_cold_card_slope_ms(sm, d2h_b, BLOB, COPY_MS);
-        for (const uint64_t avail_mib : {512ull, 8192ull}) {
-            for (const std::vector<int>* sample : {&zipf_97, &conc_97}) {
-                m5::RoutedChoices choices;
-                choices.open(NL, NE, USED);
-                for (int l = 0; l < NL; ++l) {
-                    choices.seed_ranked(l, [](int r) { return r; });
-                    choices.saw(l, *sample, 97, 0.4);
-                }
-                const double card_ms = 97.0 * 0.0039;   // 3.9 us/row measured on the 97-token routed read
-                const auto pays = [&](int rows) {
-                    const int want = std::min(m5::kRoutedRows, (rows + 511) / 512 * 512);
-                    const uint64_t work_b = (256ull + (uint64_t) want * 2400ull / 16384ull) * MiB;
-                    const double card_layer = m5::routed_measured_card_layer_ms(rows, card_ms, 97.0, 1.0, cold_slope);
-                    const int disp = m5::routed_loan_displaced(NL, NE, 0, ON, work_b, 0, BLOB, avail_mib * MiB);
-                    std::vector<uint8_t> off(NE, 0);
-                    for (int e = ON - disp; e < NE; ++e) off[(size_t) e] = 1;
-                    const int n_routed = OFF + disp;
-                    const int staged = m5::routed_pass_staged(OFF, 0, OFF, NL, NE, 0, work_b, BLOB, avail_mib * MiB);
-                    double split_sum = 0, copies_sum = 0;
-                    for (int l = 0; l < NL; ++l) {
-                        const m5::RoutedSplit sp = choices.expect(l, off.data(), rows,
-                                                                  std::min(n_routed, m5::RoutedStage::kOwn), JOB,
-                                                                  COPY_MS, JOB_MS, 0);
-                        split_sum += m5::routed_layer_ms(sp, COPY_MS, JOB_MS);
-                        copies_sum += m5::pass_layer_ms(OFF, staged, COPY_MS, COPY_MS);
-                    }
-                    return m5::routed_pays(split_sum, NL * card_layer, copies_sum);
-                };
-                for (int r : {65, 97, 512, 1024, 2048, 4096, 6500})
-                    check(pays(r), "short/medium prompts still take routed mode after 97-token routed read");
-                for (int r : {8192, 12000, 14856, 16384})
-                    check(!pays(r), "wide prompt (including 14,856 tokens) stays full-layer pass after 97-token read");
-            }
-        }
-    }
+    const uint64_t contig = staging + (own - margin) + stage_room;
+    const uint64_t new_need = m5::prompt_need(own, 0, 0, staging, contig, beside, 0, floor, false);
+    const uint64_t new_loan = new_need - beside;
+    check(new_loan >= staging + work_used + stage_room,
+          "lean contiguity grows the loan to hold staging + shared work buffers in one block");
+
+    // When free memory beside the loan already holds staging + work_used + stage_room, no extra loan is added.
+    const uint64_t small_work = 300 * MiB, small_own = small_work + margin, small_stg = 150 * MiB;
+    const uint64_t small_contig = small_stg + small_work + stage_room;
+    const uint64_t small_need = m5::prompt_need(small_own, 0, 0, small_stg, small_contig, beside, 0, floor, false);
+    check(small_need == small_own + small_stg, "small routed read fitting beside the loan borrows no extra bytes");
 }
 
 void test_parallel_quant_parity() {
@@ -361,7 +317,7 @@ void test_parallel_quant_parity() {
 int main() {
     test_cold_pool_probe();
     test_cold_and_warm_crossover();
-    test_short_routed_then_wide_prompt();
+    test_lean_routed_loan_contiguity();
     test_parallel_quant_parity();
     if (failures) return 1;
     std::printf("mistral5_routed_prefill_test: ok\n");

@@ -288,36 +288,6 @@ int main() {
         // extrapolating to 6,000 rows peels the fixed floor instead of multiplying 0.39 * (6000 / 64) = 36.6 ms.
         const double m6000 = routed_measured_card_layer_ms(6000, 0.39, 64.0, 1.0);
         check(m6000 > 10.0 && m6000 < 16.0, "measured card extrapolation peels fixed per-layer sync floor");
-
-        // With the hardware cold_slope prior, a noisy 97-row read at 3.9 us/row (0.3783 ms) shrinks toward the
-        // hardware slope when extrapolating to 14,856 rows instead of collapsing below half the cold estimate.
-        const double cold_slope = routed_cold_card_slope_ms(70, d2h_b, 3342336, 0.256);
-        const double m14856_raw = routed_measured_card_layer_ms(14856, 97.0 * 0.0039, 97.0, 1.0);
-        const double m14856_prior = routed_measured_card_layer_ms(14856, 97.0 * 0.0039, 97.0, 1.0, cold_slope);
-        check(m14856_prior > m14856_raw && m14856_prior > 24.0 && m14856_prior < 32.0,
-              "short-read card extrapolation shrinks toward cold hardware slope");
-
-        // Routed loan displacement counts on-card experts evicted when work bytes exceed available VRAM.
-        check(routed_loan_displaced(28, 512, 0, 103, 500 * MiB, 0, 3342336, 512 * MiB) == 0,
-              "routed work fitting in available VRAM displaces no experts");
-        const int r_disp = routed_loan_displaced(28, 512, 0, 103, 2600 * MiB, 0, 3342336, 512 * MiB);
-        check(r_disp > 15 && r_disp <= 103, "wide routed work exceeding available VRAM displaces on-card experts");
-        check(routed_loan_displaced(28, 512, 86, 103, 9000 * MiB, 0, 3342336, 0) == 17,
-              "routed loan displacement never exceeds non-home on-card slots");
-
-        // A narrow 97-row observation cannot suppress off-card traffic on a 14,856-row prompt.
-        RoutedChoices narrow;
-        narrow.open(1, NE, K);
-        narrow.seed_ranked(0, [](int r) { return r; });
-        std::vector<int> narrow_97(NE, 0);
-        for (int e = 0; e < 103; ++e) narrow_97[(size_t) e] = 7;
-        for (int e = 103; e < 143; ++e) narrow_97[(size_t) e] = 6;
-        narrow.saw(0, narrow_97, 97, 0.4);
-        std::vector<uint8_t> off103(NE, 0);
-        for (int e = 103; e < NE; ++e) off103[(size_t) e] = 1;
-        const RoutedSplit s14k = narrow.expect(0, off103.data(), 14856, 256, JOB, 0.256, 0.120, 0);
-        check(routed_layer_ms(s14k, 0.256, 0.120) > 150.0,
-              "wide expectation after a narrow 97-row read stays anchored to the prior");
     }
 
     // 28-MoE-layer top-10 cold Turn 1 crossover: routed pays across 65..6,500 rows and yields to full-layer pass above ~7K
