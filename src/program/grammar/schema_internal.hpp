@@ -153,4 +153,8 @@ std::string schema_document_to_gbnf(const SchemaDocument& doc);
 /// Free-text rule for raw parameters. Strict mode requires later parameters; reserve_object gives leading '{' to JSON.
 std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict = false, bool reserve_object = false);
 
+/// Monotonic generation counters bumped by set_tool_form() / set_reply_form() to invalidate cached request grammars.
+uint64_t tool_form_epoch() noexcept;
+uint64_t reply_form_epoch() noexcept;
+
 }  // namespace basalt::program::grammar

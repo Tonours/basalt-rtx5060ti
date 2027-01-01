@@ -253,6 +253,9 @@ class ServiceCore:
     @tok.setter
     def tok(self, value) -> None:
         self._tok, self._literals, self._stop_ids, self._marks = value, None, None, None
+        cache = getattr(self, "_prompt_prefix_cache", None)
+        if cache is not None:
+            cache.clear()
 
     @property
     def marks(self) -> dict:
@@ -401,6 +404,8 @@ class ServiceCore:
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
+        self._prompt_cache_lock = threading.Lock()
+        self._prompt_prefix_cache = None
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -518,9 +523,61 @@ class ServiceCore:
         the bare close."""
         return max_new - self.answer_reserve(max_new) - self.wrap_up_cost() >= 1
 
-    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
+    def _thinking_off(self, req, thinking: bool = True) -> bool:
+        """Whether thinking (or any level above minimal/none) is disabled for this request."""
+        if not thinking:
+            return True
+        req = req if isinstance(req, dict) else {}
+        req_thinking = req.get("thinking")
+        if req_thinking is False:
+            return True
+        if isinstance(req_thinking, dict):
+            if req_thinking.get("type") == "disabled":
+                return True
+        elif (getattr(self.request_ctx, "path", None) == "/v1/messages" and not self.anthropic_think_unasked
+              and not (req.get("reasoning_budget_tokens") or req.get("thinking_budget_tokens")
+                       or (isinstance(req.get("output_config"), dict) and req["output_config"].get("effort")))):
+            return True
+        reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+        if reasoning.get("enabled") is False or req.get("enable_thinking") is False:
+            return True
+        template_kw = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
+        if "thinking" in template_kw:
+            if not template_kw["thinking"]:
+                return True
+        elif "enable_thinking" in template_kw and not template_kw["enable_thinking"]:
+            return True
+        effort = None
+        if template_kw.get("reasoning_effort") not in (None, ""):
+            effort = template_kw.get("reasoning_effort")
+        elif req.get("reasoning_effort") not in (None, ""):
+            effort = req.get("reasoning_effort")
+        elif reasoning.get("effort") not in (None, ""):
+            effort = reasoning.get("effort")
+        elif isinstance(req.get("output_config"), dict) and req["output_config"].get("effort") not in (None, ""):
+            effort = req["output_config"].get("effort")
+        elif (self.reasoning_effort not in (None, "")
+              and "enable_thinking" not in req
+              and "enable_thinking" not in template_kw
+              and "thinking" not in template_kw
+              and req_thinking is None
+              and reasoning.get("enabled") is None
+              and req.get("reasoning_budget") is None
+              and req.get("reasoning_budget_tokens") is None
+              and req.get("thinking_budget_tokens") is None):
+            effort = self.reasoning_effort
+        if effort is False:
+            return True
+        if isinstance(effort, str) and effort.strip().lower() in (
+                "none", "off", "disabled", "false", "no_think", "minimal"):
+            return True
+        return False
+
+    def answer_budget(self, req, max_new: int, budget: int | None, *, thinking: bool = True) -> int | None:
         """Limit thinking to leave answer space; an explicit non-positive request budget opts out. The wrap-up written
         at the limit is the thinking's: it comes out of the thinking's share, so the answer keeps its whole reserve."""
+        if self.answer_room == "auto" and self._thinking_off(req, thinking):
+            return None
         reserve = self.answer_reserve(max_new)
         if not reserve:
             return budget

@@ -117,28 +117,38 @@ class BudgetWrap(unittest.TestCase):
                 return said[:-len(kept)]
         return said[:-1] if said.endswith("\n") else said
 
-    def test_the_first_pass_stops_on_the_budget_token(self):
+    def test_the_first_pass_stops_on_the_budget_window_and_hard_engine_caps_on_the_token(self):
         self.start(WindowEngine)
         budget = 150 - self.svc.wrap_up_cost()                  # answer room auto: half the cap less the wrap-up
         self.assertNotEqual(budget % WindowEngine.WINDOW, 0)    # not a window multiple
+        kept = ((budget + WindowEngine.WINDOW - 1) // WindowEngine.WINDOW) * WindowEngine.WINDOW
         code, b = self.chat(max_tokens=300)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
-        self.assertEqual(self.thinking(msg), WindowEngine.THOUGHT[:budget])
+        self.assertEqual(self.thinking(msg), WindowEngine.THOUGHT[:kept])
         self.assertEqual(msg["content"], WindowEngine.ANSWER)
-        self.assertEqual(len(self.engine.passes[0][1]) - len(self.engine.passes[0][0]), budget, "the pass was capped")
+        self.assertEqual(len(self.engine.passes[0][1]) - len(self.engine.passes[0][0]), kept)
         self.assertTrue(self.engine.continuations)
         self.assertTrue(all("clip=1" not in keys for keys in self.engine.continuations))
         self.assert_extends()
+
+        self.start(HardEngine)
+        code_h, b_h = self.chat(max_tokens=300)
+        self.assertEqual(code_h, 200, b_h)
+        msg_h = b_h["choices"][0]["message"]
+        self.assertEqual(self.thinking(msg_h), WindowEngine.THOUGHT[:budget])
+        self.assertEqual(msg_h["content"], WindowEngine.ANSWER)
+        self.assertEqual(len(self.engine.passes[0][1]) - len(self.engine.passes[0][0]), budget, "the pass was capped")
 
     def test_bare_close_does_not_inject_a_sentence_or_reserve_its_tokens(self):
         self.start(WindowEngine)
         self.svc.reasoning_wrap_up_mode = "bare"
         self.assertEqual(self.svc.wrap_up_cost(), 0)
+        kept = ((150 + WindowEngine.WINDOW - 1) // WindowEngine.WINDOW) * WindowEngine.WINDOW
         code, reply = self.chat(max_tokens=300)
         self.assertEqual(code, 200, reply)
         message = reply["choices"][0]["message"]
-        self.assertEqual(self.thinking(message), WindowEngine.THOUGHT[:150])
+        self.assertEqual(self.thinking(message), WindowEngine.THOUGHT[:kept])
         self.assertEqual(message["content"], WindowEngine.ANSWER)
         next_prompt = self.svc.tok.decode(self.engine.passes[-1][0])
         self.assertIn("</think>", next_prompt)

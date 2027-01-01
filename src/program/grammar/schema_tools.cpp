@@ -3,6 +3,7 @@
 #include "basalt/program/grammar/reply_form.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <set>
 
@@ -41,21 +42,35 @@ void mark_any_order(SchemaDocument& doc) {
 }
 
 ToolForm g_tool_form;
+std::atomic<uint64_t> g_tool_form_epoch{1};
 
 }  // namespace
 
-void set_tool_form(const ToolForm& form) { g_tool_form = form; }
+void set_tool_form(const ToolForm& form) {
+    g_tool_form = form;
+    g_tool_form_epoch.fetch_add(1, std::memory_order_release);
+}
 const ToolForm& tool_form() { return g_tool_form; }
+uint64_t tool_form_epoch() noexcept { return g_tool_form_epoch.load(std::memory_order_acquire); }
 
 std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptions& opt, std::string& err) {
+    if (tool_form().call_open.empty()) {
+        err = "tools: this model has no tool-call grammar";
+        return "";
+    }
+    JsonValue tools;
+    if (!JsonReader::parse(tools_json, tools, err)) return "";
+    return tool_call_gbnf(tools, opt, err, nullptr);
+}
+
+std::string tool_call_gbnf(const JsonValue& tools, const ToolGrammarOptions& opt, std::string& err,
+                           const JsonValue* answer_schema) {
     using namespace tool_params;
     const ToolForm& form = tool_form();
     if (form.call_open.empty()) {
         err = "tools: this model has no tool-call grammar";
         return "";
     }
-    JsonValue tools;
-    if (!JsonReader::parse(tools_json, tools, err)) return "";
     if (!tools.is(Type::Array) || tools.items.empty()) {
         err = "tools: expected a non-empty array";
         return "";
@@ -410,12 +425,16 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         }
         root = "(" + join(firsts, " | ") + ")" + (multi_msg ? " (" + join(laters, " | ") + ")*" : "");
     }
-    if (!opt.answer_schema.empty()) {
+    if (answer_schema != nullptr || !opt.answer_schema.empty()) {
         c.set_excluded_string_tag("");   // answer JSON is not wrapped in a tool parameter closing tag
-        JsonValue answer;
-        if (!JsonReader::parse(opt.answer_schema, answer, err)) return "";
+        JsonValue parsed_answer;
+        const JsonValue* active_answer = answer_schema;
+        if (!active_answer) {
+            if (!JsonReader::parse(opt.answer_schema, parsed_answer, err)) return "";
+            active_answer = &parsed_answer;
+        }
         try {
-            SchemaDocument d = build_schema_document(answer);
+            SchemaDocument d = build_schema_document(*active_answer);
             const std::string& header = reply_form().answer_header;
             root = "(" + root + ") | " + (header.empty() ? "" : literal(header) + " ") + c.add_schema("answer", *d.root);
         } catch (const std::exception& e) {

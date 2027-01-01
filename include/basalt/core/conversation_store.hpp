@@ -70,6 +70,7 @@ public:
         size_t index = 0;
         int64_t tokens = 0;
         uint64_t entry_id = 0;
+        bool live = false;
     };
     struct Stats {
         size_t files = 0, written = 0, restored = 0, evicted = 0, dropped = 0;
@@ -124,7 +125,8 @@ public:
     void touch(const Match& m);
 
     /// The image of `m` cut at m.tokens: `out.live` is the state there, `out.kv` the K/V up to it, `out.checkpoints`
-    /// the chain's root (its shortest checkpoint) and that state once more when it is a checkpoint.  A file that fails
+    /// the chain's root (its shortest checkpoint), any pre-thinking turn anchor before the cut, and that state once
+    /// more when it is a checkpoint.  A file that fails
     /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it),
     /// and so does one whose read stopped for want of a read buffer.  False when the entry matched has left the index
     /// since (an eviction or a rewrite of the same snapshot); one that only moved in it is read where it is.

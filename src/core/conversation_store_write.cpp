@@ -18,19 +18,17 @@
 #include <new>
 #include <optional>
 
-
 namespace basalt::core {
-
-// ------------------------------------------------------------------------------------------------ writing
 
 namespace {
 
 using Checks = std::vector<const ConversationCheckpoint*>;
 
-// The same live prefix can be saved with different checkpoint boundaries or kinds.
+// The same live prefix can be saved with different checkpoint boundaries, kinds, or anchor marks.
 std::string snapshot_name(uint64_t identity, uint64_t key, const Checks& checks) {
     for (const auto* c : checks) {
-        const uint64_t boundary[] = {c->ids.size(), (uint64_t) c->source};
+        const uint64_t kind = (uint64_t) c->source | (c->anchor ? (uint64_t(kCheckAnchor) << 8) : 0);
+        const uint64_t boundary[] = {c->ids.size(), kind};
         key = conversation_store_hash(boundary, sizeof boundary, key);
     }
     return conversation_name(identity, key);
@@ -52,9 +50,7 @@ bool storable(const std::vector<int32_t>& ids, const std::vector<ConversationIma
     return true;
 }
 
-// The live end a reply past the last checkpoint: stored as of that checkpoint (the next turn goes on from there; a
-// reply sent back as it was is read again), whose state file then stands in for the live state.  The tokens it is
-// stored with, or 0 when the live end is stored.
+// Live tail within kLiveSlack past the deepest checkpoint is stored at that checkpoint's state file; 0 keeps live.
 size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
     size_t deepest = 0;
     for (const ConversationCheckpoint* c : checks) deepest = std::max(deepest, c->ids.size());
@@ -87,6 +83,7 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const Conv
     for (const ConversationCheckpoint* k : c.checkpoints) {
         e->checks.push_back((int64_t) k->ids.size());
         e->sources.push_back((uint8_t) k->source);
+        e->anchors.push_back(k->anchor ? 1 : 0);
     }
     return e;
 }
@@ -98,8 +95,7 @@ void ConversationStore::stamp_entry_locked(Entry& e) {
     e.id = ++next_id_;
 }
 
-// Under value eviction, a growing conversation inherits reuse hits from any stored shorter (or equal) prefix so its
-// newest turn does not start at 0 hits and lose to its own older snapshot.
+// Under value eviction, inherit hits from stored prefixes so the newest turn does not start at 0 hits.
 void ConversationStore::inherit_prefix_hits_locked(Entry& fresh) const noexcept {
     if (!value_eviction_) return;
     for (const auto& old_ptr : entries_) {
@@ -211,35 +207,29 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
 }
 
 uint64_t ConversationStore::write_bytes(size_t tokens) {
-    // the write buffer, the files' tables (a hash per MiB, a section per part), the tokens as stored and as indexed
     return kStage + (2ull << 20) + (uint64_t) tokens * 8;
 }
 
 bool ConversationStore::may_take(uint64_t bytes) const {
-    // a write from the source holds no image in the writer's queue, so the queue's cap does not apply to it
     return bytes <= budget_ && fits(bytes, std::numeric_limits<uint64_t>::max());
 }
 
 namespace {
-thread_local const ConversationStore* t_writing = nullptr;   // the store whose write() runs on this thread
+thread_local const ConversationStore* t_writing = nullptr;
 }
 
-bool ConversationStore::writing_here() const {
-    return t_writing == this;
-}
+bool ConversationStore::writing_here() const { return t_writing == this; }
 
 bool ConversationStore::write(const ConversationSource& src, std::string& error,
                               const std::function<void()>& progress) try {
     if (!open_ || !src.ids || !src.imgs) { error = "conversation store: nothing to write"; return false; }
-    // from its own progress it would wait for write_mu_, which it holds or will take next
     if (writing_here()) { error = "conversation store: a write is in progress on this thread"; return false; }
     struct Here {
         const ConversationStore* was;
         ~Here() { t_writing = was; }
     } here{t_writing};
     t_writing = this;
-    // what put() stores of an image: its checkpoints, and the live end as of the last one when it is a reply
-    // past it
+    // Match put(): store checkpoints, and trim a short live reply tail back to the deepest checkpoint.
     ConversationSource img = src;
     if (!storable(*src.ids, *src.imgs, img.checkpoints)) {
         error = "conversation store: its checkpoints are not prefixes of it";
@@ -297,8 +287,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         revision = revision_;
         active_write_ = &job;
     }
-    // The conversation file stays beside its name until it has been checked: the index and the files it names are
-    // as they were while this can still fail.  What a write that is not published holds goes whichever way it ends.
+    // Stage the conversation file until checked; release held part refs if publication does not complete.
     std::string staged;
     struct End {
         ConversationStore& st;
@@ -306,23 +295,17 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         const std::string& staged;
         bool published = false;
         ~End() {
-            // a failed allocation here leaves the files to a later pass
             try {
                 if (!published && !staged.empty()) basalt::platform::remove_file(staged);
-            } catch (const std::bad_alloc&) {
-            }
-            DirLock dl(st);   // before mu_: the clean-up below runs under the directory's lock
+            } catch (const std::bad_alloc&) {}
+            DirLock dl(st);
             std::lock_guard<std::mutex> lk(st.mu_);
             st.active_write_ = nullptr;
-            if (!published) {
-                st.release_locked(job.held);
-                ++st.stats_.dropped;
-            }
+            if (!published) { st.release_locked(job.held); ++st.stats_.dropped; }
             try {
                 if (st.queue_.empty()) st.gc_locked(0);
                 st.unlink_unread_locked();
-            } catch (const std::bad_alloc&) {
-            }
+            } catch (const std::bad_alloc&) {}
             basalt::platform::unlock_file(st.writer_lock_);
             st.cv_.notify_all();
         }
@@ -351,8 +334,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     }
     if (ok) {
         entries_.reserve(entries_.size() + 1);
-        // what the budget keeps once it has evicted every other conversation: this one's files against the whole
-        // budget — the queued images count against it too, and files larger than it are not put in place
+        // Verify this snapshot's own unique files fit within the total budget before publishing.
         std::vector<std::string> held = job.held;
         std::sort(held.begin(), held.end());
         held.erase(std::unique(held.begin(), held.end()), held.end());
@@ -489,9 +471,7 @@ void ConversationStore::writer() {
     }
 }
 
-// Writes `job` from `src`; false with the reason when the volume is short of room or the write failed.
-// `background` (the writer thread) queues behind a slow legitimate writer instead of abandoning the job;
-// a write() on a request thread keeps the single bound.
+// Writes `job` from `src`; background writers wait on contention while request threads keep the single timeout.
 bool ConversationStore::write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole,
                                   std::string& why, std::string* staged, bool background,
                                   const std::function<void()>& progress) {
@@ -541,15 +521,9 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     const int64_t tail_from = nb * kBlockCells;
     Aligned stage(kStage);
     if (!stage.p) { error = "no write buffer"; return false; }
-    // One process writes at a time: from here until the index has the conversation (the caller then lets go), no other
-    // removes a file this one finds there.  Both locks are taken before mu_: a holder that does not let go costs
-    // this write, never a mutex held through the wait.  The writer thread parks behind a slow legitimate writer
-    // (re-checking the job is still wanted) instead of abandoning it at the bound; a request thread keeps it.
+    // Serialize directory writers before mu_; background jobs retry only on transient lock contention.
     basalt::platform::FileLock taken;
     if (!basalt::platform::lock_file_within(dir_ + "/" + kWriterName, kWriterLockWaitMs, taken, progress)) {
-        // Only real contention is worth waiting out again: a permanent error (the lock path is a directory, say)
-        // fails identically on every retry, so the writer fails the job at once and keeps the stored snapshot
-        // instead of spinning a core or parking behind it.
         while (background && basalt::platform::lock_failed_on_contention()) {
             std::unique_lock<std::mutex> lk(mu_);
             const bool wanted = !stop_ && std::any_of(entries_.begin(), entries_.end(),
@@ -597,10 +571,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         writer_lock_ = std::move(taken);
         refresh_locked();
     }
-    // Part files (K/V blocks and checkpoint states): named by prefix and content hashes, written in parallel
-    // (when reading from immutable host memory in background mode) with batched durability syncing before rename.
-    // Every referenced part is synced and renamed into place before the root conversation file is written,
-    // preserving atomic crash consistency.
+    // Shared K/V block and checkpoint state files: content-addressed, synced and placed before the root file.
     struct PartSpec {
         char kind = 0;
         size_t result_idx = 0;
@@ -729,25 +700,18 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         {
             struct Pool {
                 std::vector<std::thread> threads;
-                ~Pool() {
-                    for (std::thread& t : threads)
-                        if (t.joinable()) t.join();
-                }
+                ~Pool() { for (std::thread& t : threads) if (t.joinable()) t.join(); }
             } pool;
             try {
                 pool.threads.reserve(active_threads - 1);
                 for (size_t t = 1; t < active_threads; ++t)
                     pool.threads.emplace_back(hash_work, std::ref(*extra_stages[t - 1]));
             } catch (const std::system_error&) {
-            } catch (const std::bad_alloc&) {
-            }
+            } catch (const std::bad_alloc&) {}
             hash_work(stage);
         }
         if (oom.load(std::memory_order_relaxed)) throw std::bad_alloc();
-        if (failed.load(std::memory_order_relaxed)) {
-            error = "cannot read the state to write";
-            return false;
-        }
+        if (failed.load(std::memory_order_relaxed)) { error = "cannot read the state to write"; return false; }
     } else {
         for (PartSpec& sp : specs) {
             number_blocks(sp.srcs);
@@ -824,25 +788,18 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
             {
                 struct Pool {
                     std::vector<std::thread> threads;
-                    ~Pool() {
-                        for (std::thread& t : threads)
-                            if (t.joinable()) t.join();
-                    }
+                    ~Pool() { for (std::thread& t : threads) if (t.joinable()) t.join(); }
                 } pool;
                 try {
                     pool.threads.reserve(active_threads - 1);
                     for (size_t t = 1; t < active_threads; ++t)
                         pool.threads.emplace_back(work, std::ref(*extra_stages[t - 1]));
                 } catch (const std::system_error&) {
-                } catch (const std::bad_alloc&) {
-                }
+                } catch (const std::bad_alloc&) {}
                 work(stage);
             }
             if (oom.load(std::memory_order_relaxed)) throw std::bad_alloc();
-            if (failed.load(std::memory_order_relaxed)) {
-                error = std::move(first_err);
-                return false;
-            }
+            if (failed.load(std::memory_order_relaxed)) { error = std::move(first_err); return false; }
         } else {
             for (size_t i = 0; i < count; ++i) {
                 PartSpec* sp = to_write[off + i];
@@ -879,23 +836,16 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
             {
                 struct Pool {
                     std::vector<std::thread> threads;
-                    ~Pool() {
-                        for (std::thread& t : threads)
-                            if (t.joinable()) t.join();
-                    }
+                    ~Pool() { for (std::thread& t : threads) if (t.joinable()) t.join(); }
                 } pool;
                 try {
                     pool.threads.reserve(n_threads - 1);
                     for (size_t t = 1; t < n_threads; ++t) pool.threads.emplace_back(sync_work);
                 } catch (const std::system_error&) {
-                } catch (const std::bad_alloc&) {
-                }
+                } catch (const std::bad_alloc&) {}
                 sync_work();
             }
-            if (failed.load(std::memory_order_relaxed)) {
-                error = std::move(first_err);
-                return false;
-            }
+            if (failed.load(std::memory_order_relaxed)) { error = std::move(first_err); return false; }
         } else {
             for (size_t i = 0; i < count; ++i) {
                 PartSpec* sp = to_write[off + i];
@@ -946,6 +896,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         s.meta[1] = (int64_t) img.checkpoints[j]->imgs.size();
         s.meta[2] = (int64_t) job.check_keys[j];
         s.meta[3] = (int64_t) img.checkpoints[j]->source;
+        s.meta[4] = img.checkpoints[j]->anchor ? kCheckAnchor : 0;
     }
     for (size_t i = 0; i < img.kv.size(); ++i) {
         const ConversationKvSource& kv = img.kv[i];

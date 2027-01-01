@@ -79,10 +79,13 @@ class EngineProgress:
         else:
             self.__dict__["_net_read"] = value
 
+    def _read_target(self):
+        return getattr(self._tl, "read_box", None) or self._tl
+
     # The prompt read of the request in progress on this thread (`progress` is shared only while reading):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
     def prompt_progress(self) -> dict:
-        state = dict(getattr(self._tl, "state", None) or {})
+        state = dict(getattr(self._read_target(), "state", None) or {})
         prior = state.pop("yielded", None)
         if prior is not None:
             # RESUME and PP/PL describe this run. A checkpoint can put it behind what the stream already saw.
@@ -95,12 +98,12 @@ class EngineProgress:
     @property
     def owns_progress(self) -> bool:
         """Only the current reader can show the shared figures on its slot's console line."""
-        return getattr(self._tl, "reading", False)
+        return getattr(self._read_target(), "reading", False)
 
     def _note_read(self, f: list[str]) -> None:
         """A `PP`/`PL <position> <total> <ms> <tok/s>` line: this thread's read, as well as `progress`."""
         self.progress = (int(f[1]), int(f[2]))
-        tl = self._tl
+        tl = self._read_target()
         tl.reading = True
         state = dict(getattr(tl, "state", None) or {})
         state.update(read=int(f[1]), total=int(f[2]))
@@ -126,12 +129,12 @@ class EngineProgress:
                     update["cap"] = eff_cap
             except ValueError:
                 pass
-        tl = self._tl
+        tl = self._read_target()
         tl.state = {**(getattr(tl, "state", None) or {}), **update}
 
     def _set_resume_effective(self, eff_prompt: int | None, eff_cap: int | None) -> None:
         """Update this thread's live prompt/cap in logical pass coordinates after a batch sub-run commits."""
-        tl = self._tl
+        tl = self._read_target()
         state = dict(getattr(tl, "state", None) or {})
         if eff_prompt is not None:
             state["prompt"] = eff_prompt
@@ -140,18 +143,19 @@ class EngineProgress:
         tl.state = state
 
     def _reset_read(self) -> None:
-        self._tl.state = None
-        self._tl.reading = False
+        tl = self._read_target()
+        tl.state = None
+        tl.reading = False
 
     def _start_read(self, yielded: tuple[int, int, float] | None = None) -> None:
         """Reset shared progress only once this request owns the prompt read."""
         self._end_read()
         self._reset_read()
         if yielded is not None:
-            self._tl.state = {"yielded": yielded}
+            self._read_target().state = {"yielded": yielded}
 
     def _end_read(self) -> None:
         """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
-        self._tl.reading = False
+        self._read_target().reading = False
         self.progress = None
         self.prefill_tok_s_mean = None

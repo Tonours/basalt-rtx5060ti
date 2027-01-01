@@ -735,15 +735,19 @@ int Session::prefill_window_rows() const {
 
 int Session::prefill_alone_rows() const {
     if (prefill_window_rows() <= 0 || !e_.stages.empty() || e_.turns || e_.peer.valid() || !e_.xpeers.empty() ||
-        !e_.ver.zero_doorbell())
+        e_.tp.active)
         return 0;
-    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
-    // A forced zero-doorbell verifier or a transient loan is not a guarantee that every expert is resident.
-    if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
-    // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
     const int64_t chunk = e_.read_cap();
-    if (chunk <= 0 || e_.own_chunk_shortfall(chunk, chunk) != std::optional<uint64_t>(0)) return 0;
-    return kAloneRows;
+    if (chunk <= 0) return 0;
+    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
+    // Full-residency single-card starts keep the wider 64K part while their workspace fits in memory of its own.
+    // Spilled single-card starts still yield on 16K boundaries (BYIELD): consecutive parts reuse the open expert
+    // loan without refilling, and end_prompt() returns the loan cleanly if the admission gives way.
+    if (e_.ver.zero_doorbell() && experts > 0 && (int64_t) e_.host_res.size() == experts &&
+        experts_home(e_.host_res, 0, experts) &&
+        e_.own_chunk_shortfall(chunk, chunk) == std::optional<uint64_t>(0))
+        return kAloneRows;
+    return kAloneMinRows;
 }
 
 // --prompt-cache-every, where the cache holds every expert: a shorter part costs little there. Else each chunk streams the experts

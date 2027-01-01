@@ -34,27 +34,36 @@ class EngineSlots:
             raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
 
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
-                                born: int | None = None, received: int | None = None, owner=None, on_incomplete=None):
+                                born: int | None = None, received: int | None = None, owner=None, on_incomplete=None,
+                                slot_q=None):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background). When supplied, received includes the entire BT window where the consumer stopped.
         If no BDONE came, on_incomplete settles the known counts on the caller's thread and can return a
         callback for the background drain."""
         with self.slot_cv:
+            if slot_q is not None and getattr(slot_q, "done", False):
+                # C++ already emitted BDONE for this request and read_output freed slot_busy[slot].
+                # Never send BSTOP (which could cancel a newer request now running on `slot`).
+                return getattr(slot_q, "bdone_fields", None)
             gone = ((owner is not None and self._run is not owner) or getattr(self, "starting", False)
-                    or (born is not None and self.gen != born) or slot >= len(self.slot_q))
+                    or (born is not None and self.gen != born) or slot >= len(self.slot_q)
+                    or (slot_q is not None and self.slot_q[slot] is not slot_q))
             if not gone:
                 slots = self.slot_q
+                q = slot_q if slot_q is not None else slots[slot]
                 target = (self.proc, self._wlock())
+                # Send BSTOP while holding slot_cv so it is flushed to proc.stdin strictly before
+                # any concurrent BDONE can free slot_busy[slot] and admit a new request on `slot`.
+                try:
+                    self._send(f"BSTOP {slot}", target=target)
+                except EngineDied:
+                    pass
         if gone:
             if on_incomplete is not None:
                 on_incomplete(received, False)
             return None
-        try:
-            self._send(f"BSTOP {slot}", target=target)
-        except EngineDied:
-            pass
-        proc, q = target[0], slots[slot]
+        proc = target[0]
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
 
@@ -100,6 +109,12 @@ class EngineSlots:
                 if self.slot_q is not slots or getattr(self, "starting", False):
                     return None
                 cancelled = bool(cancel is not None and cancel.is_set())
+                if getattr(q, "done", False):
+                    # read_output's on_bdone already updated slot_drafts/slot_held and released slot_busy[slot];
+                    # another request may already own `slot`, so never overwrite slot state here.
+                    if fields is not None and received is not None:
+                        self._check_bdone(slot, fields, received, cancelled, stop_sent=True)
+                    return fields
                 try:
                     if fields is not None:
                         self._note_bdone(slot, fields)

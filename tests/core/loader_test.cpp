@@ -770,22 +770,155 @@ void retained_descriptor(const TestFile& f) {
     check(hold.expired(), "destroying the loader releases the cached descriptor");
 }
 
+void host_mirror_planning() {
+    auto verify_partition = [](const LoadPlan& plan, const MirrorPlan& mp, size_t hi, const char* label) {
+        const auto& items = plan.items();
+        const LoadItem& h = items[hi];
+        std::vector<std::pair<uint64_t, uint64_t>> parts;
+        uint64_t mirrored = 0;
+        for (size_t di = 0; di < items.size(); ++di) {
+            for (const MirrorSpan& sp : mp.device_mirrors[di]) {
+                if (sp.host_item != hi) continue;
+                const LoadItem& d = items[di];
+                check(sp.len > 0 && sp.dev_off + sp.len <= d.bytes && sp.host_off + sp.len <= h.bytes, label);
+                check(sp.dst == h.host + sp.host_off && d.file == h.file && d.off + sp.dev_off == h.off + sp.host_off, label);
+                mirrored += sp.len;
+                parts.emplace_back(sp.host_off, sp.host_off + sp.len);
+            }
+        }
+        check(mirrored == mp.mirrored_bytes[hi], label);
+        if (mirrored == 0) {
+            check(mp.host_gaps[hi].empty(), label);
+            return;
+        }
+        for (const HostReadRange& g : mp.host_gaps[hi]) {
+            check(g.len > 0 && g.off + g.len <= h.bytes, label);
+            parts.emplace_back(g.off, g.off + g.len);
+        }
+        std::sort(parts.begin(), parts.end());
+        uint64_t cur = 0;
+        for (const auto& [lo, hi_end] : parts) {
+            check(lo == cur, label);
+            cur = hi_end;
+        }
+        check(cur == h.bytes, label);
+    };
+
+    alignas(16) static uint8_t fake_dev[32][64];
+    std::vector<uint8_t> hbuf(64 * 1024);
+
+    // Prefix, middle, and suffix single-device overlaps against a coalesced host item.
+    struct Case { uint64_t dev_off, dev_len; size_t gaps; const char* name; };
+    for (const Case& c : {Case{0, 1000, 1, "mirror prefix overlap"},
+                          Case{1000, 1000, 2, "mirror middle overlap"},
+                          Case{2000, 1000, 1, "mirror suffix overlap"}}) {
+        LoadPlan plan;
+        const int f = plan.file("m.bin");
+        LoadItem d; d.file = f; d.off = c.dev_off; d.bytes = c.dev_len; d.dev = fake_dev[0];
+        plan.add(d);
+        for (uint64_t i = 0; i < 3; ++i) {
+            LoadItem h; h.file = f; h.off = i * 1000; h.bytes = 1000; h.host = hbuf.data() + i * 1000;
+            plan.add(h);
+        }
+        check(plan.items().size() == 2 && plan.items()[1].bytes == 3000, c.name);
+        const MirrorPlan mp = plan_host_mirrors(plan.items());
+        check(mp.mirrored_bytes[1] == c.dev_len && mp.host_gaps[1].size() == c.gaps, c.name);
+        verify_partition(plan, mp, 1, c.name);
+    }
+
+    // Coalesced multi-expert host item overlapping shuffled non-contiguous device items: adjacent gaps stay merged.
+    {
+        constexpr uint64_t kE = 2048;
+        LoadPlan plan;
+        const int f = plan.file("experts.bin");
+        const uint64_t gpu_ids[] = {7, 1, 2, 5};
+        for (size_t k = 0; k < 4; ++k) {
+            LoadItem d; d.file = f; d.off = gpu_ids[k] * kE; d.bytes = kE; d.dev = fake_dev[k];
+            plan.add(d);
+        }
+        for (uint64_t e = 0; e < 10; ++e) {
+            LoadItem h; h.file = f; h.off = e * kE; h.bytes = kE; h.host = hbuf.data() + e * kE;
+            plan.add(h);
+        }
+        check(plan.items().size() == 5 && plan.items()[4].bytes == 10 * kE, "coalesced multi-expert plan");
+        const MirrorPlan mp = plan_host_mirrors(plan.items());
+        check(mp.mirrored_bytes[4] == 4 * kE && mp.host_gaps[4].size() == 4, "multi-expert partial mirror count and gaps");
+        check(mp.host_gaps[4][0].off == 0 && mp.host_gaps[4][0].len == kE &&
+              mp.host_gaps[4][1].off == 3 * kE && mp.host_gaps[4][1].len == 2 * kE &&
+              mp.host_gaps[4][2].off == 6 * kE && mp.host_gaps[4][2].len == kE &&
+              mp.host_gaps[4][3].off == 8 * kE && mp.host_gaps[4][3].len == 2 * kE,
+              "multi-expert gap ranges");
+        verify_partition(plan, mp, 4, "multi-expert partition");
+    }
+
+    // Host queued before device, host strictly inside a larger device item, overlapping device items, and duplicate host items.
+    {
+        LoadPlan plan;
+        const int f0 = plan.file("a.bin"), f1 = plan.file("b.bin");
+        LoadItem h_first; h_first.file = f0; h_first.off = 1000; h_first.bytes = 500; h_first.host = hbuf.data();
+        plan.add(h_first);   // item 0: before device items, strictly inside device [500, 2500)
+        LoadItem h_dup = h_first; h_dup.host = hbuf.data() + 1000;
+        plan.add(h_dup);     // item 1: second host destination for the same range
+        LoadItem h_ov; h_ov.file = f0; h_ov.off = 4000; h_ov.bytes = 500; h_ov.host = hbuf.data() + 2000;
+        plan.add(h_ov);      // item 2: overlaps two overlapping device items [4100, 4300) and [4200, 4400)
+        LoadItem h_other; h_other.file = f1; h_other.off = 1000; h_other.bytes = 500; h_other.host = hbuf.data() + 3000;
+        plan.add(h_other);   // item 3: different file
+        LoadItem h_span = h_first; h_span.host = hbuf.data() + 4000; h_span.span = std::make_shared<HostSpan>(h_span.host);
+        plan.add(h_span);    // item 4: async HostSpan is skipped
+        LoadItem h_conv = h_first; h_conv.host = hbuf.data() + 5000; h_conv.conv = Conv::Bf16High;
+        plan.add(h_conv);    // item 5: non-Copy conversion is skipped
+        LoadItem d0; d0.file = f0; d0.off = 500; d0.bytes = 2000; d0.dev = fake_dev[0];
+        plan.add(d0);
+        LoadItem d1; d1.file = f0; d1.off = 4100; d1.bytes = 200; d1.dev = fake_dev[1];
+        plan.add(d1);
+        LoadItem d2; d2.file = f0; d2.off = 4200; d2.bytes = 200; d2.dev = fake_dev[2];
+        plan.add(d2);
+        const MirrorPlan mp = plan_host_mirrors(plan.items());
+        check(mp.mirrored_bytes[0] == 500 && mp.host_gaps[0].empty(), "host before device strictly inside device");
+        check(mp.mirrored_bytes[1] == 500 && mp.host_gaps[1].empty(), "duplicate host shares device read");
+        check(mp.mirrored_bytes[2] == 300 && mp.host_gaps[2].size() == 2, "overlapping device items mirror once");
+        check(mp.mirrored_bytes[3] == 0 && mp.mirrored_bytes[4] == 0 && mp.mirrored_bytes[5] == 0,
+              "different file, HostSpan, and converted items stay unmirrored");
+        verify_partition(plan, mp, 0, "order-independent partition");
+        verify_partition(plan, mp, 1, "duplicate host partition");
+        verify_partition(plan, mp, 2, "overlapping device partition");
+    }
+}
+
 void page_cache_policy() {
+    constexpr uint64_t MiB = 1ull << 20;
     constexpr uint64_t GiB = 1ull << 30;
     constexpr uint64_t kUnlimited = ~uint64_t{0};
     check(!page_cache_fits(kPageCacheMinBytes - 1, 0, 512 * GiB, kUnlimited), "page cache policy rejects < 1 GiB");
-    check(page_cache_fits(kPageCacheMinBytes, 0, kPageCacheMinBytes + kPageCacheMarginBytes, kUnlimited),
-          "page cache policy accepts exact 1 GiB + margin");
-    check(!page_cache_fits(kPageCacheMinBytes, 0, kPageCacheMinBytes + kPageCacheMarginBytes - 1, kUnlimited),
-          "page cache policy rejects 1 byte short of available headroom");
-    check(!page_cache_fits(kPageCacheMinBytes, 0, 512 * GiB, kPageCacheMinBytes + kPageCacheMarginBytes - 1),
-          "page cache policy respects cgroup limit");
+    // VRAM-only loads (extra_host_bytes == 0) use the smaller kVramOnlyPageCacheMarginBytes margin.
+    check(page_cache_fits(kPageCacheMinBytes, 0, kPageCacheMinBytes + kVramOnlyPageCacheMarginBytes, kUnlimited),
+          "page cache policy accepts exact 1 GiB + VRAM-only margin");
+    check(!page_cache_fits(kPageCacheMinBytes, 0, kPageCacheMinBytes + kVramOnlyPageCacheMarginBytes - 1, kUnlimited),
+          "page cache policy rejects 1 byte short of VRAM-only headroom");
+    check(!page_cache_fits(kPageCacheMinBytes, 0, 512 * GiB, kPageCacheMinBytes + kVramOnlyPageCacheMarginBytes - 1),
+          "page cache policy respects cgroup limit for VRAM-only loads");
+    const uint64_t vram_pack = 11 * GiB + 512 * MiB;
+    check(page_cache_fits(vram_pack, 0, 38 * GiB, kUnlimited) && page_cache_fits(vram_pack, 0, 42 * GiB, kUnlimited),
+          "VRAM-only load keeps page cache at 38-42 GiB available RAM");
+    check(page_cache_fits(vram_pack, 0, vram_pack + kVramOnlyPageCacheMarginBytes, kUnlimited),
+          "VRAM-only load keeps page cache at exact 8 GiB headroom");
+    check(!page_cache_fits(vram_pack, 0, vram_pack + kVramOnlyPageCacheMarginBytes - 1, kUnlimited) &&
+              !page_cache_fits(vram_pack, 0, 16 * GiB, kUnlimited),
+          "VRAM-only load falls back to O_DIRECT when headroom is under 8 GiB");
+    check(!page_cache_fits(vram_pack, 0, 42 * GiB, 18 * GiB),
+          "VRAM-only load respects tight cgroup limit");
+    // Loads with permanent host weight allocations (extra_host_bytes > 0) keep the 32 GiB protective margin.
     check(page_cache_fits(50 * GiB, 30 * GiB, 80 * GiB + kPageCacheMarginBytes, 80 * GiB + kPageCacheMarginBytes),
           "page cache policy accounts for extra host allocations");
     check(!page_cache_fits(50 * GiB, 30 * GiB, 80 * GiB + kPageCacheMarginBytes - 1, kUnlimited),
           "page cache policy rejects insufficient headroom with host allocations");
+    check(!page_cache_fits(25 * GiB, 27 * GiB, 42 * GiB, kUnlimited) &&
+              page_cache_fits(25 * GiB, 27 * GiB, 52 * GiB + kPageCacheMarginBytes, kUnlimited),
+          "host-weight load keeps 32 GiB protective margin");
     check(!page_cache_fits(UINT64_MAX - 10, 20, UINT64_MAX, UINT64_MAX), "page cache policy guards sum overflow");
-    check(!page_cache_fits(UINT64_MAX - GiB, 0, UINT64_MAX, UINT64_MAX), "page cache policy guards margin overflow");
+    check(!page_cache_fits(UINT64_MAX - GiB, 0, UINT64_MAX, UINT64_MAX), "page cache policy guards VRAM-only margin overflow");
+    check(!page_cache_fits(UINT64_MAX - 10 * GiB, 1 * GiB, UINT64_MAX, UINT64_MAX),
+          "page cache policy guards host-weight margin overflow");
     const uint64_t prev_reserve = basalt::platform::ram_reserve();
     basalt::platform::set_ram_reserve(~uint64_t{0} >> 1);
     uint64_t avail_out = 1;
@@ -819,8 +952,10 @@ int main() {
     steps(f);
     descriptor(f);
     retained_descriptor(f);
+    host_mirror_planning();
     page_cache_policy();
     device(f);
+    partial_mirrors(f);
     pinned_fallback(f);
     preallocated_staging(f);
     cards_first(f);

@@ -271,11 +271,14 @@ size_t checkpoint_root(const std::vector<Checkpoint>& checks) {
     return root;
 }
 
+/// The chain's latest pre-thinking turn anchor (ConversationCheckpoint::anchor), or checks.size() when none is marked.
 template <class Checkpoint>
 size_t checkpoint_anchor(const std::vector<Checkpoint>& checks) {
     size_t anchor = checks.size();
     for (size_t i = 0; i < checks.size(); ++i)
-        if (!is_stride(checks[i]) && (anchor == checks.size() || checks[i].ids.size() < checks[anchor].ids.size())) anchor = i;
+        if (!is_stride(checks[i]) && checks[i].anchor &&
+            (anchor == checks.size() || checks[i].ids.size() >= checks[anchor].ids.size()))
+            anchor = i;
     return anchor;
 }
 
@@ -521,11 +524,15 @@ SlotStart<Checkpoint> chain_or_slot(SlotStart<Checkpoint> best, int slot, const 
 template <class Checkpoint, class IdsEqual>
 void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint>& dst, IdsEqual ids_equal) {
     for (Checkpoint& c : src) {
-        const bool have = std::any_of(dst.begin(), dst.end(), [&](const Checkpoint& k) {
+        const auto it = std::find_if(dst.begin(), dst.end(), [&](const Checkpoint& k) {
             return k.ids.size() == c.ids.size() && k.imgs == c.imgs &&
                    ids_equal(k.ids.data(), k.ids.size(), c.ids.data());
         });
-        if (!have) dst.push_back(std::move(c));
+        if (it == dst.end()) dst.push_back(std::move(c));
+        else {
+            it->anchor = it->anchor || c.anchor;
+            if constexpr (requires { it->used; c.used; }) it->used = std::max(it->used, c.used);
+        }
     }
     src.clear();
     std::stable_sort(dst.begin(), dst.end(),
@@ -543,11 +550,15 @@ void merge_prefix_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoi
         if (c.ids.empty() || c.ids.size() > live.size()) continue;
         if (!ids_equal(c.ids.data(), c.ids.size(), live.data())) continue;
         if (c.imgs != imgs_below(live_imgs, (int64_t) c.ids.size())) continue;
-        const bool have = std::any_of(dst.begin(), dst.end(), [&](const Checkpoint& k) {
+        const auto it = std::find_if(dst.begin(), dst.end(), [&](const Checkpoint& k) {
             return k.ids.size() == c.ids.size() && k.imgs == c.imgs &&
                    ids_equal(k.ids.data(), k.ids.size(), c.ids.data());
         });
-        if (!have) dst.push_back(std::move(c));
+        if (it == dst.end()) dst.push_back(std::move(c));
+        else {
+            it->anchor = it->anchor || c.anchor;
+            if constexpr (requires { it->used; c.used; }) it->used = std::max(it->used, c.used);
+        }
     }
     src.clear();
 }
