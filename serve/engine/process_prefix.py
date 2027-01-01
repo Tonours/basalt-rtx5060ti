@@ -1,6 +1,7 @@
 """Coordinate requests whose long prompt starts are still being read."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import threading
 import time
@@ -45,6 +46,27 @@ class EnginePrefixes:
     """Prompt matching stays in the engine; followers own neither control lines nor an admission ticket."""
 
     PREFIX_BEAT_S = 10.0
+
+    @contextlib.contextmanager
+    def prompt_scope(self, stamps: dict):
+        """Keep a text prompt's engine handle alive across passes of one request, freeing it when the request ends."""
+        scope: dict = {}
+        stamps["_prompt_scope"] = scope
+        try:
+            yield scope
+        finally:
+            stamps.pop("_prompt_scope", None)
+            stamps.pop("_prompt_held", None)
+            held = scope.pop("held", None)
+            permit = scope.pop("permit", None)
+            scope.pop("base", None)
+            try:
+                if held is not None:
+                    self._prefix_release(held)
+                    self._free_prompt(held)
+            finally:
+                if permit is not None:
+                    self._release_prompt(permit)
 
     def _reserve_prompt(self, cancel, permit=None):
         """Bound live handles to the engine's held-prompt table, including requests waiting on a prefix."""

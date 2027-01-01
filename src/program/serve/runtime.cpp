@@ -212,9 +212,27 @@ void Runtime::prefault_during_prefill(int64_t positions, int slot) {
 }
 
 size_t Runtime::park_warm_credit(int64_t positions, int slot) {
-    if (o.conversation_cache_prefault_mib <= 0) return 0;
-    finish_park_prefault(true);
+    if (!conversations) return 0;
+    if (o.conversation_cache_prefault_mib > 0 || park_prefault_) finish_park_prefault(true);
+    if (conversations->pool_bytes() == 0) return 0;
     return conversations->segment_pool().reusable_bytes(slot_session(slot).park_prefault_sizes(positions));
+}
+
+size_t Runtime::retain_park_pool(const std::vector<size_t>& sizes) {
+    if (!conversations) return 0;
+    const bool keep = !sizes.empty();
+    if (park_prefault_) finish_park_prefault(keep);
+    auto& pool = conversations->segment_pool();
+    if (pool.bytes() == 0) return 0;
+    if (!keep) {
+        shed_park_pool();
+        return 0;
+    }
+    const size_t before = pool.bytes();
+    (void) pool.retain_for(sizes);
+    report_park_pool();
+    if (pool.bytes() < before) basalt::platform::release_free_heap();
+    return pool.reusable_bytes(sizes);
 }
 
 void Runtime::prefault_during_decode(int64_t positions, int slot) {
@@ -267,7 +285,7 @@ void Runtime::start_guard() {
         (void) conversations->take_freed();   // the guard reclaims the heap below
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
+            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter, /*fallback=*/true) &&
                 disk.put(std::move(sc), disk_queue_cap()))
                 ++to_disk;
         if (freed > 0)
@@ -358,7 +376,7 @@ void Runtime::shed_if_low() {
         (void) conversations->take_freed();   // the guard reclaims the heap below
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
+            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter, /*fallback=*/true) &&
                 disk.put(std::move(sc), disk_queue_cap()))
                 ++to_disk;
         if (freed > 0)
@@ -380,7 +398,8 @@ void Runtime::shed_if_low() {
 void Runtime::store_spilled() {
     if (!conversations) return;
     for (auto& sc : conversations->take_spilled())
-        if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
+        if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter, /*fallback=*/true))
+            disk.put(std::move(sc), disk_queue_cap());
 }
 
 void Runtime::release_park_heap() {
@@ -403,12 +422,13 @@ bool Runtime::admit_streamed(uint64_t need, basalt::core::ConversationFloor floo
     // what holds RAM beside the parked conversations: the K/V kept for the next park, the images on their way to disk
     (void) conversations->take_reuse();
     for (auto& sc : conversations->take_spilled())
-        if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
+        if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter, /*fallback=*/true))
+            disk.put(std::move(sc), disk_queue_cap());
     disk.flush(beat);
     const auto moved = basalt::core::conversation_cache_to_store(
-        *conversations, disk, std::max<int64_t>(disk_min_floor(), o.conversation_cache_min_tokens),
+        *conversations, disk, std::max<int64_t>(disk_min_floor(/*fallback=*/true), o.conversation_cache_min_tokens),
         [&](const basalt::core::SavedConversation& c) {
-            return disk_has(c.live.ids, c.live.imgs, c.checkpoints, c.adapter);
+            return disk_has(c.live.ids, c.live.imgs, c.checkpoints, c.adapter, /*fallback=*/true);
         },
         [&] {   // with what was just given up back at the OS
             (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
@@ -752,8 +772,9 @@ int Runtime::run_requests() {
 // Whether the disk tier needs no new copy of a conversation: it is short (below the disk's minimum, which
 // --conversation-cache-disk-min-tokens sets, or below --conversation-cache-min-tokens when that is higher),
 // or all its checkpoints are restorable. With no checkpoints, a recent copy of the live prefix suffices.
-bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, uint64_t adapter) {
-    if ((int64_t) ids.size() < std::max<int64_t>(disk_min_floor(), o.conversation_cache_min_tokens)) return true;
+bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                       const std::vector<ConvCheckpoint>& cks, uint64_t adapter, bool fallback) {
+    if ((int64_t) ids.size() < std::max<int64_t>(disk_min_floor(fallback), o.conversation_cache_min_tokens)) return true;
     if (!cks.empty()) return disk.holds_checkpoints(cks, adapter);
     const auto m = disk.best(ids.data(), ids.size(), imgs, adapter);
     return m.tokens > 0 && m.tokens + kDiskStaleTokens >= (int64_t) ids.size();

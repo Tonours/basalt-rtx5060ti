@@ -387,6 +387,54 @@ void serving_session_edges() {
         fixture.finish();
     }
     {
+        // Mid-chunk STOP during paced read_beside: req.stop cancels the chunk cleanly without advancing cells,
+        // and beside_window_ready keeps the active decoding slot running instead of setting unpaced and freezing it.
+        Fixture fixture(false, 0, 2);
+        auto& rt = *fixture.runtime;
+        for (auto* s : fixture.sessions) {
+            s->window_rows_ = 2048;
+            s->step_tokens_ = 256;
+        }
+        const std::vector<int32_t> short_prompt(64, 7);
+        const std::vector<int32_t> long_prompt(4097, 11);
+        check(fixture.admit(0, fixture.hold(short_prompt), false, 32) == 0, "slot 0 decodes while slot 1 cancels beside");
+        std::atomic<bool> saw_stop_cb{false}, saw_unpaced_after_stop{false};
+        std::atomic<int> slices_run{0}, slot0_tokens_after_stop{0};
+        fixture.sessions[0]->next_token = [&](int64_t) {
+            if (rt.stop_req.load(std::memory_order_acquire))
+                slot0_tokens_after_stop.fetch_add(1, std::memory_order_release);
+            return 13;
+        };
+        fixture.sessions[1]->on_beside_slice = [&](int l, bool has_stop) {
+            if (has_stop) saw_stop_cb.store(true, std::memory_order_release);
+            slices_run.fetch_add(1, std::memory_order_relaxed);
+            if (l == 2) {
+                rt.stop_req.store(true, std::memory_order_release);
+                // Hold the worker briefly so the serving thread must keep running slot 0's decode windows.
+                for (int i = 0; i < 200; ++i) {
+                    if (basalt::model::beside_unpaced().load(std::memory_order_acquire))
+                        saw_unpaced_after_stop.store(true, std::memory_order_release);
+                    if (slot0_tokens_after_stop.load(std::memory_order_acquire) >= 2) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+        };
+        check(fixture.admit(1, fixture.hold(long_prompt), false, 4) == 0, "cancelled beside read returns cleanly");
+        check(saw_stop_cb.load(std::memory_order_acquire), "read_beside wires a non-null stop callback");
+        check(slices_run.load(std::memory_order_acquire) == 2 && fixture.sessions[1]->beside_calls.load() == 1,
+              "read_beside cancels mid-chunk on the slice where STOP fires instead of running remaining slices or chunks");
+        check(fixture.sessions[1]->cells.empty() && !rt.bs[1].active,
+              "cancelled beside chunk leaves cells and slot state untouched");
+        check(!saw_unpaced_after_stop.load(std::memory_order_acquire),
+              "STOP on the prefilling slot never flips beside_unpaced while another slot is decoding");
+        check(slot0_tokens_after_stop.load(std::memory_order_acquire) >= 2,
+              "active decoding slot keeps advancing while the cancelled beside chunk unwinds");
+        check(basalt::model::beside_credit().load() == 0 && basalt::model::beside_need().load() == 0 &&
+                  !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
+              "cancelled read_beside leaves all shared pacing atomics cleanly reset");
+        fixture.finish();
+    }
+    {
         // Short prompts that arrive together are read whole whichever slot the first one takes: slot 0's request draws its
         // first token before it joins the batch, the other slots' first tokens come from their first window.
         const auto beside_reads = [](const std::vector<int>& order, int64_t burst_rows, int windows_after_first) {

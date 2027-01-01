@@ -168,14 +168,15 @@ bool Runtime::capture_admit_reclaiming(uint64_t need, basalt::core::Conversation
     return admitted;
 }
 
-bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict) {
+bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFloor floor,
+                                     basalt::core::Admission* verdict, bool keep_pool) {
     basalt::core::Admission why;
     if (capture_admit_reclaiming(need, floor, "parking", &why)) return true;
     if (!conversations || why.check == basalt::core::AdmitCheck::NoTelemetry) {
         if (verdict) *verdict = why;
         return false;
     }
-    (void) shed_park_pool();
+    if (!keep_pool) (void) shed_park_pool();
     (void) conversations->take_freed();
     basalt::platform::release_free_heap();
     if (capture_admit(need, floor, &why)) return true;
@@ -195,7 +196,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFl
             // spilling keeps an evicted park in RAM until the disk tier takes it, and only the RAM guard drains that
             // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
             for (auto& sc : conversations->take_spilled())
-                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
+                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter, /*fallback=*/true) &&
                     disk.put(std::move(sc), disk_queue_cap()))
                     ++handed;
         });
@@ -207,7 +208,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFl
 
 basalt::core::ConversationFloor Runtime::untiered_park_floor() const {
     return basalt::core::ConversationFloor::combine(
-        basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20),
+        basalt::core::ConversationFloor::exact(park_min_free_bytes()),
         basalt::core::ConversationFloor::from_reserve(basalt::platform::ram_reserve()));
 }
 
@@ -216,10 +217,16 @@ basalt::core::ConversationFloor Runtime::guard_park_floor() const {
         std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()));
 }
 
-size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {
+size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments, size_t resident_bytes) {
     basalt::core::Admission room;
-    if (!capture_admit(0, untiered_park_floor(), &room)) return 0;
-    const size_t headroom = (size_t) (room.available - room.floor);
+    (void) capture_admit(0, untiered_park_floor(), &room);
+    if (room.check == basalt::core::AdmitCheck::NoTelemetry) return 0;
+    const size_t pool = conversations ? conversations->pool_bytes() : 0;
+    const uint64_t credit = (uint64_t) pool + std::min<uint64_t>(resident_bytes, UINT64_MAX - pool);
+    const uint64_t total = room.available + std::min<uint64_t>(credit, UINT64_MAX - room.available);
+    const uint64_t eff_floor = std::max(room.floor, room.guard_floor);
+    if (total <= eff_floor) return 0;
+    const size_t headroom = (size_t) std::min<uint64_t>(SIZE_MAX, total - eff_floor);
     return full_segments ? std::min(headroom, *full_segments * basalt::core::ConversationBuffer::segment_bytes)
                          : headroom;
 }
@@ -244,9 +251,9 @@ void Runtime::parking_admitted() {
 }
 
 bool Runtime::admit_parking(uint64_t need, basalt::core::ConversationFloor floor, const char* what, size_t tokens,
-                            uint64_t snapshot_bytes, bool shed) {
+                            uint64_t snapshot_bytes, bool shed, bool keep_pool) {
     basalt::core::Admission a;
-    if ((shed ? capture_admit_shedding(need, floor, &a) : capture_admit(need, floor, &a))) {
+    if ((shed ? capture_admit_shedding(need, floor, &a, keep_pool) : capture_admit(need, floor, &a))) {
         parking_admitted();
         return true;
     }

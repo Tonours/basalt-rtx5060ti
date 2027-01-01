@@ -635,7 +635,7 @@ void Session::adapted_mlp(Work& w, const Mx8& up, const Mx8& down, int rows) {
 // state into the session's tap for a window or w.hn for a prompt, the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead,
+bool Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead,
                    int64_t prompt_end, const std::function<void(size_t)>& progress) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
@@ -682,6 +682,15 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
     for (size_t bi = first; bi < end; ++bi) {
+        // Mirror the multi-chunk pass stop check so single-chunk prompt passes cancel within kStopEvery blocks.
+        if (only_block < 0 && !window && w.prompt_rows(rows) && stop_ && *stop_ && bi > 0 && bi % kStopEvery == 0) {
+            if (join_pending_) {
+                cudaStreamWaitEvent(stream_, join_ev_, 0);
+                join_pending_ = false;
+            }
+            cudaStreamSynchronize(stream_);
+            if ((*stop_)()) return false;
+        }
         if (progress) progress(bi);
         const BlockWeights& b = blocks[bi];
         if (m_.adapters()) layer_ = b.b.mixer;
@@ -781,24 +790,25 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }
     if (only_block >= 0) {
         if (pend.write) step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
-        return;
+        return true;
     }
     float* hn = window && segs_.empty() ? tap_ : w.hn;
     step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         copy_rows_to_ptrs(w.hn, m_.batch().tap_row, rows, E, stream_);
         if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
-        return;
+        return true;
     }
-    if (head == 0) return;
+    if (head == 0) return true;
     const float* x = hn + (size_t) (rows - head) * E;
     if (!vhead) {
         mx8(w, m_.head(), x, head, logits_);
-        return;
+        return true;
     }
     bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
     mx_head_screen_verify(m_.vhead_screen(), m_.head().w, x, w.xq, head, (int) m_.head().rows, cand_, m_.vhead_scratch(),
                           logits_, stream_, vhead > 1 ? pick_ : nullptr);
+    return true;
 }
 
 bool Session::ensure_exact_logits(std::string& err) {

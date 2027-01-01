@@ -23,9 +23,12 @@
 
 namespace basalt::program::grammar {
 
+struct JsonValue;
+
 /// GBNF with a `root` rule for the schema (JSON text). Empty with `err` set on bad JSON or an unresolvable $ref.
 /// `header`: text the value follows (ReplyForm::answer_header), "" for none.
 std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err, const std::string& header = "");
+std::string json_schema_to_gbnf(const JsonValue& schema, std::string& err, const std::string& header = "");
 
 struct ToolGrammarOptions {
     size_t max_permute = 6;          ///< required parameters, and required keys of a JSON object, are permuted up to this
@@ -39,6 +42,8 @@ struct ToolGrammarOptions {
 /// `tools_json` is an array of {name, parameters:{properties, required}} (or the OpenAI {type:"function",
 /// function:{...}} wrapper). Empty with `err` set on bad input or an empty list.
 std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptions& opt, std::string& err);
+std::string tool_call_gbnf(const JsonValue& tools, const ToolGrammarOptions& opt, std::string& err,
+                           const JsonValue* answer_schema = nullptr);
 
 /// What the engine needs for one request: the parsed grammar and when it starts.
 struct RequestGrammar {
@@ -62,5 +67,6 @@ struct RequestGrammar {
 /// JSON value. tool_choice "none" gives a null grammar; a named choice keeps only that tool. A null grammar with empty `err` is
 /// not an error; an unusable request sets `err`.
 RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err);
+RequestGrammar grammar_from_request(const JsonValue& req, std::string& err);
 
 }  // namespace basalt::program::grammar

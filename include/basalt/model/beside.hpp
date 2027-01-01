@@ -117,18 +117,37 @@ inline int64_t beside_grant(int64_t share) {
     return next;
 }
 
+template <class Stop>
+inline bool beside_stopped(const Stop& stop) {
+    if constexpr (requires { static_cast<bool>(stop); }) {
+        return static_cast<bool>(stop) && stop();
+    } else {
+        return stop();
+    }
+}
+
 /// A slice of a chunk read beside decode windows: waits while a round's short work runs (beside_yield) or the step's credit
-/// holds less than `cost` prompt tokens (beside_need set to `cost` meanwhile), then spends them.
-inline void beside_take(int64_t cost) {
-    if (cost <= 0) return;
+/// holds less than `cost` prompt tokens (beside_need set to `cost` meanwhile), then spends them. Returns false immediately
+/// without spending credit if `stop` fires while waiting.
+template <class Stop>
+inline bool beside_take(int64_t cost, Stop&& stop) {
+    if (beside_stopped(stop)) {
+        beside_need().store(0, std::memory_order_release);
+        return false;
+    }
+    if (cost <= 0) return true;
     auto& yield = beside_yield();
     auto& unpaced = beside_unpaced();
     auto& credit = beside_credit();
     auto& need = beside_need();
     for (;;) {
+        if (beside_stopped(stop)) {
+            need.store(0, std::memory_order_release);
+            return false;
+        }
         if (unpaced.load(std::memory_order_acquire)) {
             need.store(0, std::memory_order_release);
-            return;
+            return true;
         }
         if (yield.load(std::memory_order_acquire)) {
             need.store(0, std::memory_order_release);
@@ -139,13 +158,17 @@ inline void beside_take(int64_t cost) {
         if (cur >= cost) {
             if (credit.compare_exchange_weak(cur, cur - cost, std::memory_order_acq_rel, std::memory_order_acquire)) {
                 need.store(0, std::memory_order_release);
-                return;
+                return true;
             }
             continue;
         }
         need.store(cost, std::memory_order_release);
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
+}
+
+inline void beside_take(int64_t cost) {
+    (void) beside_take(cost, static_cast<bool (*)()>(nullptr));
 }
 
 }  // namespace basalt::model

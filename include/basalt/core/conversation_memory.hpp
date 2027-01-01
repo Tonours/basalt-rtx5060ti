@@ -36,6 +36,11 @@ inline platform::RamGuardReading conversation_memory_reading(const platform::Hos
 std::optional<platform::RamGuardReading> conversation_memory_reading(ConversationFloor floor);
 std::optional<uint64_t> conversation_mem_available(std::istream& meminfo);
 
+/// Net fresh OS allocation after crediting `pool_bytes` of reusable buffers already resident in the process.
+inline uint64_t conversation_net_need(uint64_t need, uint64_t pool_bytes) {
+    return need > pool_bytes ? need - pool_bytes : 0;
+}
+
 inline bool conversation_memory_admit(std::optional<uint64_t> available,
                                       uint64_t allocation, uint64_t floor) {
     return available && *available >= floor && allocation <= *available - floor;

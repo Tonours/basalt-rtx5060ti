@@ -46,6 +46,12 @@ CASES = [
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),
     ("-", ["--conversation-cache-slots", "7"], None, "conversation_cache_slots=7"),   # a count: digits only
     ("-", ["--conversation-cache-slots", "7x"], 2, "--conversation-cache-slots needs a nonnegative integer within range"),
+    ("-", [], None, "conversation_cache_min_free_mib=2560"),
+    ("-", ["--ram-reserve-mib", "512"], None, "conversation_cache_min_free_mib=512"),
+    ("-", ["--ram-reserve-mib", "0"], None, "conversation_cache_min_free_mib=0"),
+    ("-", ["--ram-reserve-mib", "4096"], None, "conversation_cache_min_free_mib=2560"),
+    ("-", ["--ram-reserve-mib", "512", "--conversation-cache-min-free-mib", "3072"], None, "conversation_cache_min_free_mib=3072"),
+    ("-", ["--ram-reserve-mib", "4096", "--conversation-cache-min-free-mib", "1024"], None, "conversation_cache_min_free_mib=1024"),
     ("-", ["--ram-reserve-mib", "9999999999999"], 2, "--ram-reserve-mib needs a nonnegative integer within range"),
     ("-", ["--grammar", "on"], None, "grammar=true"),                                 # one of the flag's words
     ("-", ["--grammar", "maybe"], 2, "--grammar: on or off"),

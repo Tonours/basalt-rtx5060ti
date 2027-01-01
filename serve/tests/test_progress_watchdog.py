@@ -325,6 +325,7 @@ class ControlReaderTest(unittest.TestCase):
         eng.slot_cv = threading.Condition()
         eng.gen = 1
         eng.ended = False
+        eng.CONTROL_BEAT_S = 0.0
         eng._batch_timeout = lambda proc, what: (_ for _ in ()).throw(EngineSilent(what))
         return eng
 
@@ -367,6 +368,7 @@ class ControlReaderTest(unittest.TestCase):
         lines = IdleThenQueue(["PP 100 1000 1 100.0", "DONE 1 1 0 1 stop"],
                               tick=0.2, idle=2, idle_tick=0.05, clock=clock)
         eng = self._engine(lines)
+        eng.CONTROL_BEAT_S = 0.15
         with mock.patch("time.monotonic", clock):
             out = list(eng._control(threading.Event(), lambda t: None))
         self.assertEqual(out, [None])
