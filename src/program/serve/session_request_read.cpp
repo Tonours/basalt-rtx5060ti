@@ -698,14 +698,14 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::error;
         }
     }
+    const bool anchor = ck_to >= 0 && ck_to == turn_at && ck_to != root_at && turn_anchor;
     if (ck_to >= 0 &&
         !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
                                   : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)
-                                        ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
+                                        ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids, anchor)) {
         emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
         return Flow::error;
     }
-    if (ck_to >= 0 && ck_to == turn_at && ck_to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, ck_to);
     mark_first_phase(FirstTokenTiming::Checkpoint);
     const bool stride = stride_checkpoint(to);
     if ((after_image || stride) && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
