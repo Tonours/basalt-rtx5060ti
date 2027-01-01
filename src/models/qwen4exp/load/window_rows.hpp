@@ -31,18 +31,22 @@ inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_wi
         return std::min(want, kGlueMaxT);
     }
     const int min_floor = std::min(want, std::max({spec, std::min(batch, kVerifyHostMaxT), 2}));
-    // the step is one slot's window (kSegMaxT): the totals tried are whole segments side by side
-    for (int r = want; r > min_floor; r -= kSegMaxT)
+    const int step = min_floor > kSegMaxT ? kGlueMaxT : kSegMaxT;
+    // the step is one slot's window (kSegMaxT), or glue tiles when a wide spec raises min_floor above kSegMaxT
+    for (int r = want; r > min_floor; r -= step)
         if (avail_bytes - (int64_t) window_b(r) >= expert_total_bytes) return r;
     if (avail_bytes - (int64_t) window_b(min_floor) >= expert_total_bytes) return min_floor;
     if (!batch_windows || multi_gpu || spec <= 1) return min_floor;
-    const int dm_cap = std::min(kVerifyDmMaxRows, (int) (kDmCap / (std::max)((int64_t) 1, k_routed)));
+    static_assert(kVerifyDmMaxRows == kDmMaxRows, "verifier and device-planned MoE row caps match");
+    const int dm_cap = dec_moe_max_rows(k_routed);
     const int dm_want = std::min(want, std::max(1, batch) * spec);
     const int target = std::min(dm_want, std::max(min_floor, dm_cap));
     const int64_t base_b = (int64_t) window_b(min_floor);
     const int64_t cache_at_min = avail_bytes - base_b;
     const int64_t budget = cache_at_min > 0 ? cache_at_min / 16 : 0;
-    for (int r = target; r > min_floor; r -= kSegMaxT)
+    if (target > min_floor && (int64_t) window_b(target) - base_b <= budget) return target;
+    const int first_down = min_floor > kSegMaxT ? (target - 1) / kGlueMaxT * kGlueMaxT : target - kSegMaxT;
+    for (int r = first_down; r > min_floor; r -= step)
         if ((int64_t) window_b(r) - base_b <= budget) return r;
     return min_floor;
 }

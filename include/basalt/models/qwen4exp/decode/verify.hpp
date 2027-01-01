@@ -66,6 +66,7 @@ public:
     static constexpr int kBatchGraphMid = 64, kBatchGraphMidStep = 8;   ///< step 8 for R = 33..64 (40..64)
     static constexpr int kBatchGraphStep = 16;                  ///< step 16 for R > 64 (80..max_t)
     static constexpr int batch_graph_bucket(int R, int max_t);
+    static constexpr int batch_graph_rows_for(int R, int max_t, int dm_rows, bool ar_on, bool tail_active);
     static constexpr int batch_graph_count(int max_t);
     int batch_graph_rows(int R) const;
     uint64_t batch_graph_charge() const;

@@ -79,9 +79,27 @@ int main() {
           "partial-resident 64 slots keeps host floor 64");
 
     // Partial-resident single card (k=10, Flash-Next)
-    const int cap10 = std::min(basalt::kernels::kVerifyDmMaxRows, (int) (basalt::kernels::kDmCap / 10));
+    const int cap10 = basalt::kernels::dec_moe_max_rows(10);
+    check(basalt::kernels::dec_moe_max_rows(8) == 32 && cap10 == 25 && cap10 >= basalt::kernels::kDmMixMaxT,
+          "dec_moe_max_rows covers >= 24 rows across all supported routed expert counts");
+    for (int k = 1; k <= 10; ++k) {
+        const int r = basalt::kernels::dec_moe_max_rows(k);
+        check(r >= 24 && r <= basalt::kernels::kVerifyDmMaxRows && r * k <= basalt::kernels::kDmCap,
+              "dec_moe_max_rows stays within kDmCap and covers 24-row windows");
+    }
     check(auto_window_rows(8, 8, 10, true, false, 20 * GiB, 74 * GiB, wb) == cap10,
           "partial-resident 8 slots (k=10) unlocks kDmCap/10");
+    // Wide lookup spec (batch=2, spec=18): steps through 24-row glue tiles above min_floor
+    check(auto_window_rows(2, 18, 8, true, false, 19 * GiB + 60 * MiB, 19 * GiB, wb) == 24,
+          "borderline full-resident 2 slots x spec=18 (k=8) keeps 24 rows");
+    check(auto_window_rows(2, 18, 10, true, false, 19 * GiB + 60 * MiB, 19 * GiB, wb) == 24,
+          "borderline full-resident 2 slots x spec=18 (k=10) keeps 24 rows");
+    check(auto_window_rows(2, 18, 8, true, false, 900 * MiB, 18 * GiB, wb) == 24,
+          "partial-resident 2 slots x spec=18 (k=8) steps down to 24 rows within budget");
+    check(auto_window_rows(2, 18, 10, true, false, 800 * MiB, 74 * GiB, wb) == 25,
+          "partial-resident 2 slots x spec=18 (k=10) unlocks full 25-row tail cap when budget allows");
+    check(auto_window_rows(2, 18, 10, true, false, 640 * MiB, 74 * GiB, wb) == 24,
+          "partial-resident 2 slots x spec=18 (k=10) steps down from 25 to 24 rows within budget");
 
     // Layer split stays at min_floor
     check(auto_window_rows(4, 8, 8, true, true, 11 * GiB, 18 * GiB, wb) == 8, "layer split stays at min_floor");

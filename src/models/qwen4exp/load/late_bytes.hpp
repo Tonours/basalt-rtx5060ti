@@ -19,7 +19,7 @@ struct LateAsk {
     int64_t max_cells = 0;       ///< the main session's cells (its first QSA state's)
     bool serve = false;
     bool one_card = true;        ///< the card holds the head and captures the solo windows' graphs
-    bool slot0_is_solo = false;  ///< slot 0 is the solo session: its graphs beside the home session's
+    bool slot0_is_solo = false;  ///< slot 0 shares the main session's state on one GPU
     bool mtp = false;            ///< the MTP drafter runs (its graphs)
     bool prompt_reads = false;   ///< the prompt path reads in chunks (--prefill-chunk > 0)
     int window_slots = 0;        ///< the slots whose sessions run the batch windows (init_slots); 0: none

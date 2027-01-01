@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/session_engine.hpp"
 #include "admission.hpp"
+#include "graph_policy.hpp"
 #include "pool_floor_room.hpp"
 #include "regrow_refill.hpp"
 #include "session.hpp"
@@ -83,10 +84,10 @@ int Engine::init_slots() {
     return 0;
 }
 
-// A card that keeps experts out of VRAM plans them on the host, so its windows hold at most a slot's draft rows: the
-// row counts one decoding slot's rounds take are captured at the start too, not by the first rounds after a prompt.
+// A card that keeps experts out of VRAM plans them on the host or device tail: the bucketed row counts one decoding
+// slot's rounds take are captured at the start too, not by the first rounds after a prompt.
 void Engine::warm_host_planned_graphs() {
-    if (solo() || turns || ver.zero_doorbell() || !batch_spec || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
+    if (!warm_host_planned_batch_graphs(o.batch, solo(), turns, ver.zero_doorbell(), batch_spec, ver.max_t())) return;
     const auto t0 = Clock::now();
     std::string err;
     if (!graph_room(kHostPlannedWarmBytes, err)) {
@@ -94,7 +95,8 @@ void Engine::warm_host_planned_graphs() {
         return;
     }
     int n = 0;
-    for (int R = 1; R <= std::min(S + 1, ver.max_t()); ++R) {
+    const int top = ver.batch_graph_rows(std::min(S + 1, ver.max_t()));
+    for (int R = 1; R <= top; ++R) {
         if (R != ver.batch_graph_rows(R)) continue;
         if (!ver.capture_batch_rows(R, err)) {
             basalt::log::warn("basalt serve", "batch window graphs: the %d-row window did not capture (%s); later row counts "
@@ -193,7 +195,7 @@ void Engine::warm_batch_graphs() {
     int n = 0, last = 0;
     std::string err;
     for (int R = 1; R <= ver.max_t(); ++R) {
-        if (R != basalt::core::Verifier::batch_graph_bucket(R, ver.max_t())) continue;
+        if (R != ver.batch_graph_rows(R)) continue;
         size_t fr = 0;
         basalt::core::gpu_mem_info(&fr, &total_b);
         if ((int64_t) fr < keep + step || (int64_t) f0 - (int64_t) fr + step > o.window_graph_bytes) break;
