@@ -414,6 +414,7 @@ private:
     size_t rows_host_bytes_ = 0;
     int home_dev() { if (home_dev_ < 0 && cudaGetDevice(&home_dev_) != cudaSuccess) home_dev_ = -1; return home_dev_; }
     int64_t chunk_full{};
+    int64_t read_cap_full_{};
     int64_t kKvGrowCells{};
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window
     static constexpr int64_t kReadCells = 32768;   // a fit backing this many new cells is a prompt read's, not a window's growth

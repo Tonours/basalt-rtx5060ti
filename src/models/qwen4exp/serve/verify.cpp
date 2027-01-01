@@ -448,6 +448,7 @@ int Engine::capture_windows() {
     // the adaptive tier already brought that one back, the most-routed missing expert of the same layer); the
     // adaptive tier carries on from there.
     chunk_full = o.prefill_chunk;              // the loan's chunk with the whole cache
+    read_cap_full_ = read_cap ? read_cap() : o.prefill_chunk;
 
     // ---- the elastic KV (core::kElasticKvBase): a session's K/V pools back their cells on demand, out of the expert
     // cache's tail.  `kv_fit` backs `cells` of a session before anything writes them: the work in flight lands,

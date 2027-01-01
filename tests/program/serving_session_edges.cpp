@@ -224,6 +224,42 @@ void serving_session_edges() {
               "adapters with shares_prompt_prefixes() == false disable coalescing even with copy and RAM tier enabled");
     }
     {
+        // Two concurrent branched prompts sharing a 16K prefix with chunk-aligned periodic stride checkpoints:
+        // slot 0 cuts at the exact shared boundary and slot 1 copies slot 0's checkpoint instead of rereading.
+        Fixture fixture(true);
+        fixture.options.max_context = 49152;
+        fixture.options.prompt_cache = 6;
+        fixture.options.prompt_cache_root = 4096;
+        for (auto* s : fixture.sessions) {
+            s->sharing_prefixes = true;
+            s->checkpoint_rows_ = 16384;
+        }
+        std::vector<int32_t> branch_a(18432, 7);
+        std::vector<int32_t> branch_b = branch_a;
+        for (size_t i = 16384; i < branch_b.size(); ++i) branch_b[i] = 11;
+        const auto h_a = fixture.hold(branch_a);
+        const auto h_b = fixture.hold(branch_b);
+        check(fixture.runtime->prefix_min() == 4096, "enabled prefix sharing advertises prefix_min");
+        check(fixture.runtime->shared_prompt_cuts(branch_a) == std::vector<int64_t>{16384},
+              "concurrent branched prompts produce the exact 16K shared cut");
+        check(fixture.admit(0, h_a, true) == 0, "leader reads the shared prefix once");
+        check(fixture.admit(1, h_b, true) == 16384,
+              "follower restores the 16K shared prefix from slot 0 via direct cell copy");
+        check(fixture.counts.full_reads == 1 && fixture.counts.copies == 1,
+              "branched concurrent pair performs one full prefix read and one slot-to-slot copy");
+        fixture.finish();
+
+        // A lone long prompt with 16K stride checkpoints saves periodic boundaries that a later branched edit resumes.
+        std::vector<int32_t> long_a(41000, 13);
+        check(fixture.admit(0, fixture.hold(long_a)) == 0, "fresh long prompt reads once");
+        fixture.finish();
+        std::vector<int32_t> long_b = long_a;
+        for (size_t i = 34000; i < long_b.size(); ++i) long_b[i] = 19;
+        check(fixture.admit(0, fixture.hold(long_b)) == 32768,
+              "later edit past 32K resumes at the 16K-aligned periodic stride checkpoint");
+        fixture.finish();
+    }
+    {
         Fixture fixture(true);
         constexpr int n = 1 << 20;
         fixture.options.max_context = n + 8;

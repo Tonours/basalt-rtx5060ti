@@ -750,19 +750,21 @@ int Session::prefill_alone_rows() const {
     return kAloneMinRows;
 }
 
-// --prompt-cache-every, where the cache holds every expert: a shorter part costs little there. Else each chunk streams the experts
-// it routes, and a read across cards overlaps its chunks: both stay one part.
+// --prompt-cache-every: full-residency single-card starts honor the interval directly, while spilled single-card
+// starts align it up to whole streamed chunks (at least twice stream_all_min) so stride stops do not fragment chunks.
 int64_t Session::prompt_checkpoint_rows() const {
-    if (!e_.stages.empty() || e_.split_ready || e_.xcache.slots() < e_.g.n_layers * e_.g.n_expert) return 0;
-    return std::max<int64_t>(e_.o.prompt_cache_every, 0);
+    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
+    const bool all_resident = e_.g.n_expert <= 0 || e_.tp.active || e_.xcache.slots() >= experts;
+    const int64_t chunk = e_.read_cap_full_ > 0 ? e_.read_cap_full_ : (e_.read_cap ? e_.read_cap() : 0);
+    return prompt_checkpoint_stride(e_.o.prompt_cache_every, !e_.stages.empty(), e_.split_ready, all_resident,
+                                    chunk, basalt::prefill::Prefill::stream_all_min());
 }
 
-// Gate mid-prompt shared-prefix cuts to full expert residency so short tails do not switch routed experts to CPU/MMQ.
+// Mid-prompt shared-prefix cuts stay enabled across full-residency and spilled serving (sharing prefixes via COW KV);
+// only cross-card prompt splits keep their pipeline whole.
 bool Session::shares_prompt_prefixes() const {
-    if (e_.g.n_expert <= 0 || e_.tp.active) return true;
-    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
-    return !e_.split_ready && ((int64_t) e_.host_res.size() == experts ? experts_home(e_.host_res, 0, experts)
-        : (e_.stages.empty() && e_.xcache.slots() >= experts && e_.xcache.resident() >= experts));
+    const int64_t chunk = e_.read_cap_full_ > 0 ? e_.read_cap_full_ : (e_.read_cap ? e_.read_cap() : 0);
+    return prompt_prefix_sharing_enabled(e_.g.n_expert, e_.tp.active, e_.split_ready, chunk);
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
