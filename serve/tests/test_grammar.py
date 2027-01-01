@@ -692,6 +692,49 @@ class GrammarSpec(unittest.TestCase):
                 got = grammar_spec(True, [tool], "auto", [tool], None)
                 self.assertTrue(got["tools"][0]["function"]["parameters"].get("additionalProperties"))
 
+    def test_engine_key_lru_cache_exactness_and_bounds(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import serve.api.grammar as grammar_mod
+
+        raw = json.dumps(self._nested_tools())
+        sp1 = grammar_spec(True, json.loads(raw), "auto", json.loads(raw), None)
+        sp2 = grammar_spec(True, json.loads(raw), "auto", json.loads(raw), None)
+        k1 = engine_key(sp1)
+        k2 = engine_key(sp2)
+        self.assertEqual(k1, k2)
+        # Mutating caller's spec after caching must produce the updated serialization.
+        sp2["tool_choice"] = "required"
+        self.assertNotEqual(engine_key(sp2), k1)
+        self.assertIn('"tool_choice":"required"', engine_key(sp2))
+
+        # Python equality edge cases (bool/int/float/-0.0, dict insertion order) must never collide.
+        distinct_specs = [
+            {"kind": "json_schema", "schema": {"const": True}},
+            {"kind": "json_schema", "schema": {"const": 1}},
+            {"kind": "json_schema", "schema": {"const": 1.0}},
+            {"kind": "json_schema", "schema": {"const": 0.0}},
+            {"kind": "json_schema", "schema": {"const": -0.0}},
+            {"kind": "json_schema", "schema": {"a": 1, "b": 2}},
+            {"kind": "json_schema", "schema": {"b": 2, "a": 1}},
+        ]
+        keys = [engine_key(s) for s in distinct_specs]
+        self.assertEqual(len(set(keys)), len(distinct_specs))
+        for s, k in zip(distinct_specs, keys):
+            want = " grammar=" + json.dumps(s, ensure_ascii=True, allow_nan=False, separators=(",", ":")).replace(" ", "\\u0020")
+            self.assertEqual(k, want)
+
+        # Invalid NaN/Inf values still raise ValueError and are never cached.
+        for bad in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                engine_key({"kind": "json_schema", "schema": {"default": bad}})
+
+        # Cache stays bounded at _ENGINE_KEY_CACHE_MAX and is thread-safe.
+        many = [{"kind": "json_schema", "schema": {"title": f"s_{i}"}} for i in range(grammar_mod._ENGINE_KEY_CACHE_MAX + 20)]
+        with ThreadPoolExecutor(8) as pool:
+            got_many = list(pool.map(engine_key, many))
+        self.assertEqual(len(got_many), len(many))
+        self.assertLessEqual(len(grammar_mod._engine_key_cache), grammar_mod._ENGINE_KEY_CACHE_MAX)
+
 
 if __name__ == "__main__":
     unittest.main()

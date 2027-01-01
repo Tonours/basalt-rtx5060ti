@@ -64,6 +64,7 @@ class ServiceFinish:
         when no DONE line arrived). `cut_thinking`: the cap ended the reply inside the thinking; `raw_ids`: the
         generated ids to print (--debug), else None."""
         timings = None
+        pending_totals = []
         with self.status_lock:
             if st.get("busy"):
                 # Only a new DONE populates pass_counts. Leave the engine's own last pass intact.
@@ -74,7 +75,7 @@ class ServiceFinish:
                 timings = self._finish_request(
                     st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
                     reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
-                    admitted=admitted, kv_refused=kv_refused,
+                    admitted=admitted, kv_refused=kv_refused, pending_totals=pending_totals,
                 )
                 if cut_thinking:
                     print("[server] warning: max tokens reached while thinking, no answer "
@@ -93,10 +94,13 @@ class ServiceFinish:
                     self.status.update(busy=False)
                     self.status.pop("tail", None)
                     self.status.pop("tool", None)
+        for account, snap in pending_totals:
+            account._write_totals(snap)
         return timings
 
     def _finish_request(self, st, path, *, ids, n, finish, cancel, last, before, reused0, prompt_ms0,
-                        arrived: float, admitted: float | None = None, kv_refused: str | None = None):
+                        arrived: float, admitted: float | None = None, kv_refused: str | None = None,
+                        pending_totals: list | None = None):
         """Settle a finished request before the next one sets its status. Call with status_lock held. `admitted`: when
         the engine began reading its prompt (None: it never did); `kv_refused`: "admit" or "grow" when the KV pool had
         no room for it. An "admit" refusal never read its prompt, so it has no queue time."""
@@ -116,7 +120,12 @@ class ServiceFinish:
         for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
                          ("prompt_ms", last.get("prompt_ms") or 0.0), ("decode_ms", last.get("decode_ms") or 0.0)):
             account.totals[key] += add
-        account._save_totals()
+        if pending_totals is not None:
+            snap = account._snapshot_totals()
+            if snap is not None:
+                pending_totals.append((account, snap))
+        else:
+            account._save_totals()
         if st.get("slot") is not None:
             self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
                                           "accepted": last.get("drafts_accepted"), "at": time.time()}

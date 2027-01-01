@@ -154,3 +154,34 @@ class TotalsUptime(unittest.TestCase):
     def test_saved_totals_do_not_make_a_new_engine_idle(self):
         self.assertEqual(self.service.unload(idle_for=720), "busy")
         self.assertEqual(self.engine.unloads, 0)
+
+    def test_totals_write_runs_outside_status_lock_and_skips_stale_snapshots(self):
+        import threading
+        lock_states = []
+        orig_write = totals_write_file
+
+        def spy_write(path, data):
+            lock_states.append(self.service.status_lock.locked())
+            return orig_write(path, data)
+
+        with patch("serve.totals.totals_write_file", side_effect=spy_write):
+            st = {"busy": True, "started": time.time(), "pass_counts": {}}
+            self.service._settle_request(
+                st, False, "/v1/chat/completions", ids=[1, 2, 3], n=4, finish="stop",
+                cancel=threading.Event(), before=None, reused0=None, prompt_ms0=None,
+                arrived=time.time(), admitted=time.time(), kv_refused=None,
+                cut_thinking=False, raw_ids=None,
+            )
+        self.assertEqual(lock_states, [False])
+        saved = json.loads(self.saved_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["requests"], 13)
+
+        # Out-of-order delayed write with an older sequence number must not overwrite newer totals.
+        with self.service.status_lock:
+            self.service.requests_done = 20
+            older = self.service._snapshot_totals()
+            self.service.requests_done = 25
+            newer = self.service._snapshot_totals()
+        self.service._write_totals(newer)
+        self.service._write_totals(older)
+        self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["requests"], 25)

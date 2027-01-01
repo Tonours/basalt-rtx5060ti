@@ -436,6 +436,35 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(self.parse(self.reply("still thinking")), ("still thinking", "", []))
         self.assertEqual(self.parse(self.reply("still thinking", thinking=False)), ("", "still thinking", []))
 
+    def test_normalize_messages_and_encode_never_mutate_input(self):
+        enc = Qwen4ChatEncoder()
+        messages = [
+            {"role": "developer", "content": [{"type": "text", "text": "  Be concise.  "}]},
+            {"role": "user", "content": "first question"},
+            {
+                "role": "assistant",
+                "reasoning": [{"type": "text", "text": "step 1"}],
+                "content": "calling tools",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "a", "arguments": '{"x":1}'}},
+                    {"id": "c2", "type": "function", "function": {"name": "b", "arguments": '{"y":2}'}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c2", "name": "old_b", "content": "res2"},
+            {"role": "tool", "tool_call_id": "c1", "name": "old_a", "content": "res1"},
+            {"role": "user", "content": "follow up"},
+        ]
+        before = json.dumps(messages, sort_keys=True)
+        for preserve in (True, False):
+            norm = enc.normalize_messages(messages, preserve_thinking=preserve)
+            self.assertEqual(norm[0]["role"], "system")
+            self.assertEqual(norm[3]["tool"], "a")
+            self.assertEqual(norm[4]["tool"], "b")
+            self.assertEqual(json.dumps(messages, sort_keys=True), before)
+            segs = enc.encode(messages, preserve_thinking=preserve, terse=True, add_generation_prompt=True)
+            self.assertTrue(segs)
+            self.assertEqual(json.dumps(messages, sort_keys=True), before)
+
 
 if __name__ == "__main__":
     unittest.main()

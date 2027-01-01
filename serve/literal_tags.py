@@ -66,7 +66,7 @@ def _trie_regex(words: list[str]) -> re.Pattern[str]:
 
 
 def _can_single_pass(items: tuple[tuple[str, str], ...]) -> bool:
-    """True when single-pass regex substitution is guaranteed identical to sequential str.replace for `items`."""
+    """True when single-pass greedy trie substitution is guaranteed identical to sequential str.replace for `items`."""
     tags = [t for t, _ in items]
     marks = [m for _, m in items]
     if any(not t for t in tags) or any(not m for m in marks):
@@ -74,29 +74,27 @@ def _can_single_pass(items: tuple[tuple[str, str], ...]) -> bool:
     tag_chars = set("".join(tags))
     if any(ch in tag_chars for m in marks for ch in m):
         return False
-    # Check whether any tag is a proper substring of another tag.
-    tag_set = set(tags)
-    lens = sorted({len(t) for t in tags})
+    # For single-pass leftmost-longest matching to match sequential replacement in `items` order:
+    # 1. No earlier tag may be a substring (prefix or interior) of a later tag.
+    # 2. No proper non-empty suffix of a later tag may equal a proper non-empty prefix of an earlier tag.
+    # Longer prefixes appearing before shorter ones (e.g. `<|start|>` before `<|`) satisfy both rules.
+    earlier_tags: set[str] = set()
+    earlier_lens: set[int] = set()
+    earlier_prefixes: set[str] = set()
     for t in tags:
         lt = len(t)
-        for l in lens:
-            if l >= lt:
-                break
-            for p in range(lt - l + 1):
-                if t[p:p + l] in tag_set:
-                    return False
-    # Check whether a non-empty proper suffix of one tag equals a proper prefix of a different tag.
-    prefixes: dict[str, int] = {}
-    for idx, t in enumerate(tags):
-        for k in range(1, len(t)):
-            p = t[:k]
-            prefixes[p] = idx if p not in prefixes else -1
-    for idx, t in enumerate(tags):
-        lt = len(t)
+        for l in earlier_lens:
+            if l <= lt:
+                for p in range(lt - l + 1):
+                    if t[p:p + l] in earlier_tags:
+                        return False
         for k in range(1, lt):
-            owner = prefixes.get(t[k:])
-            if owner is not None and owner != idx:
+            if t[k:] in earlier_prefixes:
                 return False
+        earlier_tags.add(t)
+        earlier_lens.add(lt)
+        for k in range(1, lt):
+            earlier_prefixes.add(t[:k])
     return True
 
 
@@ -172,9 +170,25 @@ def _mark_deep_with(v, tags: dict[str, str], pat, prefix: str, single_pass: bool
     if isinstance(v, str):
         return _mark_with(v, tags, pat, prefix, single_pass)
     if isinstance(v, dict):
-        return {k: x if _is_source(v, k) else _mark_deep_with(x, tags, pat, prefix, single_pass) for k, x in v.items()}
+        out = None
+        for k, x in v.items():
+            if _is_source(v, k):
+                continue
+            nx = _mark_deep_with(x, tags, pat, prefix, single_pass)
+            if nx is not x:
+                if out is None:
+                    out = dict(v)
+                out[k] = nx
+        return v if out is None else out
     if isinstance(v, list):
-        return [_mark_deep_with(x, tags, pat, prefix, single_pass) for x in v]
+        out = None
+        for i, x in enumerate(v):
+            nx = _mark_deep_with(x, tags, pat, prefix, single_pass)
+            if nx is not x:
+                if out is None:
+                    out = list(v)
+                out[i] = nx
+        return v if out is None else out
     return v
 
 
@@ -214,32 +228,71 @@ def _keep_tool_result_wrap(content, tags: dict[str, str], matcher=None):
     the template does) keeps that outer pair as the markers, since the template tells such a turn from a question by
     exactly that pair; only the text inside is marked. None: not such a message."""
     o, c = _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE
+    lo, lc = len(o), len(c)
     pat, prefix, single_pass = matcher if matcher is not None else _matcher_for(tags)
 
     def wrapped(text: str) -> bool:
-        body = text.strip()
-        return len(body) >= len(o) + len(c) and body.startswith(o) and body.endswith(c)
+        n = len(text)
+        if n < lo + lc:
+            return False
+        i = 0
+        while i < n and text[i].isspace():
+            i += 1
+        if not text.startswith(o, i):
+            return False
+        j = n
+        while j > i and text[j - 1].isspace():
+            j -= 1
+        return j - i >= lo + lc and text.endswith(c, i, j)
 
     def wrap(text: str, first: bool, last: bool) -> str:
-        i = text.index(o) + len(o) if first else 0
+        i = text.index(o) + lo if first else 0
         j = text.rindex(c) if last else len(text)
-        head = _mark_with(text[:i - len(o)], tags, pat, prefix, single_pass) + o if first else ""
-        tail = c + _mark_with(text[j + len(c):], tags, pat, prefix, single_pass) if last else ""
-        return head + _mark_with(text[i:j], tags, pat, prefix, single_pass) + tail
+        mid = text[i:j]
+        m_mid = _mark_with(mid, tags, pat, prefix, single_pass)
+        pre = text[:i - lo] if first else ""
+        m_pre = _mark_with(pre, tags, pat, prefix, single_pass) if first else ""
+        suf = text[j + lc:] if last else ""
+        m_suf = _mark_with(suf, tags, pat, prefix, single_pass) if last else ""
+        if m_mid is mid and m_pre is pre and m_suf is suf:
+            return text
+        head = (m_pre + o) if first else ""
+        tail = (c + m_suf) if last else ""
+        return head + m_mid + tail
 
     if isinstance(content, str):
         return wrap(content, True, True) if wrapped(content) else None
     if not (isinstance(content, list) and content and all(
             isinstance(x, dict) and (isinstance(x.get("text"), str) or x.get("type") == "image") for x in content)):
         return None
-    texts = [x.get("text", "") for x in content]
-    if not wrapped("".join(texts)) or not (texts[0].lstrip().startswith(o) and texts[-1].rstrip().endswith(c)):
-        return None          # the pair is split inside a part: mark it all
+    first_t = content[0].get("text", "")
+    last_t = content[-1].get("text", "")
+    if not (first_t.lstrip().startswith(o) and last_t.rstrip().endswith(c)):
+        return None
     if len(content) == 1:
-        return [{**content[0], "text": wrap(texts[0], True, True)}]
-    return ([{**content[0], "text": wrap(texts[0], True, False)}] +
-            [_mark_deep_with(x, tags, pat, prefix, single_pass) for x in content[1:-1]] +
-            [{**content[-1], "text": wrap(texts[-1], False, True)}])
+        if not wrapped(first_t):
+            return None
+        nw = wrap(first_t, True, True)
+        return content if nw is first_t else [{**content[0], "text": nw}]
+    if not wrapped("".join(x.get("text", "") for x in content)):
+        return None          # the pair is split inside a part: mark it all
+    n0 = wrap(first_t, True, False)
+    n_last = wrap(last_t, False, True)
+    out = None
+    if n0 is not first_t:
+        out = list(content)
+        out[0] = {**content[0], "text": n0}
+    for idx in range(1, len(content) - 1):
+        nx = _mark_deep_with(content[idx], tags, pat, prefix, single_pass)
+        if nx is not content[idx]:
+            if out is None:
+                out = list(content)
+            out[idx] = nx
+    if n_last is not last_t:
+        if out is None:
+            out = list(content)
+        out[-1] = {**content[-1], "text": n_last}
+    return content if out is None else out
 
 
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
@@ -248,39 +301,60 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     answer keeps the tool tags of a call a client replays; its thinking keeps every tag as text."""
     tags_m = _matcher_for(tags)
     pat, prefix, single_pass = tags_m
-    if pat is None or (not _has_tag_with(messages, pat, prefix) and not _has_tag_with(tools, pat, prefix)):
+    if pat is None:
         return messages, tools, False
-    out = []
-    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
+    out_msgs = None
+    own = None
     own_m = None
-    for m in messages:
-        m = dict(m)
-        content = m.get("content")
-        assistant = m.get("role") == "assistant"
+    for idx, m in enumerate(messages):
+        role = m.get("role")
+        assistant = role == "assistant"
         if assistant:
-            if own_m is None:
+            if own is None:
+                own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
                 own_m = _matcher_for(own)
             mine, m_pat, m_pref, m_sp = own, *own_m
         else:
             mine, m_pat, m_pref, m_sp = tags, pat, prefix, single_pass
-        for k, v in m.items():
-            if k == "role":
-                continue
-            if assistant and k == "reasoning_content":      # its thinking is private text, never markup
-                m[k] = _mark_deep_with(v, tags, pat, prefix, single_pass)
-            else:
-                m[k] = _mark_deep_with(v, mine, m_pat, m_pref, m_sp)
-        if m.get("role") == "user":
+        new_m = None
+        content = m.get("content")
+        handled_content = False
+        if role == "user" and content is not None:
             kept = _keep_tool_result_wrap(content, tags, tags_m)
             if kept is not None:
-                m["content"] = kept
-        if assistant and isinstance(content, str) and content.lstrip().startswith("<think>") \
+                handled_content = True
+                if kept is not content:
+                    new_m = dict(m)
+                    new_m["content"] = kept
+        elif assistant and isinstance(content, str) and content.lstrip().startswith("<think>") \
                 and "</think>" in content:
+            handled_content = True
             i, j = content.index("<think>") + len("<think>"), content.index("</think>")
-            m["content"] = (content[:i] + _mark_with(content[i:j], own, m_pat, m_pref, m_sp) + "</think>" +
-                            _mark_with(content[j + len("</think>"):], own, m_pat, m_pref, m_sp))
-        out.append(m)
-    return out, _mark_deep_with(tools, tags, pat, prefix, single_pass), True
+            mid = content[i:j]
+            tail = content[j + len("</think>"):]
+            m_mid = _mark_with(mid, own, m_pat, m_pref, m_sp)
+            m_tail = _mark_with(tail, own, m_pat, m_pref, m_sp)
+            if m_mid is not mid or m_tail is not tail:
+                new_m = dict(m)
+                new_m["content"] = content[:i] + m_mid + "</think>" + m_tail
+        for k, v in m.items():
+            if k == "role" or (k == "content" and handled_content):
+                continue
+            if assistant and k == "reasoning_content":      # its thinking is private text, never markup
+                nv = _mark_deep_with(v, tags, pat, prefix, single_pass)
+            else:
+                nv = _mark_deep_with(v, mine, m_pat, m_pref, m_sp)
+            if nv is not v:
+                if new_m is None:
+                    new_m = dict(m)
+                new_m[k] = nv
+        if new_m is not None:
+            if out_msgs is None:
+                out_msgs = list(messages)
+            out_msgs[idx] = new_m
+    out_tools = _mark_deep_with(tools, tags, pat, prefix, single_pass) if tools is not None else tools
+    changed = out_msgs is not None or out_tools is not tools
+    return (messages if out_msgs is None else out_msgs), out_tools, changed
 
 
 _THINK_MARK_RE = _LITERAL_UNMARK[1]

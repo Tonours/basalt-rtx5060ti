@@ -234,6 +234,7 @@ class ServiceRaw:
                 finally:
                     if live is not None:            # generation is over: answer now hears "finished" from here on
                         live.state = "finished"
+                    pending_totals = []
                     with self.status_lock:
                         if st.get("busy"):
                             last = dict(getattr(self.engine, "last", {}) or {}) \
@@ -242,6 +243,7 @@ class ServiceRaw:
                                 st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
                                 reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
                                 admitted=stamps.get("admitted"), kv_refused=kv_refused,
+                                pending_totals=pending_totals,
                             )
                         st["busy"] = False
                         st.pop("tail", None)
@@ -252,6 +254,8 @@ class ServiceRaw:
                             else:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
+                    for account, snap in pending_totals:
+                        account._write_totals(snap)
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)

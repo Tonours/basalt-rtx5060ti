@@ -162,6 +162,66 @@ class QuotedToolTags(unittest.TestCase):
         marked = _mark(out[0]["text"], self.tags)
         self.assertNotIn("<|im_end|>", marked)
 
+    def test_museglimmer_longest_first_single_pass_parity(self):
+        from serve.literal_tags import _can_single_pass
+        from serve.models.museglimmer import MuseGlimmer, OWN_TOKENS
+
+        tags = MuseGlimmer().literal_tags(list(OWN_TOKENS) + ["<|im_start|>", "<|im_end|>"])
+        self.assertTrue(_can_single_pass(tuple(tags.items())))
+        # Reverse containment and suffix-prefix inversion must still fall back to sequential replacement.
+        self.assertFalse(_can_single_pass((("<|", "\U000F0E01"), ("<|start|>", "\U000F0E02"))))
+        self.assertFalse(_can_single_pass((("bc", "\U000F0E01"), ("ab", "\U000F0E02"))))
+
+        def seq_mark(s, mapping):
+            for tag, mark in mapping.items():
+                s = s.replace(tag, mark)
+            return s
+
+        samples = [
+            "plain text without angle brackets",
+            "x < y && a < b",
+            "<| alone and <|start|> and <|<|start|> and <|start|><|",
+            "<|message|><|eom|><|eot|><|end_of_text|><|patch|><|video|><|",
+            "nested <think>foo <|bar|> <image> <video> </think> <tool_call></tool_call>",
+            "<||><|start|><||<|im_end|><|im_start|><|",
+        ]
+        for s in samples:
+            with self.subTest(sample=s[:32]):
+                got = _mark(s, tags)
+                self.assertEqual(got, seq_mark(s, tags))
+                restored, spans = unmark_think_literals(got, tags)
+                self.assertEqual(restored, s)
+                self.assertTrue(all(restored[a:b] in tags for a, b in spans))
+
+    def test_mark_think_literals_copy_on_write(self):
+        from serve.models.museglimmer import MuseGlimmer, OWN_TOKENS
+
+        tags = MuseGlimmer().literal_tags(list(OWN_TOKENS))
+        clean_user = {"role": "user", "content": [{"type": "text", "text": "hello world"}]}
+        tagged_user = {"role": "user", "content": [{"type": "text", "text": "prefix <|start|> suffix"}]}
+        clean_asst = {"role": "assistant", "content": "<think>clean</think>answer", "reasoning_content": "ok"}
+        tools = [{"type": "function", "function": {"name": "f", "description": "no tags here"}}]
+
+        # All-clean conversation returns original objects unchanged.
+        msgs_clean = [clean_user, clean_asst]
+        out_m, out_t, changed = mark_think_literals(msgs_clean, tools, tags)
+        self.assertFalse(changed)
+        self.assertIs(out_m, msgs_clean)
+        self.assertIs(out_t, tools)
+
+        # One tagged message copies only that message, preserving identity of untouched messages and tools.
+        msgs_mixed = [clean_user, clean_asst, tagged_user]
+        out_m, out_t, changed = mark_think_literals(msgs_mixed, tools, tags)
+        self.assertTrue(changed)
+        self.assertIsNot(out_m, msgs_mixed)
+        self.assertIs(out_m[0], clean_user)
+        self.assertIs(out_m[1], clean_asst)
+        self.assertIsNot(out_m[2], tagged_user)
+        self.assertIs(out_t, tools)
+        # Caller input was never mutated.
+        self.assertEqual(tagged_user["content"][0]["text"], "prefix <|start|> suffix")
+        self.assertNotIn("<|start|>", out_m[2]["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,7 +40,7 @@ class UnloadableEngine(MockEngine):
     def unload(self):
         self.running, self.unloaded = False, True
 
-    def restart(self):
+    def restart(self, tries=None):
         self.running, self.unloaded = True, False
         self.starts += 1
 
@@ -159,6 +159,30 @@ class SharingTheGpu(unittest.TestCase):
         self.svc.free_ram_mib = steady_ram
         self.svc.unload()
         self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(len(calls), 2)
+
+    def test_ram_reclaim_wait_skipped_on_initial_cold_boot(self):
+        calls = []
+        self.svc.RAM_RECLAIM_POLL_S = 0.05
+        self.svc.RAM_RECLAIM_MAX_S = 1.0
+        self.svc.free_ram_mib = lambda: (calls.append(1), 80000)[1]
+        self.engine.running = False
+        self.svc.booting = True
+        try:
+            self.svc._ensure_loaded()
+        finally:
+            self.svc.booting = False
+        self.assertTrue(self.engine.alive())
+        self.assertEqual(calls, [])
+
+        # A before_load hook may stop another consumer, so RAM reclaim wait still runs.
+        self.engine.running = False
+        self.svc.before_load = [sys.executable, "-c", "pass"]
+        self.svc.booting = True
+        try:
+            self.svc._ensure_loaded()
+        finally:
+            self.svc.booting = False
         self.assertEqual(len(calls), 2)
 
     def test_ram_reclaim_wait_aborts_when_stopping(self):

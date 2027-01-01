@@ -8,7 +8,10 @@ grammar: it answers at once and never opens a thinking block. Without any gramma
 {"kind": "text", "calls": <tools offered>, "think": false}."""
 from __future__ import annotations
 
+import collections
 import json
+import marshal
+import threading
 
 from serve.frontend import tool_choice_of
 
@@ -124,12 +127,34 @@ def unenforced(enabled: bool, response_format) -> bool:
     return kind in ("json_schema", "json_object") and grammar_spec(enabled, None, None, None, response_format) is None
 
 
+_ENGINE_KEY_CACHE_MAX = 64
+_engine_key_lock = threading.Lock()
+_engine_key_cache: collections.OrderedDict[bytes, str] = collections.OrderedDict()
+
+
 def engine_key(spec: dict | None) -> str:
     """The engine protocol's ` grammar=<JSON>`: compact, ASCII, no space (the line is split at spaces)."""
     if not spec:
         return ""
+    try:
+        cache_key = marshal.dumps(spec)
+    except ValueError:
+        cache_key = None
+    if cache_key is not None:
+        with _engine_key_lock:
+            cached = _engine_key_cache.get(cache_key)
+            if cached is not None:
+                _engine_key_cache.move_to_end(cache_key)
+                return cached
     text = json.dumps(spec, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-    return " grammar=" + text.replace(" ", "\\u0020")
+    out = " grammar=" + text.replace(" ", "\\u0020")
+    if cache_key is not None:
+        with _engine_key_lock:
+            _engine_key_cache[cache_key] = out
+            _engine_key_cache.move_to_end(cache_key)
+            if len(_engine_key_cache) > _ENGINE_KEY_CACHE_MAX:
+                _engine_key_cache.popitem(last=False)
+    return out
 
 
 def gprompt_key(gprompt) -> str:

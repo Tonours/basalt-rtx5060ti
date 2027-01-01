@@ -252,7 +252,7 @@ class ServiceCore:
 
     @tok.setter
     def tok(self, value) -> None:
-        self._tok, self._literals, self._stop_ids, self._marks = value, None, None, None
+        self._tok, self._literals, self._stop_ids, self._marks, self._wrap_up_cost_cache = value, None, None, None, None
         cache = getattr(self, "_prompt_prefix_cache", None)
         if cache is not None:
             cache.clear()
@@ -262,9 +262,14 @@ class ServiceCore:
         """Control token id -> the mark the Detokenizer writes for it: the dialect's tags its reply parser reads by id."""
         if self._marks is None:
             marks = {}
+            controls = getattr(self.tok, "control_tokens", None)
+            control_set = set(controls) if controls is not None else None
             for tag in self.dialect.marked_controls:
                 ids = self.tok.encode(tag, parse_special=True)
-                if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
+                if len(ids) != 1 or (
+                    (control_set is None or tag not in control_set)
+                    and ids == self.tok.encode(tag, parse_special=False)
+                ):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
                 marks[ids[0]] = self.dialect.control_mark(tag)
             self._marks = marks
@@ -384,6 +389,9 @@ class ServiceCore:
         self.started_at = time.time()
         self.totals_since = self.started_at
         self.status_lock = threading.Lock()
+        self._totals_io_lock = threading.Lock()
+        self._totals_seq = 0
+        self._totals_written_seq = 0
         self.monitor = Monitor(self)
         self.accounting = self
         self.live_lock = threading.Lock()               # one combined live line per LIVE_EVERY_S, whichever request is first
@@ -404,6 +412,7 @@ class ServiceCore:
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
+        self._wrap_up_cost_cache = None
         self._prompt_cache_lock = threading.Lock()
         self._prompt_prefix_cache = None
 
@@ -443,27 +452,44 @@ class ServiceCore:
                 if file_val is not None and isinstance(file_val, (int, float)):
                     setattr(self, field, float(file_val))
 
-    def _save_totals(self) -> None:
-        """Write the lifetime counters to disk after a request finishes.  Call with status_lock held."""
+    def _snapshot_totals(self) -> tuple[int, dict] | None:
+        """Snapshot the lifetime counters for disk persistence. Call with status_lock held."""
         if not self.totals_path or self._totals_broken:
+            return None
+        from serve.totals import totals_with_cost
+        snap = {"since": int(self.totals_since), "requests": self.requests_done, **self.totals}
+        totals_with_cost(snap, self.cost_input_per_million, self.cost_output_per_million,
+                         self.cost_cache_write_per_million, self.cost_cache_hit_per_million)
+        # Save the raw cache rates, not the resolved ones: a None rate stays null in the
+        # file so it does not override "same as input" on reload.
+        snap["cost_cache_write_per_million"] = self.cost_cache_write_per_million
+        snap["cost_cache_hit_per_million"] = self.cost_cache_hit_per_million
+        self._totals_seq += 1
+        return self._totals_seq, snap
+
+    def _write_totals(self, pending: tuple[int, dict] | None) -> None:
+        """Write a totals snapshot from `_snapshot_totals()` to disk without holding `status_lock`."""
+        if pending is None or not self.totals_path or self._totals_broken:
             return
-        from serve.totals import totals_write_file, totals_with_cost
-        try:
-            snap = {"since": int(self.totals_since), "requests": self.requests_done, **self.totals}
-            totals_with_cost(snap, self.cost_input_per_million, self.cost_output_per_million,
-                             self.cost_cache_write_per_million, self.cost_cache_hit_per_million)
-            # Save the raw cache rates, not the resolved ones: a None rate stays null in the
-            # file so it does not override "same as input" on reload.
-            snap["cost_cache_write_per_million"] = self.cost_cache_write_per_million
-            snap["cost_cache_hit_per_million"] = self.cost_cache_hit_per_million
-            totals_write_file(self.totals_path, snap)
-            self._totals_warned = False
-        except OSError as e:
-            # An open totals file can block replacement. Try again on the next request, never wait under status_lock.
-            self._totals_broken = not isinstance(e, PermissionError)
-            if self._totals_broken or not self._totals_warned:
-                self._totals_warned = True
-                print(f"[server] warning: could not write totals to {self.totals_path}: {e}", flush=True)
+        seq, snap = pending
+        from serve.totals import totals_write_file
+        with self._totals_io_lock:
+            if self._totals_broken or seq <= self._totals_written_seq:
+                return
+            try:
+                totals_write_file(self.totals_path, snap)
+                self._totals_written_seq = seq
+                self._totals_warned = False
+            except OSError as e:
+                # An open totals file can block replacement. Try again on the next request, never wait under status_lock.
+                self._totals_broken = not isinstance(e, PermissionError)
+                if self._totals_broken or not self._totals_warned:
+                    self._totals_warned = True
+                    print(f"[server] warning: could not write totals to {self.totals_path}: {e}", flush=True)
+
+    def _save_totals(self) -> None:
+        """Write the lifetime counters to disk. Call with status_lock held."""
+        self._write_totals(self._snapshot_totals())
 
     def reasoning_budget(self, req, *, use_default: bool = True) -> int | None:
         """The request's thinking budget in tokens, or None (0 or less: none); ValueError for a non-integer.
@@ -516,7 +542,16 @@ class ServiceCore:
     def wrap_up_cost(self) -> int:
         """The tokens of the wrap-up the server writes when thinking reaches its budget."""
         wrap_up = self.wrap_up_text()
-        return len(self.tok.encode(wrap_up + self.dialect.answer_lead_for(None), parse_special=True)) if wrap_up else 0
+        if not wrap_up:
+            return 0
+        text = wrap_up + self.dialect.answer_lead_for(None)
+        tok = self.tok
+        cached = getattr(self, "_wrap_up_cost_cache", None)
+        if cached is not None and cached[0] is tok and cached[1] == text:
+            return cached[2]
+        cost = len(tok.encode(text, parse_special=True))
+        self._wrap_up_cost_cache = (tok, text, cost)
+        return cost
 
     def wrap_up_fits(self, max_new: int) -> bool:
         """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with
