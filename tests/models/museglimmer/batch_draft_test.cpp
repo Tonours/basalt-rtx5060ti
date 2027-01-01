@@ -218,17 +218,17 @@ int main(int argc, char** argv) {
             next[i] = rows[i][last], next[j] = rows[j][last];
         }
     }
-    // Reject per-session row_tokens requests exceeding verify_rows() (16) before batch_take can overflow logits_.
+    // Reject per-session row_tokens requests exceeding verify_rows() before batch_take can overflow logits_.
     {
-        int32_t over_tok[17];
-        int32_t over_out[17] = {};
-        for (int k = 0; k < 17; ++k) over_tok[k] = 323;
+        const int over_n = s[0]->max_lookup_window() + 1;
+        std::vector<int32_t> over_tok((size_t) over_n, 323);
+        std::vector<int32_t> over_out((size_t) over_n, 0);
         model::DecodeRequest over[2] = {};
-        over[0].tokens = over_tok;
-        over[0].n_tokens = 17;
+        over[0].tokens = over_tok.data();
+        over[0].n_tokens = over_n;
         over[0].pos = pos[0];
-        over[0].row_tokens = over_out;
-        over[1].tokens = over_tok;
+        over[0].row_tokens = over_out.data();
+        over[1].tokens = over_tok.data();
         over[1].n_tokens = 1;
         over[1].pos = pos[1];
         over[1].next_token = &next[1];

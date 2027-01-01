@@ -10,9 +10,11 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/model/batch_window.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -316,6 +318,118 @@ int main(int argc, char** argv) {
             mg::decide_single_card_placement(p, all_weights, ws_bytes, res_bytes, conv_bytes, 1, true, te_bytes * 4);
         check(!mx8_tight.map_embd_host && mx8_tight.host_embedding == 0,
               "an MXFP8 pack cannot map a mismatched NVFP4 token_embd");
+
+        // verify_rows, Shared::R, zero-Shared-delta scratch accounting, and batch per-slot row clamping
+        // across sessions = 1, 2, 3, 4 (!split vs split).
+        {
+            mg::Pack stq_p;
+            stq_p.geo = g;
+            stq_p.geo.draft.layers = 5;
+            stq_p.geo.draft.block = mg::kRows;
+            stq_p.geo.draft.n_kv = 2;
+            stq_p.geo.draft.hd = 128;
+            stq_p.geo.draft.window = 2048;
+            stq_p.has_stq = stq_p.has_stq_trunk = true;
+
+            mg::Pack nv_p = stq_p;
+            nv_p.has_stq = nv_p.has_stq_trunk = false;
+
+            mg::Pack mx_p = nv_p;
+            mx_p.mx8 = true;
+
+            model::LoadRequest vreq;
+            vreq.draft = true;
+            vreq.spec = mg::kRows;
+            vreq.gpus.cards.resize(2);
+            vreq.gpus.cards[0].device = 0;
+            vreq.gpus.cards[1].device = 1;
+
+            const int exp_stq_single[5] = {0, 2 * mg::kRows, 2 * mg::kRows, 2 * mg::kRows, 2 * mg::kRows};
+            const int exp_nv_single[5]  = {0, mg::kLookupRows, 2 * mg::kRows, 2 * mg::kRows, 2 * mg::kRows};
+            const int exp_split[5]      = {0, mg::kLookupRows, mg::kRows, mg::kRows, mg::kRows};
+            const int exp_shared_stq[5] = {0, 32, 32, 48, 64};
+            const int exp_shared_nv[5]  = {0, 64, 32, 48, 64};
+
+            for (int s = 1; s <= 4; ++s) {
+                vreq.sessions = s;
+                const int vr_stq = mg::verify_rows(stq_p, vreq, false);
+                const int vr_stq_sp = mg::verify_rows(stq_p, vreq, true);
+                const int vr_nv = mg::verify_rows(nv_p, vreq, false);
+                const int vr_nv_sp = mg::verify_rows(nv_p, vreq, true);
+                const int vr_mx = mg::verify_rows(mx_p, vreq, false);
+                const int vr_mx_sp = mg::verify_rows(mx_p, vreq, true);
+                check(vr_stq == exp_stq_single[s] && vr_stq_sp == exp_split[s],
+                      "STQ verify_rows matches single-card 32-row and split widths across sessions 1..4");
+                check(vr_nv == exp_nv_single[s] && vr_nv_sp == exp_split[s],
+                      "NVFP4 verify_rows matches single-card 64/32-row and split widths across sessions 1..4");
+                check(vr_mx == mg::kRows && vr_mx_sp == mg::kRows,
+                      "MXFP8 verify_rows stays at kRows across sessions 1..4");
+
+                const int r_stq = std::max(vr_stq, mg::window_rows(s));
+                const int r_nv = std::max(vr_nv, mg::window_rows(s));
+                const int r_sp = std::max(vr_stq_sp, mg::window_rows(s));
+                check(r_stq == exp_shared_stq[s] && r_nv == exp_shared_nv[s] && r_sp == exp_shared_nv[s],
+                      "Shared::R matches max(verify_rows, window_rows(sessions)) across sessions 1..4");
+
+                // Per-slot lookup clamping and BatchWindow packing for active slot counts 1..s.
+                int32_t dummy_tok[mg::kBatchRows] = {};
+                for (int act = 1; act <= s; ++act) {
+                    const int even = r_stq / act;
+                    const int slot_room = act == 1 ? r_stq
+                                        : act <= 3 ? (even >= 2 && r_stq % act != 0 ? even + 1 : even)
+                                                   : 5;
+                    const int most = std::min(mg::kRows, slot_room);
+                    const int t_single = spec::SuffixDrafter::lookup_rows(most, vr_stq, slot_room, true, false);
+                    const int t_split = spec::SuffixDrafter::lookup_rows(most, vr_stq_sp, slot_room, true, false);
+                    check(t_single <= vr_stq && t_single <= slot_room,
+                          "single-card per-slot lookup rows clamp within verify_rows and slot budget");
+                    check(t_split <= vr_stq_sp && (s == 1 || t_split <= mg::kRows),
+                          "multi-slot split per-slot lookup rows stay clamped to kRows");
+                    if (s == 3 && act == 2)
+                        check(t_single == 24 && 2 * t_single == r_stq,
+                              "2 active slots at sessions=3 verify up to T=24 each within Shared::R=48");
+                    if (s == 4 && act == 2)
+                        check(t_single == 32 && 2 * t_single == r_stq,
+                              "2 active slots at sessions=4 verify up to T=32 each within Shared::R=64");
+
+                    if (act >= 2) {
+                        std::vector<model::DecodeRequest> reqs((size_t) act);
+                        int left = r_stq;
+                        for (int i = 0; i < act; ++i) {
+                            const int rest = act - i;
+                            const int fair = std::min(t_single, (left + rest - 1) / rest);
+                            reqs[(size_t) i].tokens = dummy_tok;
+                            reqs[(size_t) i].n_tokens = fair;
+                            reqs[(size_t) i].pos = 0;
+                            left -= fair;
+                        }
+                        model::BatchWindow bw;
+                        std::string berr;
+                        check(bw.build(reqs.data(), act, r_stq, want, berr) && bw.rows <= r_stq,
+                              "clamped multi-slot batch windows fit within Shared::R capacity");
+                    }
+                }
+            }
+
+            // Shared workspace grows by zero bytes when raising rows from 16 to 32 at sessions >= 2;
+            // only per-session own buffers and pooled fixed logits grow linearly with sessions.
+            mg::Pack cpu_p = mx_p;
+            cpu_p.geo.draft = {};
+            const uint64_t own_delta_1 =
+                (mg::attach_bytes(cpu_p, want, mg::KvType::I8, 2, false, 2 * mg::kRows) -
+                 mg::attach_bytes(cpu_p, want, mg::KvType::I8, 2, false, mg::kRows)) / 2;
+            for (int s : {2, 3, 4}) {
+                const uint64_t delta_s =
+                    mg::attach_bytes(cpu_p, want, mg::KvType::I8, s, false, 2 * mg::kRows) -
+                    mg::attach_bytes(cpu_p, want, mg::KvType::I8, s, false, mg::kRows);
+                check(own_delta_1 > 0 && delta_s == (uint64_t) s * own_delta_1,
+                      "verify_rows=32 adds zero Shared workspace bytes for sessions=2..4");
+            }
+            const uint64_t fixed_delta =
+                mg::pool_fixed_bytes(stq_p.geo, true, 2 * mg::kRows) - mg::pool_fixed_bytes(stq_p.geo, true, mg::kRows);
+            check(fixed_delta == (uint64_t) mg::kRows * (uint64_t) g.n_vocab * 4,
+                  "pool_fixed_bytes delta for verify_rows=32 equals 16 vocab logit rows per active session");
+        }
     }
     if (!pack.empty()) {
         mg::Pack real;
