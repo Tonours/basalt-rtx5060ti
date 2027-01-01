@@ -327,6 +327,118 @@ __device__ __forceinline__ void plan_64(int tid, int n_tok, const ResidentPlanAr
     }
     if (tid == 0) o.finish(groups, ne, n);
 }
+template <int NE_MAX>
+struct Plan256Smem {
+    int32_t ids[256];
+    uint8_t cnt[NE_MAX];
+    uint8_t first[NE_MAX];
+    uint8_t rank[256];
+    int32_t ent[NE_MAX];
+    int32_t wg[8], we[8];
+    unsigned bad_w[8];
+    int32_t tot_g, tot_e;
+};
+// Eight-warp plan for n_tok * KT <= 256 (one thread per entry). Splits groups at kGroupMaxEntries for
+// ResidentPlan and keeps one group per expert for DmPlan. Called by all 256 threads after s.ids[0..n-1]
+// and s.cnt[0..NE_MAX-1]==0 are visible.
+template <int KT, int BITS, int NE_MAX>
+__device__ __forceinline__ void plan_256(int tid, int n_tok, const ResidentPlanArgs& p, Plan256Smem<NE_MAX>& s) {
+    const int n = n_tok * KT;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int x = tid < n ? s.ids[tid] : -1;
+    const int32_t slot = tid < n && x >= 0 && x < p.n_expert ? p.res[x] : -1;
+    if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[x], 1u);
+    const bool dm = p.dm_plan != nullptr;
+    const bool hit = tid < n && slot >= 0;
+    const unsigned bad_ballot = __ballot_sync(0xffffffffu, tid < n && slot < 0);
+    if (lane == 0) s.bad_w[warp] = bad_ballot;
+    if (dm && tid < n) {
+        p.dm_plan->kind[tid] = hit ? 0 : -1;
+        if (!hit) s.ids[tid] = -1;
+    }
+    __syncthreads();
+    if (!dm) {
+        unsigned any_bad = 0u;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) any_bad |= s.bad_w[w];
+        if (any_bad != 0u) {
+            if (tid == 0) {
+                p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+                if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+            }
+            return;
+        }
+    }
+    if (tid < 32) {
+        for (int c = 0; c < n; c += 32) {
+            const int j = c + tid;
+            const int ex = j < n ? s.ids[j] : -1;
+            unsigned same = __ballot_sync(0xffffffffu, ex >= 0);
+#pragma unroll
+            for (int bit = 0; bit < BITS; ++bit) {
+                const unsigned set = __ballot_sync(0xffffffffu, (ex >> bit) & 1);
+                same &= (ex >> bit) & 1 ? set : ~set;
+            }
+            if (ex >= 0) {
+                const int base = (int) s.cnt[ex];
+                const int r = base + __popc(same & ((1u << tid) - 1u));
+                s.rank[j] = (uint8_t) r;
+                if (r == 0) s.first[ex] = (uint8_t) j;
+                __syncwarp(same);
+                if (tid == __ffs(same) - 1) s.cnt[ex] = (uint8_t) (base + __popc(same));
+            }
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+    const bool is_first = hit && (int) s.first[x] == tid;
+    const int cnt_mine = is_first ? (int) s.cnt[x] : 0;
+    const int wg_mine = is_first ? (dm ? 1 : (cnt_mine + kGroupMaxEntries - 1) / kGroupMaxEntries) : 0;
+    const int we_mine = cnt_mine;
+    int ig = wg_mine, ie = we_mine;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int vg = __shfl_up_sync(0xffffffffu, ig, o);
+        const int ve = __shfl_up_sync(0xffffffffu, ie, o);
+        if (lane >= o) { ig += vg; ie += ve; }
+    }
+    if (lane == 31) { s.wg[warp] = ig; s.we[warp] = ie; }
+    __syncthreads();
+    if (warp == 0) {
+        int g = lane < 8 ? s.wg[lane] : 0;
+        int e = lane < 8 ? s.we[lane] : 0;
+        const int g_in = g, e_in = e;
+#pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            const int vg = __shfl_up_sync(0xffffffffu, g, o);
+            const int ve = __shfl_up_sync(0xffffffffu, e, o);
+            if (lane >= o) { g += vg; e += ve; }
+        }
+        if (lane < 8) { s.wg[lane] = g - g_in; s.we[lane] = e - e_in; }
+        if (lane == 7) { s.tot_g = g; s.tot_e = e; }
+    }
+    __syncthreads();
+    const int base_g = s.wg[warp] + ig - wg_mine;
+    const int base_e = s.we[warp] + ie - we_mine;
+    const int groups = s.tot_g;
+    const int ne = s.tot_e;
+    const PlanOut o = PlanOut::of(p);
+    if (is_first) {
+        s.ent[x] = base_e;
+        const unsigned long long sp = PlanOut::slot_ptr(p, slot);
+        for (int q = 0; q < wg_mine; ++q) {
+            o.ptr[base_g + q] = sp;
+            o.start[base_g + q] = base_e + q * kGroupMaxEntries;
+        }
+    }
+    __syncthreads();
+    if (hit) {
+        const int at = s.ent[x] + (int) s.rank[tid];
+        o.dst[at] = tid;
+        o.tok[at] = tid / KT;
+    }
+    if (tid == 0) o.finish(groups, ne, n);
+}
 // The window's rows routed by the warps of one block (warp w takes rows w, w + 32, ...), then the block plans them
 // (resident_plan's kernel, the same plan): one launch where there were two
 template <int REG, int KT, bool NORM>
@@ -376,10 +488,11 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
                                              int n_tok, ResidentPlanArgs p,
                                              uint32_t* done_ctr) {
     constexpr int N_IN = 2048, NE = 256, KT = 8;
-    constexpr int P = R * NT;
+    constexpr int TILE_T = NT > 8 ? 8 : NT;
+    constexpr int P = R * TILE_T;
     constexpr int SHIFT = (P == 32) ? 0 : (P == 16) ? 1 : (P == 8) ? 2 : (P == 4) ? 3 : 4;
     static_assert(R == 4, "256 router rows in 64 blocks plus 1 shared-gate block");
-    static_assert(NT == 1 || NT == 4 || NT == 8, "instantiated for NT in {1, 4, 8}");
+    static_assert(NT == 1 || NT == 4 || NT == 8 || NT == 32, "instantiated for NT in {1, 4, 8, 32}");
     const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
     // The extra blocks pack one quarter row each beside the router. Only the projection blocks
     // contribute to the last-block counter. The following tile launch waits for both.
@@ -429,45 +542,52 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
     }
     pdl_wait();
 #endif
-    float acc[P];
-#pragma unroll
-    for (int i = 0; i < P; ++i) acc[i] = 0.0f;
-#pragma unroll
-    for (int ii = 0; ii < 4; ++ii) {
-        float2 in[NT];
-#pragma unroll
-        for (int k = 0; k < NT; ++k)
-            in[k] = (NT == 1 || k < n_tok) ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + ii * 256]
-                                           : make_float2(0.f, 0.f);
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            if (is_sh && r > 0) break;
-            const float a = f32_from_bf16((uint16_t) wd[r][ii]);
-            const float b = f32_from_bf16((uint16_t) (wd[r][ii] >> 16));
-#pragma unroll
-            for (int k = 0; k < NT; ++k) {
-                acc[r * NT + k] = __fmaf_rn(a, in[k].x, acc[r * NT + k]);
-                acc[r * NT + k] = __fmaf_rn(b, in[k].y, acc[r * NT + k]);
-            }
-        }
-    }
     __shared__ float partials[P][9];
     __shared__ bool is_last;
-    const float rs = mmvf_reduce_scatter<P>(acc, lane);
-    if ((lane & ((1 << SHIFT) - 1)) == 0) partials[lane >> SHIFT][warp] = rs;
-    __syncthreads();
-    if (warp == 0) {
-        if (lane < P) {
+    // Process up to 8 tokens per chunk while reusing the preloaded weights from registers.
+    for (int k0 = 0; k0 < (NT <= 8 ? 1 : n_tok); k0 += TILE_T) {
+        float acc[P];
+#pragma unroll
+        for (int i = 0; i < P; ++i) acc[i] = 0.0f;
+#pragma unroll
+        for (int ii = 0; ii < 4; ++ii) {
+            float2 in[TILE_T];
+#pragma unroll
+            for (int k = 0; k < TILE_T; ++k)
+                in[k] = (NT == 1 || k0 + k < n_tok)
+                            ? reinterpret_cast<const float2*>(x + (size_t) (k0 + k) * ldx)[t + ii * 256]
+                            : make_float2(0.f, 0.f);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (is_sh && r > 0) break;
+                const float a = f32_from_bf16((uint16_t) wd[r][ii]);
+                const float b = f32_from_bf16((uint16_t) (wd[r][ii] >> 16));
+#pragma unroll
+                for (int k = 0; k < TILE_T; ++k) {
+                    acc[r * TILE_T + k] = __fmaf_rn(a, in[k].x, acc[r * TILE_T + k]);
+                    acc[r * TILE_T + k] = __fmaf_rn(b, in[k].y, acc[r * TILE_T + k]);
+                }
+            }
+        }
+        const float rs = mmvf_reduce_scatter<P>(acc, lane);
+        if ((lane & ((1 << SHIFT) - 1)) == 0) partials[lane >> SHIFT][warp] = rs;
+        __syncthreads();
+        if (warp == 0 && lane < P) {
             float q[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) q[i] = partials[lane][i] + 0.0f;
             const float e = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
-            const int r = lane / NT, k = lane % NT;
-            if (NT == 1 || k < n_tok) {
-                if (!is_sh) logits[(size_t) k * NE + (size_t) blockIdx.x * R + r] = e;
-                else if (r == 0) sh_g[k] = p.sh_sigmoid ? __fdividef(1.0f, 1.0f + __expf(-e)) : e;
+            const int r = lane / TILE_T, k = lane % TILE_T;
+            if (NT == 1 || k0 + k < n_tok) {
+                if (!is_sh) logits[(size_t) (k0 + k) * NE + (size_t) blockIdx.x * R + r] = e;
+                else if (r == 0) sh_g[k0 + k] = p.sh_sigmoid ? __fdividef(1.0f, 1.0f + __expf(-e)) : e;
             }
         }
+        if constexpr (NT > 8) {
+            if (k0 + TILE_T < n_tok) __syncthreads();
+        }
+    }
+    if (warp == 0) {
         __threadfence();
         __syncwarp();
         if (lane == 0) {
@@ -561,7 +681,7 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
             }
             if (lane == 0) o.finish(__popc(firsts), dm ? __popc(hit_mask) : n, n);
         }
-    } else {
+    } else if constexpr (NT == 8) {
         __shared__ Plan64Smem<NE> s_plan;
         s_plan.cnt[t] = 0;
         if (warp < n_tok) {
@@ -572,6 +692,17 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
         }
         __syncthreads();
         if (t < 64) plan_64<KT, 8, NE>(t, n_tok, p, s_plan);
+    } else {
+        __shared__ Plan256Smem<NE> s_plan;
+        s_plan.cnt[t] = 0;
+        for (int tok = warp; tok < n_tok; tok += 8) {
+            route_row_fast<8, KT, NORM, true>(logits + (size_t) tok * NE,
+                                              ids + (size_t) tok * KT,
+                                              weights + (size_t) tok * KT,
+                                              lane, s_plan.ids + tok * KT);
+        }
+        __syncthreads();
+        plan_256<KT, 8, NE>(t, n_tok, p, s_plan);
     }
 }
 // One token: route_plan's output for n_tok == 1 from one warp. The picks are distinct experts, so every expert has one entry
@@ -875,7 +1006,7 @@ void native_router_pair_plan_2048(const float* x, int64_t ldx, const uint16_t* w
                                   const uint16_t* w_sh, float* sh_g, int32_t* ids, float* weights,
                                   int n_tok, bool norm, const ResidentPlanArgs& plan,
                                   uint32_t* done_ctr, void* stream) {
-    if (!stream || n_tok < 1 || n_tok > 8 || (ldx & 1) != 0 || !x || !w_router || !w_sh || !logits || !sh_g ||
+    if (!stream || n_tok < 1 || n_tok > 32 || (ldx & 1) != 0 || !x || !w_router || !w_sh || !logits || !sh_g ||
         !ids || !weights || ((plan.plan == nullptr) == (plan.dm_plan == nullptr)) || !plan.res || !done_ctr ||
         plan.n_expert != 256 ||
         (reinterpret_cast<uintptr_t>(plan.xh) & 3u) != 0 ||
@@ -886,7 +1017,9 @@ void native_router_pair_plan_2048(const float* x, int64_t ldx, const uint16_t* w
                   ? (norm ? router_pair_plan_2048_kernel<4, 1, true, 4> : router_pair_plan_2048_kernel<4, 1, false, 4>)
               : (n_tok <= 4)
                   ? (norm ? router_pair_plan_2048_kernel<4, 4, true, 4> : router_pair_plan_2048_kernel<4, 4, false, 4>)
-                  : (norm ? router_pair_plan_2048_kernel<4, 8, true, 2> : router_pair_plan_2048_kernel<4, 8, false, 2>);
+              : (n_tok <= 8)
+                  ? (norm ? router_pair_plan_2048_kernel<4, 8, true, 2> : router_pair_plan_2048_kernel<4, 8, false, 2>)
+                  : (norm ? router_pair_plan_2048_kernel<4, 32, true, 2> : router_pair_plan_2048_kernel<4, 32, false, 2>);
     launch_pdl(fn, dim3(65 + (plan.xh ? n_tok * 4 : 0)), dim3(256), 0, static_cast<cudaStream_t>(stream), x, ldx,
                w_router, logits, w_sh, sh_g, ids, weights, n_tok, plan, done_ctr);
     const auto error = cudaGetLastError();
