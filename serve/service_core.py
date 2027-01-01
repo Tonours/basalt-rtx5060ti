@@ -267,8 +267,8 @@ class ServiceCore:
             for tag in self.dialect.marked_controls:
                 ids = self.tok.encode(tag, parse_special=True)
                 if len(ids) != 1 or (
-                    tag not in control_set if control_set is not None
-                    else ids == self.tok.encode(tag, parse_special=False)
+                    (control_set is None or tag not in control_set)
+                    and ids == self.tok.encode(tag, parse_special=False)
                 ):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
                 marks[ids[0]] = self.dialect.control_mark(tag)
