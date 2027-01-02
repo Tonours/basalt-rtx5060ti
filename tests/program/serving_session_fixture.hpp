@@ -29,6 +29,7 @@ struct Session final : basalt::model::ModelSession {
     const void* owner;
     Counts& counts;
     bool copying, eligible = true, sharing_prefixes = true;
+    int64_t checkpoint_rows_ = 0;
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
     int window_rows_ = 0;
@@ -165,6 +166,7 @@ struct Session final : basalt::model::ModelSession {
     }
     bool copies_cells() const override { return copying; }
     bool shares_prompt_prefixes() const override { return sharing_prefixes; }
+    int64_t prompt_checkpoint_rows() const override { return checkpoint_rows_; }
     bool streams_cells() const override { return true; }
     Result restore_cells_read(const std::vector<basalt::core::ConversationKv>& kv,
                               basalt::core::ConversationKvRead& reader, int64_t positions) override {

@@ -185,6 +185,56 @@ bool check_keep_between_loan() {
         return false;
     return true;
 }
+
+bool check_prefix_sharing_and_stride() {
+    using basalt::models::qwen4exp::serve::prompt_checkpoint_stride;
+    using basalt::models::qwen4exp::serve::prompt_prefix_sharing_enabled;
+
+    // Dense and TP modes always share prefixes.
+    if (!prompt_prefix_sharing_enabled(0, false, false, 0) || !prompt_prefix_sharing_enabled(256, true, true, 0))
+        return false;
+    // Single-card and layer-split MoE (full-resident or spilled) share prefixes when the prompt path is ready.
+    if (!prompt_prefix_sharing_enabled(256, false, false, 16384)) return false;
+    if (!prompt_prefix_sharing_enabled(256, false, false, 8192)) return false;
+    // Prompt-split mode and uninitialized prompt paths disable mid-prompt prefix cuts.
+    if (prompt_prefix_sharing_enabled(256, false, true, 16384)) return false;
+    if (prompt_prefix_sharing_enabled(256, false, false, 0)) return false;
+
+    // Periodic stride checkpoints stay disabled when --prompt-cache-every is 0 or negative, or on splits.
+    if (prompt_checkpoint_stride(0, false, false, false, 16384, 8192) != 0) return false;
+    if (prompt_checkpoint_stride(-1, false, false, false, 16384, 8192) != 0) return false;
+    if (prompt_checkpoint_stride(16384, true, false, false, 16384, 2048) != 0) return false;
+    if (prompt_checkpoint_stride(16384, false, true, false, 16384, 2048) != 0) return false;
+    if (prompt_checkpoint_stride(16384, false, false, false, 0, 2048) != 0) return false;
+
+    // Full residency honors --prompt-cache-every directly.
+    if (prompt_checkpoint_stride(2048, false, false, true, 16384, 2048) != 2048) return false;
+    if (prompt_checkpoint_stride(2049, false, false, true, 16384, 2048) != 2049) return false;
+
+    // Spilled single-card aligns --prompt-cache-every up to whole streamed chunks, >= 2 * stream_all_min.
+    if (prompt_checkpoint_stride(2048, false, false, false, 16384, 8192) != 16384) return false;
+    if (prompt_checkpoint_stride(4096, false, false, false, 16384, 8192) != 16384) return false;
+    if (prompt_checkpoint_stride(16384, false, false, false, 16384, 8192) != 16384) return false;
+    if (prompt_checkpoint_stride(16385, false, false, false, 16384, 8192) != 32768) return false;
+    if (prompt_checkpoint_stride(32768, false, false, false, 16384, 8192) != 32768) return false;
+    if (prompt_checkpoint_stride(65536, false, false, false, 16384, 2048) != 65536) return false;
+
+    // Slow-link stream_all_min raises the unit to a multiple of chunk whose half-stride stays >= stream_all_min.
+    if (prompt_checkpoint_stride(8192, false, false, false, 8192, 8192) != 16384) return false;
+    if (prompt_checkpoint_stride(8192, false, false, false, 8192, 2048) != 8192) return false;
+    if (prompt_checkpoint_stride(16384, false, false, false, 16384, 16384) != 32768) return false;
+    if (prompt_checkpoint_stride(2048, false, false, false, 2048, 2048) != 4096) return false;
+
+    // Non-power-of-two chunk sizes keep exact chunk alignment without fragmenting chunks.
+    if (prompt_checkpoint_stride(4096, false, false, false, 12288, 4096) != 12288) return false;
+    if (prompt_checkpoint_stride(16384, false, false, false, 12288, 4096) != 24576) return false;
+    if (prompt_checkpoint_stride(4096, false, false, false, 12288, 8192) != 24576) return false;
+
+    // Overflow guard on extreme inputs.
+    const int64_t huge = prompt_checkpoint_stride(std::numeric_limits<int64_t>::max(), false, false, false, 16384, 2048);
+    if (huge <= 0 || huge % 16384 != 0) return false;
+    return true;
+}
 }  // namespace
 
 // Model the row address at capture time, not the contents of the position table.
@@ -200,6 +250,10 @@ int main() {
     }
     if (!check_keep_between_loan()) {
         std::fprintf(stderr, "between-rounds loan retention guard failed\n");
+        return 1;
+    }
+    if (!check_prefix_sharing_and_stride()) {
+        std::fprintf(stderr, "prefix sharing or periodic stride alignment guard failed\n");
         return 1;
     }
     constexpr int offset = 64, cell = 7;

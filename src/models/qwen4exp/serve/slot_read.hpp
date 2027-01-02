@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace basalt::models::qwen4exp::serve {
@@ -73,6 +74,32 @@ constexpr bool keep_between_loan(bool reproducible, bool diag_fixed_experts, int
     return !reproducible && !diag_fixed_experts && adapt_swaps > 0 && !turns && !has_stages && !has_peer &&
            !has_xpeers && !tp_active && !no_pool && loan_cpu_misses && n_parts == 1 && has_lent && !has_own &&
            lent_in_ram;
+}
+
+// Whether mid-prompt shared-prefix cuts (`shared_prompt_cuts` / `PHEAD`) are enabled.
+// Multi-GPU prompt splits overlap chunks across tier cards and keep their pipeline whole;
+// single-card and layer-split serving (full-resident or spilled) share prefixes via COW KV.
+constexpr bool prompt_prefix_sharing_enabled(int64_t n_expert, bool tp_active, bool split_ready, int64_t read_cap) {
+    if (n_expert <= 0 || tp_active) return true;
+    return !split_ready && read_cap > 0;
+}
+
+// Periodic stride checkpoint spacing (`--prompt-cache-every`) for a prompt read.
+// Multi-stage layer splits and prompt splits keep their reads uncut (0). Full-residency single-card starts honor
+// `every` directly. Spilled single-card starts round `every` up to a multiple of `chunk` at least `2 * stream_all_min`
+// so periodic stops do not fragment streamed chunks or leave short tails below the streamed expert threshold.
+constexpr int64_t prompt_checkpoint_stride(int64_t every, bool has_stages, bool split_ready, bool all_resident,
+                                           int64_t chunk, int64_t stream_all_min) {
+    if (every <= 0 || has_stages || split_ready) return 0;
+    if (all_resident) return every;
+    if (chunk <= 0) return 0;
+    const int64_t max_i64 = std::numeric_limits<int64_t>::max();
+    const int64_t min_half = std::max<int64_t>(stream_all_min, 0);
+    const int64_t min_stride = min_half > max_i64 / 2 ? max_i64 : std::max<int64_t>(chunk, 2 * min_half);
+    const int64_t unit_chunks = (min_stride - 1) / chunk + 1;
+    const int64_t unit = unit_chunks > max_i64 / chunk ? (max_i64 / chunk) * chunk : unit_chunks * chunk;
+    const int64_t steps = (every - 1) / unit + 1;
+    return steps > max_i64 / unit ? (max_i64 / unit) * unit : steps * unit;
 }
 
 }  // namespace basalt::models::qwen4exp::serve
