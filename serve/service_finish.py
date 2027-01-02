@@ -67,34 +67,36 @@ class ServiceFinish:
         pending_totals = []
         try:
             with self.status_lock:
-                if st.get("busy"):
-                    # Only a new DONE populates pass_counts. Leave the engine's own last pass intact.
-                    last = dict(getattr(self.engine, "last", None) or {}) if st["pass_counts"] else {}
-                    last.update(st["pass_counts"])
-                    if (st.get("passes") or 0) > 1 and last.get("decode_ms") is not None:
-                        last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
-                    timings = self._finish_request(
-                        st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
-                        reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
-                        admitted=admitted, kv_refused=kv_refused, pending_totals=pending_totals,
-                    )
-                    if cut_thinking:
-                        print("[server] warning: max tokens reached while thinking, no answer "
-                              "(set reasoning_budget_tokens, or start with --reasoning-budget-tokens)",
-                              flush=True)
-                    if raw_ids:
-                        print(f"[server] raw: {self.tok.decode(raw_ids)!r}", flush=True)
-                st["busy"] = False
-                st.pop("tail", None)                     # drop the tail once done
-                st.pop("tool", None)
-                if par:
-                    self.live_reqs.pop(id(st), None)
-                    if self.live_reqs:              # the newest request still running
-                        self.status.update(list(self.live_reqs.values())[-1][0])
-                    else:
-                        self.status.update(busy=False)
-                        self.status.pop("tail", None)
-                        self.status.pop("tool", None)
+                try:
+                    if st.get("busy"):
+                        # Only a new DONE populates pass_counts. Leave the engine's own last pass intact.
+                        last = dict(getattr(self.engine, "last", None) or {}) if st["pass_counts"] else {}
+                        last.update(st["pass_counts"])
+                        if (st.get("passes") or 0) > 1 and last.get("decode_ms") is not None:
+                            last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
+                        timings = self._finish_request(
+                            st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
+                            reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
+                            admitted=admitted, kv_refused=kv_refused, pending_totals=pending_totals,
+                        )
+                        if cut_thinking:
+                            print("[server] warning: max tokens reached while thinking, no answer "
+                                  "(set reasoning_budget_tokens, or start with --reasoning-budget-tokens)",
+                                  flush=True)
+                        if raw_ids:
+                            print(f"[server] raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                finally:
+                    st["busy"] = False
+                    st.pop("tail", None)                     # drop the tail once done
+                    st.pop("tool", None)
+                    if par:
+                        self.live_reqs.pop(id(st), None)
+                        if self.live_reqs:              # the newest request still running
+                            self.status.update(list(self.live_reqs.values())[-1][0])
+                        else:
+                            self.status.update(busy=False)
+                            self.status.pop("tail", None)
+                            self.status.pop("tool", None)
         finally:
             for account, snap in pending_totals:
                 account._write_totals(snap)

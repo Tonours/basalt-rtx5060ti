@@ -307,12 +307,19 @@ class TotalsUptime(unittest.TestCase):
     def test_settle_request_flushes_totals_even_when_logging_raises(self):
         import threading
         with patch("builtins.print", side_effect=BrokenPipeError("pipe closed")):
-            st = {"busy": True, "started": time.time(), "pass_counts": {}}
+            st = {"busy": True, "started": time.time(), "pass_counts": {}, "tail": "x", "tool": "y"}
+            self.service.live_reqs[id(st)] = (st, threading.Event())
+            self.service.status.update(busy=True, tail="x", tool="y")
             with self.assertRaises(BrokenPipeError):
                 self.service._settle_request(
-                    st, False, "/v1/chat/completions", ids=[1, 2, 3], n=4, finish="stop",
+                    st, True, "/v1/chat/completions", ids=[1, 2, 3], n=4, finish="stop",
                     cancel=threading.Event(), before=None, reused0=None, prompt_ms0=None,
                     arrived=time.time(), admitted=time.time(), kv_refused=None,
                     cut_thinking=False, raw_ids=None,
                 )
         self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["requests"], 13)
+        self.assertFalse(st["busy"])
+        self.assertNotIn("tail", st)
+        self.assertNotIn("tool", st)
+        self.assertNotIn(id(st), self.service.live_reqs)
+        self.assertFalse(self.service.status["busy"])
