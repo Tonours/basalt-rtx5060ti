@@ -26,7 +26,7 @@ import tempfile
 
 KERNEL_KB = 700
 OBJECT_KB = 5500
-TOTAL_MB = 130
+TOTAL_MB = 155   # +25 MB headroom for glimmer-opt-v23 specialized STQ decode TUs (144.6 MB total on full all-model build)
 # Kernels that hold every expert format on purpose: they stay on the card for a whole decode window (KB).
 WINDOW_KERNELS = {"dm_peer_kernel": 3300}
 
