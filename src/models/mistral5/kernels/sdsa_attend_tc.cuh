@@ -88,11 +88,18 @@ __device__ __forceinline__ void tc_mma_u8s8(int32_t (&c)[4], const uint32_t (&a)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 __device__ __forceinline__ void tc_mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    // Block-scaled FP8 with unit UE8M0 scale (0x7f == 1.0 exact) avoids the plain FP8
+    // FP32-accum half-rate cap on sm_120a (2048 vs 1024 FLOP/cycle/SM), matching sdsa_scores.cuh.
+    constexpr unsigned kUnitScale = 0x7Fu;
+    constexpr unsigned short kZero = 0;
     asm volatile(
-        "mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
+        "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
+        "{%10}, {%11,%12}, {%13}, {%14,%15};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
+          "r"(kUnitScale), "h"(kZero), "h"(kZero), "r"(kUnitScale), "h"(kZero), "h"(kZero));
 }
 #endif
 
