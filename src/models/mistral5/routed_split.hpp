@@ -323,6 +323,36 @@ inline double routed_measured_card_layer_ms(int rows, double card_ms, double car
     return fixed + slope * (double) rows;
 }
 
+/// Minimum row count to dispatch routed activation quantization across the CPU pool (chunked by `kRoutedQuantChunk`).
+inline constexpr int kRoutedQuantParallelRows = 64;
+inline constexpr int kRoutedQuantChunk = 16;
+
+/// Quantize flagged rows (`quant[r] != 0`) over `[0, rows)` via `quant_row(r)`, dispatching chunks of
+/// `kRoutedQuantChunk` rows through `parallel_for(n_chunks, fn, ctx)` once `rows >= kRoutedQuantParallelRows`.
+template <class ParallelFor, class QuantRow>
+inline void routed_quant_rows(int rows, const char* quant, ParallelFor&& parallel_for, QuantRow&& quant_row) {
+    if (rows <= 0) return;
+    if (rows < kRoutedQuantParallelRows) {
+        for (int r = 0; r < rows; ++r)
+            if (quant[(size_t) r]) quant_row(r);
+        return;
+    }
+    struct Ctx {
+        const char* quant;
+        int rows;
+        QuantRow* fn;
+    } ctx{quant, rows, &quant_row};
+    auto chunk_fn = [](void* p, int block) {
+        const auto& c = *static_cast<const Ctx*>(p);
+        const int r0 = block * kRoutedQuantChunk;
+        const int r1 = std::min(c.rows, r0 + kRoutedQuantChunk);
+        for (int r = r0; r < r1; ++r)
+            if (c.quant[(size_t) r]) (*c.fn)(r);
+    };
+    const int blocks = (rows + kRoutedQuantChunk - 1) / kRoutedQuantChunk;
+    parallel_for(blocks, chunk_fn, &ctx);
+}
+
 /// Whether a routed read is expected to take less than a pass that copies every off-card expert in. All in milliseconds, summed over
 /// the layers: `split`, the link and the pool side by side; `card`, the card's work until the choices are back, or its upper bound
 /// from a pass (negative: neither yet, then taken as long as the split); `copies`, a pass's copies, which the card's work of a pass

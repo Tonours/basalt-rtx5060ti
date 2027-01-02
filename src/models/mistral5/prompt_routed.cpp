@@ -533,8 +533,12 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         // (a system out of threads runs it when the merge asks for it)
         cpu_fut_ = std::async(std::launch::async | std::launch::deferred, [this, f, pool, rows, LT] {
             const auto t = std::chrono::steady_clock::now();
-            for (int r = 0; r < rows; ++r)
-                if (quant_[(size_t) r]) bk::cpu::native_quant_act(*f, lat_h_ + (size_t) r * LT, acts_ + (size_t) r * act_stride_);
+            routed_quant_rows(
+                rows, quant_.data(),
+                [pool](int blocks, bk::cpu::ExpertPool::ParallelFn fn, void* ctx) { pool->parallel_for(blocks, fn, ctx); },
+                [this, f, LT](int r) {
+                    bk::cpu::native_quant_act(*f, lat_h_ + (size_t) r * LT, acts_ + (size_t) r * act_stride_);
+                });
             pool->run_split_multi_native(*f, jobs_.data(), (int) jobs_.size());
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
         });

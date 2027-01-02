@@ -243,11 +243,82 @@ void test_cold_and_warm_crossover() {
     }
 }
 
+void test_lean_routed_loan_contiguity() {
+    // A wide lean routed read must size its contiguous loan to hold staging + shared work buffers together whenever
+    // free VRAM beside the loan cannot hold both, preventing a wide work buffer from straddling the loan / cudaMalloc
+    // boundary and tripping alloc_all() OOM.
+    constexpr uint64_t MiB = 1ull << 20;
+    const uint64_t work_used = 2300 * MiB;
+    const uint64_t margin = 256 * MiB;
+    const uint64_t own = work_used + margin;
+    const uint64_t staging = 1400 * MiB;
+    const uint64_t stage_room = 32 * MiB;
+    const uint64_t floor = 512 * MiB;
+    const uint64_t beside = 500 * MiB;   // 1,012 MiB raw free outside loan: too small for staging + work_used
+
+    const uint64_t old_need = m5::prompt_need(own, 0, 0, staging, staging + stage_room, beside, 0, floor, false);
+    const uint64_t old_loan = old_need - beside;
+    check(old_loan < staging + work_used, "without lean contiguity, loan falls short of staging + work_used");
+
+    const uint64_t contig = staging + (own - margin) + stage_room;
+    const uint64_t new_need = m5::prompt_need(own, 0, 0, staging, contig, beside, 0, floor, false);
+    const uint64_t new_loan = new_need - beside;
+    check(new_loan >= staging + work_used + stage_room,
+          "lean contiguity grows the loan to hold staging + shared work buffers in one block");
+
+    // When free memory beside the loan already holds staging + work_used + stage_room, no extra loan is added.
+    const uint64_t small_work = 300 * MiB, small_own = small_work + margin, small_stg = 150 * MiB;
+    const uint64_t small_contig = small_stg + small_work + stage_room;
+    const uint64_t small_need = m5::prompt_need(small_own, 0, 0, small_stg, small_contig, beside, 0, floor, false);
+    check(small_need == small_own + small_stg, "small routed read fitting beside the loan borrows no extra bytes");
+}
+
+void test_parallel_quant_parity() {
+    cpu::ExpertPool pool(4);
+    constexpr int kLatent = 768, kFf = 4096;
+    cpu::NativeFmt fmt{};
+    std::string err;
+    check(cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, kLatent, kFf, fmt, err), "parallel quant native_fmt");
+    cpu::native_fmt_gateless(fmt, 16.0f);
+
+    const size_t stride = std::max(m5::routed_act_stride(kLatent), (fmt.act_bytes + 63) & ~(size_t) 63);
+    for (const int rows : {1, 31, 63, 64, 97, 512, 1024}) {
+        std::vector<float> lat((size_t) rows * kLatent);
+        uint32_t rng = 0x517cc1b7u ^ (uint32_t) rows;
+        for (float& v : lat) {
+            rng = rng * 1664525u + 1013904223u;
+            v = ((int32_t) (rng >> 16) - 32768) * (1.0f / 8192.0f);
+        }
+        for (const bool sparse : {false, true}) {
+            std::vector<char> quant((size_t) rows, 1);
+            if (sparse) {
+                for (int r = 0; r < rows; ++r) quant[(size_t) r] = (r % 3 == 0 || r % 5 == 0) ? 1 : 0;
+            }
+            std::vector<uint8_t> ref((size_t) rows * stride, 0xa5);
+            std::vector<uint8_t> got((size_t) rows * stride, 0xa5);
+            for (int r = 0; r < rows; ++r)
+                if (quant[(size_t) r])
+                    cpu::native_quant_act(fmt, lat.data() + (size_t) r * kLatent, ref.data() + (size_t) r * stride);
+
+            m5::routed_quant_rows(
+                rows, quant.data(),
+                [&pool](int blocks, cpu::ExpertPool::ParallelFn fn, void* ctx) { pool.parallel_for(blocks, fn, ctx); },
+                [&](int r) {
+                    cpu::native_quant_act(fmt, lat.data() + (size_t) r * kLatent, got.data() + (size_t) r * stride);
+                });
+            check(std::memcmp(ref.data(), got.data(), ref.size()) == 0,
+                  "parallel routed_quant_rows matches serial native_quant_act bit-for-bit");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     test_cold_pool_probe();
     test_cold_and_warm_crossover();
+    test_lean_routed_loan_contiguity();
+    test_parallel_quant_parity();
     if (failures) return 1;
     std::printf("mistral5_routed_prefill_test: ok\n");
     return 0;
