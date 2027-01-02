@@ -692,7 +692,7 @@ __device__ __forceinline__ void v_span_nvfp4(const AttnArgs& a, const QsaAttnPoo
 }
 
 template <bool SEG>
-__global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
+__global__ void __launch_bounds__(64, 4) verify_attn_nvfp4(AttnArgs a) {
     if constexpr (G == 8) {
         extern __shared__ __align__(16) unsigned char smem_raw[];
         VSmem4Direct& sm = *reinterpret_cast<VSmem4Direct*>(smem_raw);

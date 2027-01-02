@@ -110,7 +110,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr && !(stq_k || stq_v);
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks (never with Q in dense STQ-Trellis form: the two halves would run on two streams at once)
-    const bool qhalf_wide = v_.batch_rec_ && n > 8 && n <= 32 && wq->native_type == kNativeI8Row && N == 2048 &&
+    const bool qhalf_wide = n > 8 && n <= 32 && wq->native_type == kNativeI8Row && N == 2048 &&
                             (NH * 2 * HD) >= 512 && (NH * 2 * HD) % 512 == 0 && (dense_tc_mask() & 8) &&
                             ((uintptr_t) wq->native_data & 15) == 0 && ((uintptr_t) v_.xq_ & 15) == 0;
     const bool qhalf = qsaf_wide && !touched(l, Proj::Q) && !stq_q && (N == 2560 || N == 2048) &&

@@ -18,6 +18,7 @@
 namespace basalt::kernels {
 
 constexpr int kMidChainMaxT = 8;
+constexpr int kMidChainMaxT_A3b = 16;
 
 struct MidChainArgs {
     int T = 0;                       ///< window rows, 1..kMidChainMaxT

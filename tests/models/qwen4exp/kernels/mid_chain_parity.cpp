@@ -112,7 +112,7 @@ static int a3b_parity() {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO = N;
-    const int TM = K::kMidChainMaxT;
+    const int TM = K::kMidChainMaxT_A3b;
     K::mid_chain_init();
     for (const int ty : {14, 8, K::kNativeI8Row}) { K::mid_chain_ready(N, ty, ty, ty); K::mid_chain_ready(N, ty, ty, ty, true); }
     std::mt19937 rng(29);
@@ -221,7 +221,7 @@ static int a3b_parity() {
             return a;
         };
         const bool out = margs(1, 0).out;
-        for (const int grid : {0, 2 * HV, 2 * HV - 1, 48, 40, 24, 16}) {
+        for (const int grid : {0, 2 * HV, 2 * HV - 1, 48, 40, 36, 24, 16}) {
             if (grid > sms || !K::mid_chain_supported(margs(1, grid))) { std::printf("  type %d grid %d: not supported\n", l.ty, grid); continue; }
             std::vector<std::vector<std::vector<uint8_t>>> got_t(TM + 1);   // each window's outputs from the chain
             for (int T = 1; T <= TM; ++T) {
@@ -260,7 +260,7 @@ static int a3b_parity() {
                 }
                 got_t[T] = snap(T);
                 // Compare both paths with independent linear windows for every split.
-                if (flags && T >= 3) {
+                if (flags && T >= 3 && T <= K::kMidChainMaxT) {
                     const size_t B = (N / 32) * 36;
                     std::vector<float> hx(TM * N);
                     CK(cudaMemcpy(hx.data(), x, hx.size() * sizeof(float), cudaMemcpyDeviceToHost));
