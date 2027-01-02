@@ -215,6 +215,7 @@ Flow Request::complete() {
             sl.active = true;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);
+            if ((batch_first || defer_read >= 0) && sl.sfx) sl.sfx->set_prompt_end((size_t) n);
             sl.x = x;
             sl.p = p;
             if (defer_read >= 0) {   // the slot takes any turn checkpoint still ahead of the deferred read

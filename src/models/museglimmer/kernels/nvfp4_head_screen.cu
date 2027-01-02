@@ -7,6 +7,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -16,8 +17,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -67,7 +66,7 @@ struct RowUnits {
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer head_screen ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer head_screen %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float ue4m3_f32(uint8_t b) {
@@ -653,7 +652,7 @@ size_t nvfp4_head_screen_scratch_bytes() noexcept {
 size_t nvfp4_head_screen_hits_bytes(int64_t V_pad) noexcept { return (size_t) V_pad * kRows * 4; }
 
 void nvfp4_head_screen_pack(const void* head_planes, int64_t V_pad, void* screen_buf, Nvfp4HeadScreen& out, void* stream) {
-    if (!nvfp4_head_screen_supported(kInputs, V_pad)) throw std::invalid_argument("nvfp4_head_screen_pack: unsupported shape");
+    if (!nvfp4_head_screen_supported(kInputs, V_pad)) basalt::throw_invalid("nvfp4_head_screen_pack: unsupported shape");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     out.codes = static_cast<uint8_t*>(screen_buf);
     out.scales = reinterpret_cast<float*>(out.codes + (size_t) V_pad * (kStored * kSlice / 8));
@@ -676,7 +675,7 @@ void nvfp4_head_screen_pack(const void* head_planes, int64_t V_pad, void* screen
 void nvfp4_head_screen_logprobs(const Nvfp4HeadScreen& screen, const void* head_planes, const float* head_scale,
                                 const void* x_bf16, int n_rows, int n_vocab, int top_k, float* out_lp, void* scratch,
                                 void* hits, void* stream) {
-    if (top_k < 1 || top_k > bk::kLogprobMaxTop) throw std::invalid_argument("nvfp4_head_screen_logprobs: bad top_k");
+    if (top_k < 1 || top_k > bk::kLogprobMaxTop) basalt::throw_invalid("nvfp4_head_screen_logprobs: bad top_k");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     Work w;
     lay_work(static_cast<uint8_t*>(scratch), &w);

@@ -179,7 +179,8 @@ class ServiceLoad:
                 raise GpuBusy(f"the GPU is in use by another program: {free} MiB of VRAM free, the model needs "
                               f"{self.min_free_vram_mib} (min_free_vram_mib)" + (f"; held by {held}" if held else "") +
                               " - it stays unloaded until that is free")
-        self._wait_for_ram_reclaim()
+        if not self.booting or self.before_load or getattr(self.engine, "known_ctx", 0):
+            self._wait_for_ram_reclaim()
         if self.stopping.is_set():                      # shutdown began during the hook, VRAM wait or RAM reclaim wait
             raise EngineDied("the server is stopping")
         if self._vision_down():                         # first: a GPU encoder takes its VRAM before the engine sizes its cache

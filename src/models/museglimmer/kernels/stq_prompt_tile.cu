@@ -13,6 +13,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/throw.hpp"
 #include "fp4_tile_ops.cuh"
 
 #include <cuda_bf16.h>
@@ -22,8 +23,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer::stq_detail {
 namespace {
@@ -399,7 +398,7 @@ __global__ void stq_prompt_steps_kernel(const StqSteps a, int M) {
 
 int this_device() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) throw std::runtime_error("museglimmer stq_prompt_tile: device");
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) basalt::throw_runtime("museglimmer stq_prompt_tile: device");
     return dev;
 }
 
@@ -444,12 +443,12 @@ void stq_prompt_tile(const StqTileProduct& p, const StqStrip& w, const StqStrip*
     const uint8_t* act = static_cast<const uint8_t*>(p.act);
     const int BT = stq_prompt_tile_tokens(M);
     TileArgs a{};
-    a.a_codes = fp4d::map_2d(act, K / 2, M, K / 2, 64, BT, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE, "activation codes");
+    a.a_codes = fp4d::map_2d(act, K / 2, M, K / 2, 64, BT, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, "activation codes");
     a.a_scales = fp4d::map_2d(act + (size_t) M * (size_t) (K / 2), 256, fp4d::padded(M) / kBT * (K / 256) * 16, 256, 256, BT / 16,
-                              CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE, "activation scales");
-    a.b_codes = fp4d::map_2d(w.at, K / 2, w.rows, K / 2, 64, kTileRows, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "weight codes");
+                              CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "activation scales");
+    a.b_codes = fp4d::map_2d(w.at, K / 2, w.rows, K / 2, 64, kTileRows, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, "weight codes");
     a.b_scales = fp4d::map_2d(w.at + nvfp4p::scale_offset(w.rows, K), 16, (uint64_t) w.rows * (uint64_t) K / 256, 16, 16, 64,
-                              CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE, "weight scales");
+                              CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "weight scales");
     a.gs = p.gs;
     a.K = (int) K;
     a.tokens = M;

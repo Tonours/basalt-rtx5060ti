@@ -10,6 +10,7 @@ import bisect
 import json
 import pathlib
 import sys
+import threading
 
 import regex
 
@@ -136,19 +137,13 @@ class Tokenizer:
         if len(self.ids) != len(tokens):
             raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
                              % (len(tokens), len(self.ids)))
-        # merges as (left, right) -> rank; a non-total order or an unknown token would silently change ids, so check
-        self.ranks: dict[tuple[str, str], int] = {}
-        for i, m in enumerate(merges):
-            parts = m.split(" ")
-            if len(parts) != 2:
-                raise ValueError("merge %d is not a pair: %r" % (i, m))
-            if parts[0] not in self.ids or parts[1] not in self.ids:
-                raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
-            self.ranks[(parts[0], parts[1])] = i
+        self._raw_merges = merges
+        self._ranks: dict[tuple[str, str], int] | None = None
+        self._res_cache: list | None = None
+        self._bpe_lock = threading.Lock()
         if pre not in PRE_PATTERNS and pre not in QWEN_PRES:
             print("tokenizer: unknown tokenizer.ggml.pre %r, splitting text as Qwen3.5 does; token ids may differ "
                   "from the model's" % pre, file=sys.stderr)
-        self._res = [regex.compile(p) for p in PRE_PATTERNS.get(pre, [QWEN35_PATTERN])]
         self.ignore_merges = pre in IGNORE_MERGES
         self.sentencepiece = pre in SENTENCEPIECE
         if self.sentencepiece:
@@ -168,14 +163,65 @@ class Tokenizer:
         #   * type 3 (CONTROL: `<|im_start|>`, `<|im_end|>`, ...) matches only when parse_special is set.
         # This mirrors llama.cpp; treating them alike changes chat prompts.
         self.special_tokens: dict[str, int] = {}
+        self.control_tokens: list[str] = []
         if token_types:
             for i, ty in enumerate(token_types):
                 if ty in (3, 4):
-                    self.special_tokens[tokens[i]] = i
+                    tok_s = tokens[i]
+                    self.special_tokens[tok_s] = i
+                    if ty == 3 and tok_s:
+                        self.control_tokens.append(tok_s)
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
         # longest literal first so `<|im_end|>` cannot match a shorter prefix; regex.escape for metacharacters
         self._always_re = self._alt(always)
         self._special_re = self._alt(list(self.special_tokens))
+
+    @property
+    def ranks(self) -> dict[tuple[str, str], int]:
+        """Merge-pair ranks, built lazily on first plain-text BPE encode (or direct access)."""
+        ranks = self._ranks
+        if ranks is not None:
+            return ranks
+        with self._bpe_lock:
+            ranks = self._ranks
+            if ranks is not None:
+                return ranks
+            # merges as (left, right) -> rank; a non-total order or an unknown token would silently change ids, so check
+            built: dict[tuple[str, str], int] = {}
+            ids = self.ids
+            for i, m in enumerate(self._raw_merges):
+                parts = m.split(" ")
+                if len(parts) != 2:
+                    raise ValueError("merge %d is not a pair: %r" % (i, m))
+                a, b = parts
+                if a not in ids or b not in ids:
+                    raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
+                built[(a, b)] = i
+            self._ranks = built
+            self._raw_merges = ()
+            return built
+
+    @ranks.setter
+    def ranks(self, value: dict[tuple[str, str], int]) -> None:
+        self._ranks = value
+
+    @property
+    def _res(self) -> list:
+        """Compiled pre-tokenizer regexes, built lazily on first plain-text split (or direct access)."""
+        res = self._res_cache
+        if res is not None:
+            return res
+        with self._bpe_lock:
+            res = self._res_cache
+            if res is not None:
+                return res
+            res = [regex.compile(p) for p in PRE_PATTERNS.get(self.pre, [QWEN35_PATTERN])]
+            self._res_cache = res
+            return res
+
+    @_res.setter
+    def _res(self, value: list) -> None:
+        self._res_cache = value
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -297,18 +343,21 @@ class Tokenizer:
                 out.extend(got)
                 continue
             if self.sentencepiece:
-                got = [self.ids[t] for t in self._bpe(self._spm_symbols(piece))]
+                got = tuple(self.ids[t] for t in self._bpe(self._spm_symbols(piece)))
             else:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                got = []
                 whole = self.ids.get(mapped) if self.ignore_merges else None
                 if whole is not None and mapped not in self.special_tokens:
-                    got.append(whole)
-                for tok in self._bpe(mapped) if not got else ():
-                    i = self.ids.get(tok)
-                    if i is None:
-                        raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
-                    got.append(i)
+                    got = (whole,)
+                else:
+                    ids_get = self.ids.get
+                    bpe_ids = []
+                    for tok in self._bpe(mapped):
+                        i = ids_get(tok)
+                        if i is None:
+                            raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
+                        bpe_ids.append(i)
+                    got = tuple(bpe_ids)
             if len(piece) <= self.PIECE_CACHE_CHARS and len(cache) < self.PIECE_CACHE_MAX:
                 cache[piece] = got
             out.extend(got)

@@ -41,16 +41,16 @@ constexpr int prompt_fold_window(bool reproducible) {
 }
 
 /// A DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
-/// for a lone NVFP4 or two-card session, and two blocks on one card (where multi-slot shared scratch already holds at
-/// least two blocks). The neural block and the attention scratch keep their own widths.
+/// for a single-card STQ session, a lone NVFP4 session, or a two-card session, and two blocks for multi-slot NVFP4.
+/// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     if (!(req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.mx8))
         return kRows;
-    if (req.sessions <= 1) return !split && pack.stq_trunk() ? 2 * kRows : kLookupRows;
-    return split ? kRows : 2 * kRows;
+    if (req.sessions <= 1) return kLookupRows;
+    return split ? kRows : (pack.stq_trunk() ? kLookupRows : 2 * kRows);
 }
 
 /// The next neural block already needs its pages. Before reserving them, take the widest proposal within
@@ -208,6 +208,8 @@ struct PackRead {
 };
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
+KvType kv_type_of(const std::string& kv);
+const char* no_adapters(const Pack& pack, const model::LoadRequest& req);
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
 /// Room for allocations after auto placement, when attach can no longer spill. A lone device session is covered by

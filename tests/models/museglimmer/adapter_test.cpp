@@ -346,10 +346,10 @@ int main(int argc, char** argv) {
             vreq.gpus.cards[0].device = 0;
             vreq.gpus.cards[1].device = 1;
 
-            const int exp_stq_single[5] = {0, 2 * mg::kRows, 2 * mg::kRows, 2 * mg::kRows, 2 * mg::kRows};
+            const int exp_stq_single[5] = {0, mg::kLookupRows, mg::kLookupRows, mg::kLookupRows, mg::kLookupRows};
             const int exp_nv_single[5]  = {0, mg::kLookupRows, 2 * mg::kRows, 2 * mg::kRows, 2 * mg::kRows};
             const int exp_split[5]      = {0, mg::kLookupRows, mg::kRows, mg::kRows, mg::kRows};
-            const int exp_shared_stq[5] = {0, 32, 32, 48, 64};
+            const int exp_shared_stq[5] = {0, 64, 64, 64, 64};
             const int exp_shared_nv[5]  = {0, 64, 32, 48, 64};
 
             for (int s = 1; s <= 4; ++s) {
@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
                 const int vr_mx = mg::verify_rows(mx_p, vreq, false);
                 const int vr_mx_sp = mg::verify_rows(mx_p, vreq, true);
                 check(vr_stq == exp_stq_single[s] && vr_stq_sp == exp_split[s],
-                      "STQ verify_rows matches single-card 32-row and split widths across sessions 1..4");
+                      "STQ verify_rows matches single-card 64-row and split widths across sessions 1..4");
                 check(vr_nv == exp_nv_single[s] && vr_nv_sp == exp_split[s],
                       "NVFP4 verify_rows matches single-card 64/32-row and split widths across sessions 1..4");
                 check(vr_mx == mg::kRows && vr_mx_sp == mg::kRows,
@@ -388,8 +388,8 @@ int main(int argc, char** argv) {
                     check(t_split <= vr_stq_sp && (s == 1 || t_split <= mg::kRows),
                           "multi-slot split per-slot lookup rows stay clamped to kRows");
                     if (s == 3 && act == 2)
-                        check(t_single == 24 && 2 * t_single == r_stq,
-                              "2 active slots at sessions=3 verify up to T=24 each within Shared::R=48");
+                        check(t_single == 32 && 2 * t_single == r_stq,
+                              "2 active slots at sessions=3 verify up to T=32 each within Shared::R=64");
                     if (s == 4 && act == 2)
                         check(t_single == 32 && 2 * t_single == r_stq,
                               "2 active slots at sessions=4 verify up to T=32 each within Shared::R=64");

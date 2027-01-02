@@ -234,24 +234,32 @@ class ServiceRaw:
                 finally:
                     if live is not None:            # generation is over: answer now hears "finished" from here on
                         live.state = "finished"
-                    with self.status_lock:
-                        if st.get("busy"):
-                            last = dict(getattr(self.engine, "last", {}) or {}) \
-                                if getattr(self.engine, "last", None) is not engine_last0 else {}
-                            timings = self._finish_request(
-                                st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
-                                reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
-                                admitted=stamps.get("admitted"), kv_refused=kv_refused,
-                            )
-                        st["busy"] = False
-                        st.pop("tail", None)
-                        if par:
-                            self.live_reqs.pop(id(st), None)
-                            if self.live_reqs:
-                                self.status.update(list(self.live_reqs.values())[-1][0])
-                            else:
-                                self.status.update(busy=False)
-                                self.status.pop("tail", None)
+                    pending_totals = []
+                    try:
+                        with self.status_lock:
+                            try:
+                                if st.get("busy"):
+                                    last = dict(getattr(self.engine, "last", {}) or {}) \
+                                        if getattr(self.engine, "last", None) is not engine_last0 else {}
+                                    timings = self._finish_request(
+                                        st, path, ids=ids, n=n, finish=finish, cancel=cancel, last=last, before=before,
+                                        reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
+                                        admitted=stamps.get("admitted"), kv_refused=kv_refused,
+                                        pending_totals=pending_totals,
+                                    )
+                            finally:
+                                st["busy"] = False
+                                st.pop("tail", None)
+                                if par:
+                                    self.live_reqs.pop(id(st), None)
+                                    if self.live_reqs:
+                                        self.status.update(list(self.live_reqs.values())[-1][0])
+                                    else:
+                                        self.status.update(busy=False)
+                                        self.status.pop("tail", None)
+                    finally:
+                        for account, snap in pending_totals:
+                            account._write_totals(snap)
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)

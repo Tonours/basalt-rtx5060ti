@@ -5,6 +5,7 @@
 
 #include "attn_frag.cuh"
 #include "stq_prompt_turn.cuh"
+#include "basalt/throw.hpp"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -12,7 +13,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
 
 namespace basalt::models::museglimmer {
 
@@ -76,12 +76,12 @@ inline EncodeFn encode_fn() {
 inline MapArg encode(CUtensorMapDataType type, int rank, const void* base, const cuuint64_t* dim, const cuuint64_t* stride,
                      const cuuint32_t* box, CUtensorMapSwizzle swz) {
     const EncodeFn f = encode_fn();
-    if (f == nullptr) throw std::runtime_error("museglimmer attn_prompt: cuTensorMapEncodeTiled is unavailable");
+    if (f == nullptr) basalt::throw_runtime("museglimmer attn_prompt: cuTensorMapEncodeTiled is unavailable");
     const cuuint32_t es[3] = {1, 1, 1};
     CUtensorMap m;
     if (f(&m, type, (cuuint32_t) rank, const_cast<void*>(base), dim, stride, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, swz,
           CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-        throw std::runtime_error("museglimmer attn_prompt: a cache's tensor map failed");
+        basalt::throw_runtime("museglimmer attn_prompt: a cache's tensor map failed");
     MapArg d;
     std::memcpy(&d, &m, sizeof d);
     return d;

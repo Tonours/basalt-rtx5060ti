@@ -321,7 +321,7 @@ int run_draft_policy_test() {
         const float zero[20] = {};
         check(full.window(zero, 20) == 1, "zero-acceptance drafts do not pick t >= 17");
         const double cost = full.cost_ms(DraftPolicy::kMaxT);
-        full.observe(true, 64, 63, 0, 100.0);
+        full.observe(true, DraftPolicy::kMaxT + 32, DraftPolicy::kMaxT + 31, 0, 100.0);
         check(full.cost_ms(DraftPolicy::kMaxT) == cost, "a wider series leaves the calibrated costs alone");
         full.observe_cost(17, 40.0);
         bool finite_after = true;

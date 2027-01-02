@@ -7,6 +7,7 @@
 #include "stq_pair_common.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -14,8 +15,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -25,10 +24,10 @@ using namespace stq_detail;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 void need(bool ok, const char* what) {
-    if (!ok) throw std::invalid_argument(std::string("museglimmer ") + what);
+    if (!ok) basalt::throw_invalid("museglimmer %s", what);
 }
 unsigned blocks_of(int64_t n, int64_t a_block) { return (unsigned) ((n + a_block - 1) / a_block); }
 

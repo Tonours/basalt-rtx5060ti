@@ -10,6 +10,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -17,8 +18,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
-#include <stdexcept>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -198,7 +197,7 @@ struct Out {
 // `m` times the activation `act`, strip by strip, their planes from place `first` on.
 std::vector<Tile> matrix_tiles(const StqDenseMat& m, const void* act, const float* gs, const Out& out, const Places& at, int first, int M) {
     const int rows = strip_rows_of(m, M, at.bytes), total = (int) m.rows;
-    if (rows < kHad) throw std::runtime_error("stq_prompt_nvfp4: weight strip pool too small");
+    if (rows < kHad) basalt::throw_runtime("stq_prompt_nvfp4: weight strip pool too small");
     std::vector<Tile> v;
     for (int r0 = 0; r0 < total; r0 += rows) {
         Tile t;
@@ -327,7 +326,7 @@ void run_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& 
 // A tile stores a token's outputs four at a time.
 void check_out(const float* y, int64_t ld_y) {
     if (reinterpret_cast<uintptr_t>(y) % 16 != 0 || ld_y % 4 != 0)
-        throw std::invalid_argument("stq_prompt: y not on 16 bytes, or ld_y not a multiple of 4");
+        basalt::throw_invalid("stq_prompt: y not on 16 bytes, or ld_y not a multiple of 4");
 }
 
 }  // namespace
@@ -341,7 +340,7 @@ void stq_prompt_nvfp4_gemm(const StqDenseMat& m, const void* x, bool x_bf16, flo
     check_out(y, ld_y);
     uint8_t *act = pool_of(sc), *rest = act + planes_bytes(M, m.K);
     const Places at = places(rest, act + (m.K > sc.max_e ? sc.mlp_pool_bytes : sc.attn_pool_bytes), M);
-    if (at.bytes < (size_t) M * (size_t) (m.K / 16) * sizeof(uint16_t)) throw std::runtime_error("stq_prompt_nvfp4_gemm: scratch pool too small");
+    if (at.bytes < (size_t) M * (size_t) (m.K / 16) * sizeof(uint16_t)) basalt::throw_runtime("stq_prompt_nvfp4_gemm: scratch pool too small");
     RowsStep r;
     r.suh[0] = m.suh, r.act[0] = act, r.steps = reinterpret_cast<uint16_t*>(rest);   // before the first strip's planes
     run_rows(const_cast<void*>(x), x_bf16, r, m.K, M, sc, st);
