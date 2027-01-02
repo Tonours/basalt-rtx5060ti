@@ -51,6 +51,12 @@ __device__ __forceinline__ void bulk_load(void* dst, const void* src, uint32_t b
                  : "r"(fp4d::smem_addr(dst)), "l"(src), "r"(bytes), "r"(fp4d::smem_addr(bar))
                  : "memory");
 }
+__device__ __forceinline__ void bulk_load_evict(void* dst, const void* src, uint32_t bytes, uint64_t* bar, unsigned long long policy) {
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
+                 :
+                 : "r"(fp4d::smem_addr(dst)), "l"(src), "r"(bytes), "r"(fp4d::smem_addr(bar)), "l"(policy)
+                 : "memory");
+}
 
 /// The trellis words of the units a warp decodes next, in shared memory. `full`: arrivals of one, initialized by strip_ring_init.
 template <int SLOTS>
@@ -156,10 +162,11 @@ __device__ __forceinline__ void strip_units(const DequantNv4Args& a, int64_t i, 
     if (from >= end) return;
     const uint32_t bytes = 16u * (uint32_t) a.n;
     const uint8_t* src = reinterpret_cast<const uint8_t*>(a.w0) + (size_t) (a.row0 >> 5) * (size_t) kbs * bytes;
+    const unsigned long long once = evict_first();
     const auto fetch = [&](int u) {
         const int s = (u - from) % SLOTS;
         fp4d::mbar_expect_tx(&ring.full[s], bytes);
-        bulk_load(ring.words[s], src + (size_t) u * bytes, bytes, &ring.full[s]);
+        bulk_load_evict(ring.words[s], src + (size_t) u * bytes, bytes, &ring.full[s], once);
     };
     if (lane == 0)
 #pragma unroll 1
