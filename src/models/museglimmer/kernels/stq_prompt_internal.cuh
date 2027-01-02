@@ -4,21 +4,20 @@
 #pragma once
 
 #include "basalt/models/museglimmer/stq_dense.hpp"
+#include "basalt/throw.hpp"
 #include "stq_pair_common.cuh"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer::stq_detail {
 
 /// Throws the CUDA error a launch left.
 inline void check_cuda(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 inline size_t align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
 

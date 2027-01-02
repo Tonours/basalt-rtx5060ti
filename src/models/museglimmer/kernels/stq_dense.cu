@@ -9,6 +9,7 @@
 #include "stq_prompt_internal.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -16,8 +17,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -332,13 +331,13 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
 }
 
 void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
-    if (!m.trellis || !m.suh || !m.svh) throw std::invalid_argument("stq_dense: null matrix pointer");
+    if (!m.trellis || !m.suh || !m.svh) basalt::throw_invalid("stq_dense: null matrix pointer");
     if (m.rows <= 0 || m.K <= 0 || m.rows % kHad != 0 || m.K % kHad != 0)
-        throw std::invalid_argument("stq_dense: shape not divisible by 128");
+        basalt::throw_invalid("stq_dense: shape not divisible by 128");
     if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1))
-        throw std::invalid_argument("stq_dense: invalid PAIR1 rate_n");
-    if (T < 1 || T > 64 || T > sc.max_rows) throw std::invalid_argument("stq_dense: T outside 1..max_rows");
-    if (m.K > sc.max_k || m.rows > sc.max_out) throw std::invalid_argument("stq_dense: scratch too small");
+        basalt::throw_invalid("stq_dense: invalid PAIR1 rate_n");
+    if (T < 1 || T > 64 || T > sc.max_rows) basalt::throw_invalid("stq_dense: T outside 1..max_rows");
+    if (m.K > sc.max_k || m.rows > sc.max_out) basalt::throw_invalid("stq_dense: scratch too small");
 }
 
 DenseRowsArgs make_rows_args(const StqDenseMat& m0, const StqDenseMat* m1, int T, float* out_u, const __half* hi, const float* inv) {
@@ -457,7 +456,7 @@ void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void
     validate_mat(gate, T, sc);
     validate_mat(up, T, sc);
     if (gate.rows != up.rows || gate.K != up.K || 2 * gate.K > sc.max_k)
-        throw std::invalid_argument("stq_dense_swiglu: gate/up shape or scratch mismatch");
+        basalt::throw_invalid("stq_dense_swiglu: gate/up shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (2 * (gate.K / kHad)), (unsigned) T), dim3(kHad), 0, st, x,
@@ -473,7 +472,7 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
     validate_mat(up, T, sc);
     validate_mat(down, T, sc);
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || 2 * gate.K > sc.max_k)
-        throw std::invalid_argument("stq_dense_mlp: gate/up/down shape or scratch mismatch");
+        basalt::throw_invalid("stq_dense_mlp: gate/up/down shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (2 * (gate.K / kHad)), (unsigned) T), dim3(kHad), 0, st, x,
@@ -500,7 +499,7 @@ void stq_dense_swiglu_prepped(const StqDenseMat& gate, const StqDenseMat& up, ui
     validate_mat(gate, T, sc);
     validate_mat(up, T, sc);
     if (gate.rows != up.rows || gate.K != up.K || 2 * gate.K > sc.max_k)
-        throw std::invalid_argument("stq_dense_swiglu_prepped: gate/up shape or scratch mismatch");
+        basalt::throw_invalid("stq_dense_swiglu_prepped: gate/up shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     launch_swiglu(gate, up, nullptr, act_h, y_f32, T, sc, st);
 }
@@ -512,7 +511,7 @@ void stq_dense_mlp_prepped(const StqDenseMat& gate, const StqDenseMat& up, const
     validate_mat(up, T, sc);
     validate_mat(down, T, sc);
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || 2 * gate.K > sc.max_k)
-        throw std::invalid_argument("stq_dense_mlp_prepped: gate/up/down shape or scratch mismatch");
+        basalt::throw_invalid("stq_dense_mlp_prepped: gate/up/down shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
     launch_swiglu(gate, up, &down, nullptr, nullptr, T, sc, st);

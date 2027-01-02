@@ -12,14 +12,13 @@
 #include "attn_prompt.cuh"
 #include "kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -443,7 +442,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     if (kv.cs == 0) kv.cs = cb;
     if (kv.vcs == 0) kv.vcs = cb;
     if (a.sh.window > 0 && kv.cap % kKeys != 0)
-        throw std::runtime_error("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
+        basalt::throw_runtime("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
     // the cells a key may sit in: to the chunk's end (cells after it are not written yet)
     const cuuint64_t cells = (cuuint64_t) std::min<int64_t>(kv.cap, a.pos0 + rows), nkv = (cuuint64_t) a.sh.n_kv;
     if constexpr (C::kDirect) {
@@ -590,7 +589,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     // an int8 cell's scales of every head in the 16 bytes a row stages
     if (p.sh.hd != HD || G < 1 || p.sh.n_head % p.sh.n_kv || G > kMaxGroup || (16 * Cfg<(int) KvType::I8>::kCons) % G || (16 * Cfg<(int) KvType::F16>::kCons) % G ||
         p.sh.n_kv * (HD / kKvGroup) * 2 > 16 || p.sh.n_kv * (HD / kKvGroup4) > 16)
-        throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
+        basalt::throw_invalid("museglimmer attn_prompt: unsupported shape");
     const cudaStream_t st = (cudaStream_t) stream;
     PromptArgs a{};
     a.q = queries_of(p), a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.bf16 = p.bf16, a.sh = p.sh, a.kv = p.kv;
@@ -603,7 +602,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     else if (p.kv_type == KvType::N4) attend<(int) KvType::N4>(p, a, rows, G, st);
     else attend<(int) KvType::F8>(p, a, rows, G, st);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer attn_prompt: %s", cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::museglimmer

@@ -13,6 +13,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/throw.hpp"
 #include "fp4_tile_ops.cuh"
 
 #include <cuda_bf16.h>
@@ -22,8 +23,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer::stq_detail {
 namespace {
@@ -399,7 +398,7 @@ __global__ void stq_prompt_steps_kernel(const StqSteps a, int M) {
 
 int this_device() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) throw std::runtime_error("museglimmer stq_prompt_tile: device");
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) basalt::throw_runtime("museglimmer stq_prompt_tile: device");
     return dev;
 }
 

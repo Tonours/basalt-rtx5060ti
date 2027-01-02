@@ -6,12 +6,11 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -23,7 +22,7 @@ constexpr int kEndThreads = 1024;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 
 // The block's sum of v (every thread gets it), in a fixed order.
@@ -468,8 +467,8 @@ __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int6
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
                 float* out, void* stream, bool norm, const HeldRow& held) {
     if (rows <= 0) return;
-    if (width % 64) throw std::invalid_argument("museglimmer embed_rows: a width not a multiple of 64");
-    if (width > 2 * kEmbHeld * kThreads) throw std::invalid_argument("museglimmer embed_rows: a row wider than 8192");
+    if (width % 64) basalt::throw_invalid("museglimmer embed_rows: a width not a multiple of 64");
+    if (width > 2 * kEmbHeld * kThreads) basalt::throw_invalid("museglimmer embed_rows: a row wider than 8192");
     const size_t smem = (size_t) width * sizeof(float) + (size_t) width / 2 + (size_t) width / 16;
     cudaFuncSetAttribute(embed_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, scale, n_rows, tokens,
@@ -480,8 +479,8 @@ void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const 
 void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
                     bool norm, const HeldRow& held) {
     if (rows <= 0) return;
-    if (width % 128) throw std::invalid_argument("museglimmer embed_rows_mx8: a width not a multiple of 128");
-    if (width > kEmbHeld8 * kThreads) throw std::invalid_argument("museglimmer embed_rows_mx8: a row wider than 8192");
+    if (width % 128) basalt::throw_invalid("museglimmer embed_rows_mx8: a width not a multiple of 128");
+    if (width > kEmbHeld8 * kThreads) basalt::throw_invalid("museglimmer embed_rows_mx8: a row wider than 8192");
     const size_t smem = (size_t) width * sizeof(float);
     cudaFuncSetAttribute(embed_mx8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(embed_mx8_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, tokens, width, eps,
@@ -491,7 +490,7 @@ void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int w
 
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width > kHeld * kThreads) throw std::invalid_argument("museglimmer add_norm: a row wider than 8192");
+    if (width > kHeld * kThreads) basalt::throw_invalid("museglimmer add_norm: a row wider than 8192");
     bk::launch_pdl(add_norm_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, y, w, eps, width);
     check("add_norm");
 }
@@ -499,7 +498,7 @@ void add_norm(float* x, const float* y, const float* w, float eps, int rows, int
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
                    int width, void* stream) {
     if (rows <= 0) return;
-    if (width > kPackHeld * kPackThreads) throw std::invalid_argument("museglimmer add_norm_pack: a row wider than 8192");
+    if (width > kPackHeld * kPackThreads) basalt::throw_invalid("museglimmer add_norm_pack: a row wider than 8192");
     bk::launch_pdl(add_norm_pack_kernel, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w, eps, w_next,
                    eps_next, static_cast<uint16_t*>(act), width);
     check("add_norm_pack");
@@ -509,7 +508,7 @@ void add_norm_stq(float* x, const float* y, const float* w, float eps, const flo
                   const uint16_t* suh0, const uint16_t* suh1, uint16_t* stq_hi, float* stq_inv, int rows,
                   int width, void* stream, const uint16_t* y_svh, int y_parts) {
     if (rows <= 0) return;
-    if (width > kRow || width % stq_detail::kHad != 0) throw std::invalid_argument("museglimmer add_norm_stq: invalid width");
+    if (width > kRow || width % stq_detail::kHad != 0) basalt::throw_invalid("museglimmer add_norm_stq: invalid width");
     const auto kernel = y_parts == 1 ? add_norm_stq_warp_kernel<1> : add_norm_stq_warp_kernel<stq_detail::kRowsParts>;
     bk::launch_pdl(kernel, dim3((unsigned) rows), dim3(32 * kRowWarps), 0, (cudaStream_t) stream, x, y, w, eps, w_next, eps_next, suh0,
                    suh1, reinterpret_cast<__half*>(stq_hi), stq_inv, width, rows, y_svh);
@@ -518,9 +517,9 @@ void add_norm_stq(float* x, const float* y, const float* w, float eps, const flo
 
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width > kEndHeld * kEndThreads) throw std::invalid_argument("museglimmer ffn_end: a row wider than 8192");
+    if (width > kEndHeld * kEndThreads) basalt::throw_invalid("museglimmer ffn_end: a row wider than 8192");
     if (f.stq_suh) {
-        if (!f.next_w || width > kRow || width % stq_detail::kHad != 0) throw std::invalid_argument("museglimmer ffn_end: invalid STQ step");
+        if (!f.next_w || width > kRow || width % stq_detail::kHad != 0) basalt::throw_invalid("museglimmer ffn_end: invalid STQ step");
         const auto kernel = f.mlp_parts == 1 ? ffn_end_stq_warp_kernel<1> : ffn_end_stq_warp_kernel<stq_detail::kRowsParts>;
         bk::launch_pdl(kernel, dim3((unsigned) rows), dim3(32 * kRowWarps), 0, (cudaStream_t) stream, f, width, rows);
     } else {

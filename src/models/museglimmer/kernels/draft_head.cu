@@ -7,6 +7,7 @@
 #include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -15,8 +16,6 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -40,7 +39,7 @@ static_assert(kDraftHeadChunk == 1 << kSlotBits && kDraftHeadKeep % kGroup == 0)
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer draft head ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer draft head %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint2 b) {
@@ -437,7 +436,7 @@ void draft_head_logprobs(const DraftHead& h, const float* z, int64_t ld_z, const
     if (n_rows <= 0) return;
     if (top_k < 1 || top_k > std::min(bk::kLogprobMaxTop, kDraftHeadKeep) || h.rows % kDraftHeadChunk || h.rows / kDraftHeadChunk > kMaxChunks ||
         K % 512 || n_vocab > h.rows)
-        throw std::invalid_argument("museglimmer draft head: unsupported shape");
+        basalt::throw_invalid("museglimmer draft head: unsupported shape");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     uint8_t* at = static_cast<uint8_t*>(scratch);
     const Scratch s = lay(h.rows, [&](size_t bytes) -> void* {

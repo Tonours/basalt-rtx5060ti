@@ -8,11 +8,10 @@
 #include "attn_frag.cuh"
 #include "attn_split.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <climits>
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -51,7 +50,7 @@ static_assert(sizeof(WinArgs) <= 4096, "WinArgs fits in standard CUDA parameter 
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 
 // A lane's part of its row's queries (attn_split.cuh): fp16, and the fp16 rest.
@@ -354,8 +353,8 @@ __global__ void __launch_bounds__(32 * kRowsBlock, 1) attn_win_kernel_rg16(WinAr
 
 void attn_chunks_win(const Attn& d, int rows, cudaStream_t st) {
     if (d.sh.hd != HD || d.sh.n_kv < 1 || d.sh.n_head != d.sh.n_kv * kMaxGroup || d.sh.window < 1)
-        throw std::invalid_argument("museglimmer window attention: unsupported shape");
-    if (rows > (d.tree ? kRows : kBatchRows)) throw std::invalid_argument("museglimmer attention: too many rows");
+        basalt::throw_invalid("museglimmer window attention: unsupported shape");
+    if (rows > (d.tree ? kRows : kBatchRows)) basalt::throw_invalid("museglimmer attention: too many rows");
     WinArgs a;
     a.q = d.q, a.pos = d.pos, a.tree = d.tree, a.out = d.scratch;
     a.rows = rows, a.n_head = d.sh.n_head, a.n_kv = d.sh.n_kv, a.window = d.sh.window, a.kv = d.kv;

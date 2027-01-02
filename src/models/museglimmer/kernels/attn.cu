@@ -10,14 +10,13 @@
 #include "stq_pair_common.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -28,7 +27,7 @@ constexpr int D = kHeadDim / 32;   // dims a lane holds
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
@@ -433,12 +432,12 @@ __global__ void __launch_bounds__(256) stage_host_kv_kernel(StageHostKv s) {
 void check_shape(const LayerShape& sh) {
     if (sh.hd != kHeadDim || sh.n_kv < 1 || sh.n_head % sh.n_kv || sh.n_head > kMaxHeads || sh.n_head / sh.n_kv > kMaxGroup ||
         sh.rot < 0 || sh.rot > sh.hd / 2)
-        throw std::invalid_argument("museglimmer attention: unsupported shape");
+        basalt::throw_invalid("museglimmer attention: unsupported shape");
 }
 // The projections as their product left them, for `rows` rows.
 void check_inner(const StqInner& y, const LayerShape& sh, int rows) {
     if (y.u && (y.rows != 2 * (int64_t) (sh.n_head + sh.n_kv) * sh.hd || y.T < rows))
-        throw std::invalid_argument("museglimmer attention: not the projections' product");
+        basalt::throw_invalid("museglimmer attention: not the projections' product");
 }
 
 template <int kAtOnce>
@@ -457,7 +456,7 @@ void attn_prep(const Prep& p, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(p.sh);
     if (in_fragments(p) && p.sh.n_head != p.sh.n_kv * kMaxGroup)
-        throw std::invalid_argument("museglimmer attn_prep: unsupported shape");
+        basalt::throw_invalid("museglimmer attn_prep: unsupported shape");
     check_inner(p.qgkv, p.sh, rows);
     const int items = (p.q_out ? p.sh.n_head : 0) + 2 * p.sh.n_kv;
     const auto kernel = !p.qgkv.u ? prep_kernel<0> : p.qgkv.parts == 1 ? prep_kernel<1> : prep_kernel<stq_detail::kRowsParts>;
@@ -482,10 +481,10 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
 
 void tree_compact(const TreeCompact& t, void* stream) {
     if (t.nodes <= 0) return;
-    if (t.nodes > kTreeSlots - 1 || !t.picks) throw std::invalid_argument("museglimmer tree_compact: unsupported tree");
-    if (t.n < 0 || t.n > kTreeLayers || t.row_bytes % 16) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+    if (t.nodes > kTreeSlots - 1 || !t.picks) basalt::throw_invalid("museglimmer tree_compact: unsupported tree");
+    if (t.n < 0 || t.n > kTreeLayers || t.row_bytes % 16) basalt::throw_invalid("museglimmer tree_compact: unsupported caches");
     for (int l = 0; l < t.n; ++l)
-        if (t.cell_bytes[l] <= 0 || t.cell_bytes[l] % 4) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+        if (t.cell_bytes[l] <= 0 || t.cell_bytes[l] % 4) basalt::throw_invalid("museglimmer tree_compact: unsupported caches");
     tree_compact_kernel<<<2 * (unsigned) t.n + kRowSlices, 256, 0, (cudaStream_t) stream>>>(t);
     check("tree_compact");
 }
@@ -493,7 +492,7 @@ void tree_compact(const TreeCompact& t, void* stream) {
 void stage_host_kv(const StageHostKv& s, void* stream) {
     if (!s.k_src || !s.v_src || !s.k_dst || !s.v_dst || s.cell_bytes <= 0 || s.cell_bytes % 16 != 0 ||
         ((s.pos || s.tree) && s.rows <= 0))
-        throw std::invalid_argument("museglimmer stage_host_kv: invalid staging parameters");
+        basalt::throw_invalid("museglimmer stage_host_kv: invalid staging parameters");
     const unsigned gx = s.sm_blocks > 0 ? (unsigned) s.sm_blocks
                                         : (s.mode == StageHostMode::Tail ? 32u : s.mode == StageHostMode::Prefix ? 64u : 256u);
     bk::launch_pdl(stage_host_kv_kernel, dim3(gx, 2), dim3(256), 0, (cudaStream_t) stream, s);

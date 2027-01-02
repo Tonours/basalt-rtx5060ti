@@ -3,8 +3,9 @@ add_library(museglimmer_stq_mxfp8 STATIC src/models/museglimmer/kernels/stq_prom
   src/models/museglimmer/kernels/stq_prompt_nvfp4.cu src/models/museglimmer/kernels/stq_prompt_tile.cu)
 set_target_properties(museglimmer_stq_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # block-scaled mxf8f6f4/nvfp4 mma
 target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(museglimmer_stq_mxfp8 PUBLIC prefill_fp4 ${_gpu_runtime_target})
+target_link_libraries(museglimmer_stq_mxfp8 PUBLIC prefill_fp4 platform ${_gpu_runtime_target})
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
+  src/models/museglimmer/kernels/attn_mma_rg16.cu
   src/models/museglimmer/kernels/attn_fp4.cu src/models/museglimmer/kernels/attn_win.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/attn_prompt_fp4.cu
   src/models/museglimmer/kernels/attn_prompt_fp8_swa.cu
@@ -16,7 +17,7 @@ add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu sr
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 stq_dense_kernels ${_gpu_runtime_target})
-add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
+add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp src/models/museglimmer/plan.cpp
   src/models/museglimmer/placement.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp src/models/museglimmer/draft_stq.cpp

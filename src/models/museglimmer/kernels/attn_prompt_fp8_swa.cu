@@ -14,14 +14,13 @@
 // online FP32 softmax whose per-tile power-of-two weight shift rides in the hardware UE8M0 scale register.
 #include "attn_prompt.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -420,11 +419,11 @@ void attn_prompt_fp8_swa(const AttnPrompt& p, int rows, cudaStream_t st) {
     const LayerShape& sh = p.sh;
     if (p.kv_type != KvType::F16 || sh.window <= 0 || sh.hd != HD || sh.n_kv < 1 || sh.n_kv > 2 ||
         sh.n_head != sh.n_kv * kMaxGroup || p.kv.cap <= 0)
-        throw std::invalid_argument("museglimmer attn_prompt: unsupported coded SWA cache");
+        basalt::throw_invalid("museglimmer attn_prompt: unsupported coded SWA cache");
     const int64_t k_first = std::max<int64_t>(0, p.pos0 - sh.window + 1);
     const int64_t k_last = p.pos0 + rows - 1;
     if (k_last - k_first + 1 > p.kv.cap)
-        throw std::invalid_argument("museglimmer attn_prompt: SWA ring smaller than active window");
+        basalt::throw_invalid("museglimmer attn_prompt: SWA ring smaller than active window");
     const int64_t t_first = k_first / kTile, t_last = k_last / kTile;
     const int n_tiles = (int) (t_last - t_first + 1);
     const size_t k_bytes = (size_t) n_tiles * kKCodes;
@@ -432,7 +431,7 @@ void attn_prompt_fp8_swa(const AttnPrompt& p, int rows, cudaStream_t st) {
     const size_t need_bytes = (size_t) n_tiles * kStageBytes;
     uint8_t* const plane[2] = {static_cast<uint8_t*>(p.stage_k), static_cast<uint8_t*>(p.stage_v)};
     if (!plane[0] || (sh.n_kv == 2 && !plane[1]) || need_bytes > p.stage_bytes)
-        throw std::invalid_argument("museglimmer attn_prompt: no room for coded SWA FP8 staging");
+        basalt::throw_invalid("museglimmer attn_prompt: no room for coded SWA FP8 staging");
 
     const int64_t cell = kv_cell_bytes(KvType::F16, sh.n_kv, HD);
     const int64_t ks = p.kv.cs ? p.kv.cs : cell, vs = p.kv.vcs ? p.kv.vcs : cell;

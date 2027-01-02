@@ -12,13 +12,12 @@
 #include "attn_prompt.cuh"
 #include "kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -306,10 +305,10 @@ void attn_prompt_fp4(const AttnPrompt& p, int rows, cudaStream_t st) {
     const LayerShape& sh = p.sh;
     const int64_t keys = p.pos0 + rows;
     if (p.kv_type != KvType::N4 || sh.window > 0 || sh.hd != HD || sh.n_kv < 1 || sh.n_kv > 2 || sh.n_head != sh.n_kv * kMaxGroup || keys > p.kv.cap)
-        throw std::invalid_argument("museglimmer attn_prompt: unsupported coded cache");
+        basalt::throw_invalid("museglimmer attn_prompt: unsupported coded cache");
     uint8_t* const plane[2] = {static_cast<uint8_t*>(p.stage_k), static_cast<uint8_t*>(p.stage_v)};
     if (!plane[0] || !plane[1] || prompt_value_bytes(keys, HD) > p.stage_bytes)
-        throw std::invalid_argument("museglimmer attn_prompt: no room for a coded cache's values");
+        basalt::throw_invalid("museglimmer attn_prompt: no room for a coded cache's values");
     const int64_t cell = kv_cell_bytes(KvType::N4, sh.n_kv, HD), ks = p.kv.cs ? p.kv.cs : cell, vs = p.kv.vcs ? p.kv.vcs : cell;
     const auto* k = static_cast<const uint8_t*>(p.kv.k);
     Fp4PromptArgs a{};
