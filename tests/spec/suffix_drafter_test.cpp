@@ -753,6 +753,35 @@ void unit_tests() {
         check(SuffixDrafter::lookup_adopt_allowed(0, 0, -1, false, true),
               "no neural drafts allows lookup");
     }
+    {   // Deferred batch prompt admission: set_prompt_end preserves rename learning across deferred prompt tokens.
+        SuffixDrafter d;
+        const int32_t prompt[] = {55, 100, 101, 102, 103, 7, 8, 104, 105, 106, 107, 7, 8, 108};
+        d.sync_and_append(nullptr, 0, prompt[0], nullptr);
+        d.set_prompt_end(std::size(prompt));
+        d.append(prompt + 1, std::size(prompt) - 1);
+        const int32_t copy_start[] = {100, 101, 102, 103};
+        d.append(copy_start, std::size(copy_start));
+        int32_t out[8] = {};
+        check(d.propose(4, out) >= 2 && out[0] == 7 && out[1] == 8, "deferred prompt: initial copy proposes old name");
+        const int32_t renamed[] = {9, 104, 105, 106, 107};
+        d.append(renamed, std::size(renamed));
+        check(d.propose(4, out) >= 2 && out[0] == 9 && out[1] == 108,
+              "deferred prompt: learned rename applies after set_prompt_end");
+    }
+    {   // Non-deferred batch_first admission: anchor x is the last prompt token (not generated output).
+        SuffixDrafter d;
+        const int32_t prompt[] = {100, 101, 102, 103, 7, 8, 104, 105, 106, 107, 7, 8};
+        d.sync_and_append(prompt, std::size(prompt) - 1, prompt[std::size(prompt) - 1], nullptr);
+        d.set_prompt_end(std::size(prompt));
+        const int32_t copy_start[] = {100, 101, 102, 103};
+        d.append(copy_start, std::size(copy_start));
+        int32_t out[8] = {};
+        check(d.propose(4, out) >= 2 && out[0] == 7 && out[1] == 8, "batch_first: initial copy proposes old name");
+        const int32_t renamed[] = {9, 104, 105, 106, 107};
+        d.append(renamed, std::size(renamed));
+        check(d.propose(4, out) >= 1 && out[0] == 9,
+              "batch_first: rename ending at final prompt token applies after set_prompt_end");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

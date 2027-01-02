@@ -185,3 +185,134 @@ class TotalsUptime(unittest.TestCase):
         self.service._write_totals(newer)
         self.service._write_totals(older)
         self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["requests"], 25)
+
+    def test_totals_reset_flushes_pending_request_before_archiving(self):
+        # Disk has 12 requests; request 13 has updated memory and taken a snapshot not yet persisted.
+        with self.service.status_lock:
+            self.service.requests_done = 13
+            self.service.totals["written"] = 999
+            pending13 = self.service._snapshot_totals()
+        prev = self.service.reset_totals()
+        self.assertIsNotNone(prev)
+        archived = json.loads(prev.read_text(encoding="utf-8"))
+        self.assertEqual(archived["requests"], 13)
+        self.assertEqual(archived["written"], 999)
+        # Late write of request 13 must be ignored so the reset window remains at 0.
+        self.service._write_totals(pending13)
+        fresh = json.loads(self.saved_path.read_text(encoding="utf-8"))
+        self.assertEqual(fresh["requests"], 0)
+        self.assertEqual(fresh["written"], 0)
+
+    def test_totals_reset_aborts_on_transient_flush_failure_and_recovers(self):
+        with self.service.status_lock:
+            self.service.requests_done = 13
+            self.service.totals["written"] = 999
+            pending13 = self.service._snapshot_totals()
+        with patch("serve.totals.totals_write_file", side_effect=PermissionError("busy")):
+            with self.assertRaises(OSError):
+                self.service.reset_totals()
+        # Counters and active file remain intact (nothing archived or zeroed) after failed flush.
+        self.assertEqual(self.service.requests_done, 13)
+        self.assertEqual(self.service.totals["written"], 999)
+        self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["requests"], 12)
+        # Once the transient error clears, reset flushes request 13, archives it, and zeroes live totals.
+        prev = self.service.reset_totals()
+        self.assertIsNotNone(prev)
+        self.assertEqual(json.loads(prev.read_text(encoding="utf-8"))["requests"], 13)
+        self.service._write_totals(pending13)
+        self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["requests"], 0)
+
+    def test_totals_reset_rolls_back_when_fresh_write_fails(self):
+        orig_write = totals_write_file
+        calls = [0]
+
+        def fail_second(path, data):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise PermissionError("locked")
+            return orig_write(path, data)
+
+        # Pre-existing .prev.json archive must also survive a failed reset intact.
+        prev_path = self.saved_path.with_suffix(".prev.json")
+        prev_path.write_text(json.dumps({"requests": 4, "since": 1000}), encoding="utf-8")
+        with self.service.status_lock:
+            self.service.requests_done = 13
+            self.service._snapshot_totals()
+        with patch("serve.totals.totals_write_file", side_effect=fail_second), \
+             patch("builtins.print", side_effect=BrokenPipeError("pipe closed")):
+            with self.assertRaises(OSError):
+                self.service.reset_totals()
+        # Live counters, active file (request 13), and existing .prev.json (request 4) all remain intact.
+        self.assertEqual(self.service.requests_done, 13)
+        self.assertTrue(self.saved_path.exists())
+        self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["requests"], 13)
+        self.assertEqual(json.loads(prev_path.read_text(encoding="utf-8"))["requests"], 4)
+
+    def test_totals_reset_aborts_when_archive_replace_fails(self):
+        prev_path = self.saved_path.with_suffix(".prev.json")
+        prev_path.write_text(json.dumps({"requests": 4, "since": 1000}), encoding="utf-8")
+        with self.service.status_lock:
+            self.service.requests_done = 13
+            self.service._snapshot_totals()
+        with patch("serve.totals.totals_reset_file", side_effect=PermissionError("archive locked")):
+            with self.assertRaises(OSError):
+                self.service.reset_totals()
+        self.assertEqual(self.service.requests_done, 13)
+        self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["requests"], 13)
+        self.assertEqual(json.loads(prev_path.read_text(encoding="utf-8"))["requests"], 4)
+
+    def test_totals_reset_recovers_after_enospc_and_preserves_archive_on_double_failure(self):
+        import errno, os
+        prev_path = self.saved_path.with_suffix(".prev.json")
+        prev_path.write_text(json.dumps({"requests": 4, "since": 1000}), encoding="utf-8")
+        # 1. Transient ENOSPC during background write sets _totals_broken; explicit reset still retries and recovers.
+        with self.service.status_lock:
+            self.service.requests_done = 13
+            snap13 = self.service._snapshot_totals()
+        with patch("serve.totals.totals_write_file", side_effect=OSError(errno.ENOSPC, "no space")):
+            self.service._write_totals(snap13)
+            self.assertTrue(self.service._totals_broken)
+            with self.assertRaises(OSError):
+                self.service.reset_totals()
+        self.assertEqual(self.service.requests_done, 13)
+        # 2. Double failure: fresh write fails AND restoring active fails -> .prev.json keeps request 13 (not overwritten by 4).
+        orig_write = totals_write_file
+        orig_replace = os.replace
+        writes = [0]
+
+        def fail_second_write(path, data):
+            writes[0] += 1
+            if writes[0] == 2:
+                raise PermissionError("active write denied")
+            return orig_write(path, data)
+
+        def fail_active_restore(src, dst):
+            if str(src) == str(prev_path) and str(dst) == str(self.saved_path):
+                raise PermissionError("active restore denied")
+            return orig_replace(src, dst)
+
+        with patch("serve.totals.totals_write_file", side_effect=fail_second_write), \
+             patch("os.replace", side_effect=fail_active_restore):
+            with self.assertRaises(OSError):
+                self.service.reset_totals()
+        self.assertEqual(self.service.requests_done, 13)
+        self.assertEqual(json.loads(prev_path.read_text(encoding="utf-8"))["requests"], 13)
+        # 3. Once disk clears, explicit reset succeeds and clears _totals_broken.
+        prev = self.service.reset_totals()
+        self.assertIsNotNone(prev)
+        self.assertFalse(self.service._totals_broken)
+        self.assertEqual(json.loads(prev.read_text(encoding="utf-8"))["requests"], 13)
+        self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["requests"], 0)
+
+    def test_settle_request_flushes_totals_even_when_logging_raises(self):
+        import threading
+        with patch("builtins.print", side_effect=BrokenPipeError("pipe closed")):
+            st = {"busy": True, "started": time.time(), "pass_counts": {}}
+            with self.assertRaises(BrokenPipeError):
+                self.service._settle_request(
+                    st, False, "/v1/chat/completions", ids=[1, 2, 3], n=4, finish="stop",
+                    cancel=threading.Event(), before=None, reused0=None, prompt_ms0=None,
+                    arrived=time.time(), admitted=time.time(), kv_refused=None,
+                    cut_thinking=False, raw_ids=None,
+                )
+        self.assertEqual(json.loads(self.saved_path.read_text(encoding="utf-8"))["requests"], 13)

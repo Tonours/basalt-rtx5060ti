@@ -467,25 +467,118 @@ class ServiceCore:
         self._totals_seq += 1
         return self._totals_seq, snap
 
+    def _write_totals_locked(self, pending: tuple[int, dict] | None) -> bool:
+        """Write a totals snapshot while `_totals_io_lock` is already held. Returns True if persisted or superseded."""
+        if pending is None or not self.totals_path or self._totals_broken:
+            return False
+        seq, snap = pending
+        if seq <= self._totals_written_seq:
+            return True
+        from serve.totals import totals_write_file
+        try:
+            totals_write_file(self.totals_path, snap)
+            self._totals_written_seq = seq
+            self._totals_warned = False
+            return True
+        except OSError as e:
+            # An open totals file can block replacement. Try again on the next request, never wait under status_lock.
+            self._totals_broken = not isinstance(e, PermissionError)
+            if self._totals_broken or not self._totals_warned:
+                self._totals_warned = True
+                try:
+                    print(f"[server] warning: could not write totals to {self.totals_path}: {e}", flush=True)
+                except OSError:
+                    pass
+            return False
+
     def _write_totals(self, pending: tuple[int, dict] | None) -> None:
         """Write a totals snapshot from `_snapshot_totals()` to disk without holding `status_lock`."""
         if pending is None or not self.totals_path or self._totals_broken:
             return
-        seq, snap = pending
-        from serve.totals import totals_write_file
         with self._totals_io_lock:
-            if self._totals_broken or seq <= self._totals_written_seq:
-                return
-            try:
-                totals_write_file(self.totals_path, snap)
-                self._totals_written_seq = seq
+            self._write_totals_locked(pending)
+
+    def reset_totals(self):
+        """Flush any pending pre-reset counters, archive the totals file, and persist the fresh window."""
+        import os
+        from pathlib import Path
+        from serve import totals as totals_mod
+        with self.status_lock:
+            with self._totals_io_lock:
+                active = Path(self.totals_path)
+                if self._totals_seq > self._totals_written_seq or self._totals_broken or (
+                        not active.is_file() and self.requests_done > 0):
+                    pre_snap = {"since": int(self.totals_since), "requests": self.requests_done, **self.totals}
+                    totals_mod.totals_with_cost(
+                        pre_snap, self.cost_input_per_million, self.cost_output_per_million,
+                        self.cost_cache_write_per_million, self.cost_cache_hit_per_million)
+                    pre_snap["cost_cache_write_per_million"] = self.cost_cache_write_per_million
+                    pre_snap["cost_cache_hit_per_million"] = self.cost_cache_hit_per_million
+                    totals_mod.totals_write_file(self.totals_path, pre_snap)
+                    self._totals_seq += 1
+                    self._totals_written_seq = self._totals_seq
+                    self._totals_broken = False
+                    self._totals_warned = False
+                prev_path = active.with_suffix(".prev.json")
+                prev_bak = None
+                if prev_path.is_file():
+                    data = prev_path.read_bytes()
+                    fd, prev_bak = totals_mod.create_temp_file(
+                        str(prev_path.resolve().parent), prefix=".basalt-totals-bak-", suffix=".tmp")
+                    try:
+                        with os.fdopen(fd, "wb") as f:
+                            f.write(data)
+                    except BaseException:
+                        try:
+                            os.unlink(prev_bak)
+                        except OSError:
+                            pass
+                        raise
+                new_totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
+                new_since = time.time()
+                post_snap = {"since": int(new_since), "requests": 0, **new_totals}
+                totals_mod.totals_with_cost(
+                    post_snap, self.cost_input_per_million, self.cost_output_per_million,
+                    self.cost_cache_write_per_million, self.cost_cache_hit_per_million)
+                post_snap["cost_cache_write_per_million"] = self.cost_cache_write_per_million
+                post_snap["cost_cache_hit_per_million"] = self.cost_cache_hit_per_million
+                prev = None
+                try:
+                    prev = totals_mod.totals_reset_file(self.totals_path)
+                    totals_mod.totals_write_file(self.totals_path, post_snap)
+                except BaseException:
+                    restored_active = prev is None or active.exists()
+                    if not restored_active:
+                        try:
+                            os.replace(prev, active)
+                            restored_active = True
+                        except OSError:
+                            pass
+                    if prev_bak is not None:
+                        if prev is None:
+                            try:
+                                os.unlink(prev_bak)
+                            except OSError:
+                                pass
+                        elif restored_active:
+                            try:
+                                os.replace(prev_bak, prev_path)
+                            except OSError:
+                                pass
+                    raise
+                if prev_bak is not None:
+                    try:
+                        os.unlink(prev_bak)
+                    except OSError:
+                        pass
+                self.totals = new_totals
+                self.requests_done = 0
+                self.totals_since = new_since
+                self._totals_seq += 1
+                self._totals_written_seq = self._totals_seq
+                self._totals_broken = False
                 self._totals_warned = False
-            except OSError as e:
-                # An open totals file can block replacement. Try again on the next request, never wait under status_lock.
-                self._totals_broken = not isinstance(e, PermissionError)
-                if self._totals_broken or not self._totals_warned:
-                    self._totals_warned = True
-                    print(f"[server] warning: could not write totals to {self.totals_path}: {e}", flush=True)
+        return prev
 
     def _save_totals(self) -> None:
         """Write the lifetime counters to disk. Call with status_lock held."""

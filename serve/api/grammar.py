@@ -128,17 +128,23 @@ def unenforced(enabled: bool, response_format) -> bool:
 
 
 _ENGINE_KEY_CACHE_MAX = 64
+_ENGINE_KEY_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_ENGINE_KEY_CACHE_MAX_ENTRY_BYTES = 256 * 1024
 _engine_key_lock = threading.Lock()
 _engine_key_cache: collections.OrderedDict[bytes, str] = collections.OrderedDict()
+_engine_key_cache_bytes = 0
 
 
 def engine_key(spec: dict | None) -> str:
     """The engine protocol's ` grammar=<JSON>`: compact, ASCII, no space (the line is split at spaces)."""
+    global _engine_key_cache_bytes
     if not spec:
         return ""
     try:
         cache_key = marshal.dumps(spec)
     except ValueError:
+        cache_key = None
+    if cache_key is not None and len(cache_key) > _ENGINE_KEY_CACHE_MAX_ENTRY_BYTES:
         cache_key = None
     if cache_key is not None:
         with _engine_key_lock:
@@ -149,11 +155,18 @@ def engine_key(spec: dict | None) -> str:
     text = json.dumps(spec, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
     out = " grammar=" + text.replace(" ", "\\u0020")
     if cache_key is not None:
-        with _engine_key_lock:
-            _engine_key_cache[cache_key] = out
-            _engine_key_cache.move_to_end(cache_key)
-            if len(_engine_key_cache) > _ENGINE_KEY_CACHE_MAX:
-                _engine_key_cache.popitem(last=False)
+        entry_bytes = len(cache_key) + len(out)
+        if entry_bytes <= _ENGINE_KEY_CACHE_MAX_ENTRY_BYTES:
+            with _engine_key_lock:
+                prev = _engine_key_cache.get(cache_key)
+                if prev is not None:
+                    _engine_key_cache_bytes -= len(cache_key) + len(prev)
+                _engine_key_cache[cache_key] = out
+                _engine_key_cache_bytes += entry_bytes
+                _engine_key_cache.move_to_end(cache_key)
+                while len(_engine_key_cache) > _ENGINE_KEY_CACHE_MAX or _engine_key_cache_bytes > _ENGINE_KEY_CACHE_MAX_BYTES:
+                    evicted_k, evicted_v = _engine_key_cache.popitem(last=False)
+                    _engine_key_cache_bytes -= len(evicted_k) + len(evicted_v)
     return out
 
 

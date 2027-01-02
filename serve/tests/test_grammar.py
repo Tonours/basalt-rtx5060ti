@@ -734,6 +734,17 @@ class GrammarSpec(unittest.TestCase):
             got_many = list(pool.map(engine_key, many))
         self.assertEqual(len(got_many), len(many))
         self.assertLessEqual(len(grammar_mod._engine_key_cache), grammar_mod._ENGINE_KEY_CACHE_MAX)
+        self.assertLessEqual(grammar_mod._engine_key_cache_bytes, grammar_mod._ENGINE_KEY_CACHE_MAX_BYTES)
+
+        # Oversized entries (including space-heavy JSON expansion) bypass the cache, and byte budget evicts old entries.
+        big_spaces = {"kind": "json_schema", "schema": {"description": " " * 60000}}
+        before_bytes = grammar_mod._engine_key_cache_bytes
+        big_out = engine_key(big_spaces)
+        self.assertIn("\\u0020", big_out)
+        self.assertEqual(grammar_mod._engine_key_cache_bytes, before_bytes)
+        for i in range(40):
+            engine_key({"kind": "json_schema", "schema": {"title": f"chunk_{i}", "description": "a" * 80000}})
+        self.assertLessEqual(grammar_mod._engine_key_cache_bytes, grammar_mod._ENGINE_KEY_CACHE_MAX_BYTES)
 
 
 if __name__ == "__main__":

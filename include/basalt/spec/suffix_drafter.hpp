@@ -76,6 +76,8 @@ public:
     void sync(const int32_t* tokens, size_t n);
     /// Sync then append the first pick. Returns true when a prepared index replaces a rebuild.
     bool sync_and_append(const int32_t* tokens, size_t n, int32_t pick, const SuffixDrafter* prepared);
+    /// Record the full prompt length when deferred prompt tokens will arrive incrementally via append().
+    void set_prompt_end(size_t prompt_len) { renames_.prompt = prompt_len; }
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }

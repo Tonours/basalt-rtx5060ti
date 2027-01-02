@@ -763,15 +763,11 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     if not shown.totals_path:
                         self._json(400, {"error": {"message": "no totals file configured"}})
                         return
-                    from serve.totals import totals_reset_file
-                    with shown.status_lock:
-                        with shown._totals_io_lock:
-                            prev = totals_reset_file(shown.totals_path)
-                        shown.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}
-                        shown.requests_done = 0
-                        shown.totals_since = time.time()
-                        pending_totals = shown._snapshot_totals()
-                    shown._write_totals(pending_totals)
+                    try:
+                        prev = shown.reset_totals()
+                    except OSError as e:
+                        self._json(500, {"error": {"type": "server_error", "message": str(e)}})
+                        return
                     self._json(200, {"status": "reset", "previous": str(prev) if prev else None})
                     return
                 if path == "/v1/answer_now":
