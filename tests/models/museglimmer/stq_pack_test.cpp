@@ -419,8 +419,8 @@ int main(int argc, char** argv) {
             req.gpus.cards[1].device = 1;
             for (int s : {1, 2, 3, 4}) {
                 req.sessions = s;
-                check(mg::verify_rows(p, req, false) == 2 * mg::kRows,
-                      "STQ trunk + STQ drafter keeps 32-row lookup window on one card across sessions 1..4");
+                check(mg::verify_rows(p, req, false) == mg::kLookupRows,
+                      "STQ trunk + STQ drafter uses 64-row lookup window on one card across sessions 1..4");
                 check(mg::verify_rows(p, req, true) == (s == 1 ? mg::kLookupRows : mg::kRows),
                       "STQ trunk + STQ drafter split uses 64-row lookup alone and 16-row for multi-slot");
             }

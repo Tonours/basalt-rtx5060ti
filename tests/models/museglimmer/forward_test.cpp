@@ -62,17 +62,17 @@ int main(int argc, char** argv) {
         check(mg::pool_fixed_bytes(g, true, wide) - mg::pool_fixed_bytes(g, true) ==
                   (uint64_t) (wide - mg::kRows) * g.n_vocab * sizeof(float), "extra lookup logits fit beside the same draft rings");
         one.sessions = 2;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "batch slots keep the block width");
+        check(mg::verify_rows(synthetic, one, false) == 2 * mg::kRows, "multi-slot NVFP4 checks two blocks of lookup");
         one.sessions = 1, one.spec = 8;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a shorter draft keeps the block width");
         one.spec = mg::kRows, synthetic.has_stq = true;
-        check(mg::verify_rows(synthetic, one, false) == 2 * mg::kRows, "STQ checks two blocks of lookup");
-        check(mg::pool_fixed_bytes(g, true, 2 * mg::kRows) - mg::pool_fixed_bytes(g, true) ==
-                  (uint64_t) mg::kRows * g.n_vocab * sizeof(float), "STQ lookup reserves one more block of logits");
+        check(mg::verify_rows(synthetic, one, false) == mg::kLookupRows, "STQ checks full 64-row lookup");
+        check(mg::pool_fixed_bytes(g, true, mg::kLookupRows) - mg::pool_fixed_bytes(g, true) ==
+                  (uint64_t) (mg::kLookupRows - mg::kRows) * g.n_vocab * sizeof(float), "STQ lookup reserves extra blocks of logits");
         one.sessions = 2;
-        check(mg::verify_rows(synthetic, one, false) == 2 * mg::kRows, "2-slot STQ keeps 32-row solo lookup");
+        check(mg::verify_rows(synthetic, one, false) == mg::kLookupRows, "2-slot STQ keeps 64-row solo lookup");
         one.sessions = 3;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "3+ slot STQ keeps the block width");
+        check(mg::verify_rows(synthetic, one, false) == mg::kLookupRows, "3+ slot STQ keeps 64-row solo lookup");
         one.sessions = 1;
         synthetic.has_stq = false, synthetic.mx8 = true;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "an 8-bit pack keeps the block width");

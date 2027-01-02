@@ -27,7 +27,7 @@ int SessionRuntime::init_before_input() {
     const int lookup = session().max_lookup_window();
     const bool timed = session().timed_windows() && !o.reproducible;
     const bool wide_solo = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
-                           lookup >= basalt::spec::DraftPolicy::kMaxT &&
+                           lookup >= 32 &&
                            session().measured_rounds() && session().copy_drafts();
     lookup_prompt_rows = wide_solo && !o.reproducible;
     lookup_full_series = session().full_series_only();

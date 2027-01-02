@@ -67,7 +67,7 @@ int main() {
         check(rows() == kLookupRows, "STQ uses wide lookup on a pair");
         for (int s : {1, 2, 3, 4}) {
             req.sessions = s;
-            check(verify_rows(pack, req, false) == 2 * kRows, "single-card STQ keeps 32-row lookup across slot counts");
+            check(verify_rows(pack, req, false) == kLookupRows, "single-card STQ uses 64-row lookup across slot counts");
             if (s > 1) check(rows() == kRows, "multi-slot STQ split keeps the neural width");
         }
         pack.has_stq = false;
