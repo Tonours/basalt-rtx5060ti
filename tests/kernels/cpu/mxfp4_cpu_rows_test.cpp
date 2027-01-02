@@ -679,6 +679,133 @@ int check_sparse_down(int H, int FF) {
     return bad_sp;
 }
 
+// Gateless 768x4096 MXFP4 (W_up + ReLU2 + column-major sparse W_down) through ExpertPool at nt = 1..4, verifying
+// bit-exactness against single-token ggml W_up + scalar ReLU2 + single-token sparse W_down and batch-width invariance
+// across shared and distinct token subsets (including unaligned expert pointers).
+int check_gateless_pool_768x4096() {
+    if constexpr (basalt::platform::kArm64) return 0;
+    if (!cpu::cpu_avx2_ok()) return 0;
+    constexpr int H = 768, FF = 4096, T = 4, NEXP = 4;
+    constexpr float cap = 16.f;
+    cpu::NativeFmt f{};
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, H, FF, f, err)) return 1;
+    cpu::native_fmt_gateless(f, cap);
+    f.sparse_down = true;
+
+    std::mt19937 rng(7684096);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    // Deliberately shift blob alignment by 16 bytes for odd experts to exercise unaligned 64B cache-line prefetches.
+    std::vector<std::vector<uint8_t>> blobs(NEXP);
+    std::vector<const uint8_t*> bptrs(NEXP);
+    for (int e = 0; e < NEXP; ++e) {
+        const size_t pad = (size_t) (e & 1) * 16u;
+        blobs[e].resize(pad + f.bytes);
+        std::vector<uint8_t> raw(f.bytes);
+        random_mxfp4(raw, rng);
+        cpu::mxfp4_permute_down_colmajor(raw.data() + f.down_off, H, FF);
+        std::memcpy(blobs[e].data() + pad, raw.data(), f.bytes);
+        bptrs[e] = blobs[e].data() + pad;
+    }
+
+    std::vector<std::vector<uint8_t>> act(T, std::vector<uint8_t>(cpu::kNativeActBytes));
+    const void* ap[T];
+    std::vector<float> xv(H);
+    for (int t = 0; t < T; ++t) {
+        for (float& v : xv) v = nd(rng);
+        cpu::native_quant_act(f, xv.data(), act[t].data());
+        ap[t] = act[t].data();
+    }
+
+    // Reference (a): single-token ggml W_up + scalar ReLU2 + single-token sparse_down per (expert, token).
+    const auto* dot = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
+    const auto sparse = cpu::cpu_avx512_novbmi_ok() ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows;
+    std::vector<std::vector<std::vector<float>>> ref_scalar(NEXP, std::vector<std::vector<float>>(T, std::vector<float>(H)));
+    std::vector<std::vector<float>> ref_up_e0(T, std::vector<float>(FF));
+    std::vector<float> h_ref(FF);
+    for (int e = 0; e < NEXP; ++e) {
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < FF; ++r) {
+                float u = 0.f;
+                dot->vec_dot(H, &u, 0, bptrs[e] + (size_t) r * f.up_row, 0, ap[t], 0, 1);
+                if (e == 0) ref_up_e0[t][r] = u;
+                const float v = u <= 0.f ? 0.f : cap * std::tanh(u / cap);
+                h_ref[r] = v * v;
+            }
+            const float* hp[1] = {h_ref.data()};
+            float* op[1] = {ref_scalar[e][t].data()};
+            sparse(bptrs[e] + f.down_off, H, FF, hp, 1, op, 0, H);
+        }
+    }
+
+    int bad = 0;
+    size_t up_bit_diffs = 0;
+    // Direct prepped batch API check across nt = 1..4 on W_up: bitwise identical to single-token ggml dot.
+    for (int nt = 1; nt <= T; ++nt) {
+        cpu::Mxfp4TokBatch tb;
+        cpu::mxfp4_256_prep_batch_base(ap, nt, H, tb);
+        std::vector<std::vector<float>> up_prepped(nt, std::vector<float>(FF));
+        float* pp[T];
+        for (int t = 0; t < nt; ++t) pp[t] = up_prepped[t].data();
+        cpu::mxfp4_256_down_rows_prepped_base(bptrs[0], f.up_row, H, tb, pp, 0, FF);
+        for (int t = 0; t < nt; ++t)
+            if (std::memcmp(pp[t], ref_up_e0[t].data(), (size_t) FF * sizeof(float)) != 0) ++up_bit_diffs;
+    }
+    if (up_bit_diffs != 0) ++bad;
+
+    // Reference (b): ExpertPool running each token alone (nt=1) across the same 4 experts.
+    cpu::ExpertPool pool(3);
+    std::vector<std::vector<std::vector<float>>> ref_pool1(NEXP, std::vector<std::vector<float>>(T, std::vector<float>(H)));
+    for (int t = 0; t < T; ++t) {
+        std::vector<cpu::ExpertJobMulti> jobs(NEXP);
+        for (int e = 0; e < NEXP; ++e) {
+            jobs[e].blob = bptrs[e];
+            jobs[e].nt = 1;
+            jobs[e].nact[0] = ap[t];
+            jobs[e].out[0] = ref_pool1[e][t].data();
+        }
+        pool.run_split_multi_native(f, jobs.data(), NEXP);
+    }
+
+    // Full ExpertPool batch check across nt = 1..4 (uniform + mixed token subsets per expert): bitwise identical to
+    // single-token ExpertPool (0.0 max abs) and within 1e-5 relative of scalar std::tanh reference.
+    double max_abs_pool = 0.0, max_abs_scalar = 0.0, max_val_scalar = 1.0;
+    size_t pool_bit_diffs = 0;
+    std::vector<std::vector<std::vector<float>>> got(NEXP, std::vector<std::vector<float>>(T, std::vector<float>(H)));
+    for (int nt = 1; nt <= T; ++nt) {
+        std::vector<cpu::ExpertJobMulti> jobs(NEXP);
+        for (int e = 0; e < NEXP; ++e) {
+            jobs[e].blob = bptrs[e];
+            jobs[e].nt = nt;
+            for (int t = 0; t < nt; ++t) {
+                const int src_t = (e & 1) ? ((t + e) % T) : t;
+                jobs[e].nact[t] = ap[src_t];
+                jobs[e].out[t] = got[e][t].data();
+                std::fill(got[e][t].begin(), got[e][t].end(), -999.f);
+            }
+        }
+        pool.run_split_multi_native(f, jobs.data(), NEXP);
+        for (int e = 0; e < NEXP; ++e) {
+            for (int t = 0; t < nt; ++t) {
+                const int src_t = (e & 1) ? ((t + e) % T) : t;
+                for (int r = 0; r < H; ++r) {
+                    const float a = got[e][t][r], b = ref_pool1[e][src_t][r], s = ref_scalar[e][src_t][r];
+                    pool_bit_diffs += std::memcmp(&a, &b, sizeof(float)) != 0;
+                    max_abs_pool = std::max(max_abs_pool, (double) std::fabs(a - b));
+                    max_abs_scalar = std::max(max_abs_scalar, (double) std::fabs(a - s));
+                    max_val_scalar = std::max(max_val_scalar, (double) std::fabs(s));
+                }
+            }
+        }
+    }
+    const double rel_scalar = max_abs_scalar / max_val_scalar;
+    if (pool_bit_diffs != 0 || rel_scalar > 1e-5) ++bad;
+    std::printf("  gateless_pool (768x4096, nt=1..4, aligned+unaligned): up_bit_diff=%zu pool_bit_diff=%zu "
+                "max_abs=%.1e vs_scalar_rel=%.2e %s\n",
+                up_bit_diffs, pool_bit_diffs, max_abs_pool, rel_scalar, bad ? "FAIL" : "ok");
+    return bad;
+}
+
 // The gateless ReLU2 expert's down rows at a layer's real size, over an arena past the caches: dense on Q8_0 h and
 // sparse (column-major) on FP32 h.
 void bench_sparse_down(int H, int FF, int threads) {
@@ -854,6 +981,108 @@ void run_bench() {
     }
     bench_sparse_down(1024, 2048, threads);
     bench_sparse_down(768, 4096, threads);
+
+    // Gateless 768x4096 (W_up + sparse_down_plan + planned sparse_down + full ExpertPool) over a cold arena.
+    if constexpr (!basalt::platform::kArm64) {
+        if (cpu::cpu_avx2_ok()) {
+            constexpr int H = 768, FF = 4096, n_exp = 64, T = 4;
+            cpu::NativeFmt f{};
+            std::string err;
+            cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, H, FF, f, err);
+            cpu::native_fmt_gateless(f, 16.f);
+            f.sparse_down = true;
+            std::vector<uint8_t> arena((size_t) n_exp * f.bytes);
+            std::mt19937 grng(42);
+            random_mxfp4(arena, grng);
+            for (int e = 0; e < n_exp; ++e)
+                cpu::mxfp4_permute_down_colmajor(arena.data() + (size_t) e * f.bytes + f.down_off, H, FF);
+            std::vector<std::vector<uint8_t>> act(T, std::vector<uint8_t>(cpu::kNativeActBytes));
+            std::vector<std::vector<float>> h_f(T, std::vector<float>(FF, 0.f));
+            const void* ap[T];
+            const float* fp[T];
+            std::uniform_real_distribution<float> ud(0.f, 1.f);
+            std::vector<float> xv(H);
+            std::vector<float> support(FF);
+            for (float& u : support) u = ud(grng);
+            for (int t = 0; t < T; ++t) {
+                for (float& v : xv) v = nd(grng);
+                cpu::native_quant_act(f, xv.data(), act[t].data());
+                ap[t] = act[t].data();
+                for (int c = 0; c < FF; ++c)
+                    h_f[t][c] = (support[c] < 0.19f && ud(grng) < 18.f / 19.f) ? std::abs(nd(grng)) : 0.f;
+                fp[t] = h_f[t].data();
+            }
+            const int phys = std::max(1, (int) cpu::detect_cpu_topology(false).worker_cores.size());
+            std::printf("\n  gateless 768x4096 AVX2-base (cold %d experts, %.0f MB):\n", n_exp,
+                        (double) arena.size() / 1e6);
+            for (int nt : {1, 2, 3, 4}) {
+                // 1) W_up (4096 rows x 768 cols) on 1T and phys threads
+                for (int nthr : {1, phys}) {
+                    const int reps = nthr == 1 ? 2 : 6;
+                    const int cnt = nthr == 1 ? 8 : n_exp;
+                    std::vector<std::vector<float>> out((size_t) nthr * nt, std::vector<float>(FF));
+                    std::atomic<int> ready{0}, go{0};
+                    const int per = (FF + nthr - 1) / nthr;
+                    std::vector<std::thread> th;
+                    std::vector<double> secs(nthr);
+                    for (int tid = 0; tid < nthr; ++tid) th.emplace_back([&, tid] {
+                        const int r0 = tid * per, r1 = std::min(FF, r0 + per);
+                        float* op[T];
+                        for (int t = 0; t < nt; ++t) op[t] = out[(size_t) tid * nt + t].data();
+                        ready.fetch_add(1);
+                        while (!go.load()) {}
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int rep = 0; rep < reps; ++rep)
+                            for (int e = 0; e < cnt; ++e)
+                                cpu::mxfp4_256_down_rows_base(arena.data() + (size_t) e * f.bytes, f.up_row, H, ap, nt,
+                                                              op, r0, r1);
+                        secs[tid] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    });
+                    while (ready.load() < nthr) {}
+                    go.store(1);
+                    for (auto& x : th) x.join();
+                    double mx = 0;
+                    for (double s : secs) mx = std::max(mx, s);
+                    const double us = mx * 1e6 / ((double) cnt * reps);
+                    std::printf("    W_up 4096x768 nt=%d %2dT: %7.1f us/expert  %6.2f GB/s\n", nt, nthr, us,
+                                (double) f.down_off / us / 1e3);
+                }
+                // 2) sparse_down_plan cost
+                cpu::Mxfp4SparsePlan plan;
+                constexpr int preps = 2000;
+                const auto pt0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < preps; ++i) cpu::mxfp4_256_sparse_down_plan(fp, nt, FF, plan);
+                const double pus = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - pt0).count() / preps;
+                std::printf("    sparse_down_plan nt=%d 1T: %6.3f us/expert (active_groups=%d)\n", nt, pus, plan.n_active[0]);
+            }
+            // 3) Full ExpertPool (8 experts/batch, 8 batches = 64 cold experts)
+            cpu::ExpertPool pool(std::max(1, phys - 1));
+            std::vector<float> out_buf((size_t) 8 * T * H);
+            for (int nt : {1, 2, 3, 4}) {
+                // Make sure ReLU2 sparsity is realistic (~80% zeros) by biasing x
+                std::vector<cpu::ExpertJobMulti> jobs(8);
+                for (int b = 0; b < 8; ++b) {
+                    jobs[b].nt = nt;
+                    for (int t = 0; t < nt; ++t) {
+                        jobs[b].nact[t] = ap[t];
+                        jobs[b].out[t] = out_buf.data() + ((size_t) b * T + t) * H;
+                    }
+                }
+                constexpr int reps = 4;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int rep = 0; rep < reps; ++rep) {
+                    for (int e0 = 0; e0 < n_exp; e0 += 8) {
+                        for (int b = 0; b < 8; ++b) jobs[b].blob = arena.data() + (size_t) (e0 + b) * f.bytes;
+                        pool.run_split_multi_native(f, jobs.data(), 8);
+                    }
+                }
+                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+                                  ((double) n_exp * reps);
+                std::printf("    ExpertPool 768x4096 (8 exp/batch) nt=%d %2dT: %7.1f us/expert  %6.2f GB/s (total)\n", nt,
+                            phys, us, (double) f.bytes / us / 1e3);
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -928,6 +1157,7 @@ int main(int argc, char** argv) {
     bad += check_sparse_down(192, 96);     // odd chunk count (3) and odd group count (3)
     bad += check_sparse_down(1024, 2048);
     bad += check_sparse_down(768, 4096);   // a gateless MXFP4 expert of 768 x 4096
+    bad += check_gateless_pool_768x4096();
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;

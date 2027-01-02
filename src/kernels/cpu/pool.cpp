@@ -732,6 +732,44 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         }
         for (int e = 0; e < nb; ++e) sparse_plan_[(size_t) e]->nt = 0;
     }
+    if (!cpu_avx512_novbmi_ok() && cpu_avx2_ok()) {
+        if ((int) mxfp4_job_batch_.size() < nb) mxfp4_job_batch_.resize((size_t) nb, -1);
+        int uniq_job[kMaxSplitMulti];
+        int n_uniq = 0;
+        for (int e = 0; e < nb; ++e) {
+            mxfp4_job_batch_[(size_t) e] = -1;
+            const ExpertJobMulti& j = jobs[e];
+            const NativeFmt& jf = j.fmt ? *j.fmt : f;
+            const bool is_gateless_mx =
+                jf.relu2_cap > 0.f && jf.up_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) jf.n_ff, (int) jf.n_embd);
+            const bool is_gu_mx = jf.relu2_cap <= 0.f && jf.gu_type == GGML_TYPE_MXFP4 &&
+                                  jf.up_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) jf.n_embd, (int) jf.n_ff);
+            if ((!is_gateless_mx && !is_gu_mx) || j.nt <= 0 || j.nt > Mxfp4TokBatch::kMaxT) continue;
+            bool ok = true;
+            for (int t = 0; t < j.nt; ++t) ok = ok && j.nact[t] != nullptr;
+            if (!ok) continue;
+            int slot = -1;
+            for (int u = 0; u < n_uniq; ++u) {
+                const ExpertJobMulti& prev = jobs[uniq_job[u]];
+                const NativeFmt& pf = prev.fmt ? *prev.fmt : f;
+                if (prev.nt != j.nt || pf.n_embd != jf.n_embd) continue;
+                bool same = true;
+                for (int t = 0; t < j.nt && same; ++t) same = prev.nact[t] == j.nact[t];
+                if (same) {
+                    slot = u;
+                    break;
+                }
+            }
+            if (slot < 0) {
+                slot = n_uniq++;
+                uniq_job[slot] = e;
+                if ((int) mxfp4_tok_batch_.size() <= slot)
+                    mxfp4_tok_batch_.emplace_back(std::make_unique<Mxfp4TokBatch>());
+                mxfp4_256_prep_batch(j.nact, j.nt, (int) jf.n_embd, *mxfp4_tok_batch_[(size_t) slot]);
+            }
+            mxfp4_job_batch_[(size_t) e] = slot;
+        }
+    }
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);

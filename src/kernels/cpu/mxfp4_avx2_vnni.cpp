@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #define BASALT_MXFP4_VNNI 1
 #define BASALT_MXFP4_EXPORT(name) name##_vnni
