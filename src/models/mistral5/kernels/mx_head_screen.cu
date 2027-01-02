@@ -6,6 +6,7 @@
 #include "basalt/models/mistral5/head_screen.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 #include "kernels/cuda/mx_mma.cuh"
 
 #include <cuda_fp16.h>
@@ -14,8 +15,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 #include <type_traits>
 
 namespace basalt::models::mistral5 {
@@ -45,7 +44,7 @@ struct RowUnits {
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 head_screen ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 head_screen %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float4 fwht128warp(float4 v, int lane) {
@@ -567,7 +566,7 @@ size_t mx_head_screen_scratch_bytes(int K) noexcept {
 size_t mx_head_screen_hits_bytes(int64_t V) noexcept { return (size_t) V * kRows * sizeof(uint32_t); }
 
 void mx_head_screen_pack(const void* mxfp8_head, int K, int64_t V, void* screen_buf, MxHeadScreen& out, void* stream) {
-    if (!mx_head_screen_supported(K, V)) throw std::invalid_argument("mx_head_screen_pack: unsupported shape");
+    if (!mx_head_screen_supported(K, V)) basalt::throw_invalid("mx_head_screen_pack: unsupported shape");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     out.codes = static_cast<uint8_t*>(screen_buf);
     out.scales = reinterpret_cast<float*>(out.codes + (size_t) V * (size_t) (K / 8));
