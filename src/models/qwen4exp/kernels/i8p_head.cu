@@ -184,6 +184,17 @@ __device__ __forceinline__ void row_sums(const i8p::Block (&b)[2], const int4 (&
     }
 }
 
+__device__ __forceinline__ int dot_low(uint2 b, int4 a, int4 e, int s) {
+    s = __dp4a((int) (b.x & 0x03030303u), a.x, s);
+    s = __dp4a((int) ((b.x >> 2) & 0x03030303u), a.y, s);
+    s = __dp4a((int) ((b.x >> 4) & 0x03030303u), a.z, s);
+    s = __dp4a((int) ((b.x >> 6) & 0x03030303u), a.w, s);
+    s = __dp4a((int) (b.y & 0x03030303u), e.x, s);
+    s = __dp4a((int) ((b.y >> 2) & 0x03030303u), e.y, s);
+    s = __dp4a((int) ((b.y >> 4) & 0x03030303u), e.z, s);
+    return __dp4a((int) ((b.y >> 6) & 0x03030303u), e.w, s);
+}
+
 // The screen leaves each upper integer sum in the destination. Only the low
 // plane is still unknown for surviving rows.
 template <int NC>
@@ -205,6 +216,24 @@ __device__ __forceinline__ void low_sums(const uint8_t* w, int r, const int4 (&s
     }
 }
 
+// Low-register variant for Wide survivor refinement: unpacks low 2-bit codes on the fly
+// and retains only the calling lane's column sum (keeps Wide NC=8 well under 64 regs, 0 B stack).
+template <int NC>
+__device__ __forceinline__ int low_sum_lane(const uint8_t* w, int r, const int4 (&sx)[kCols][2][i8p::kBlocks],
+                                            int lane) {
+    const uint2 b0 = __ldg(reinterpret_cast<const uint2*>(w + i8p::low_at(r, lane)));
+    const uint2 b1 = __ldg(reinterpret_cast<const uint2*>(w + i8p::low_at(r, lane + 32)));
+    int my_s = 0;
+#pragma unroll 1
+    for (int j = 0; j < NC; ++j) {
+        int v = dot_low(b0, sx[j][0][lane], sx[j][1][lane], 0);
+        v = dot_low(b1, sx[j][0][lane + 32], sx[j][1][lane + 32], v);
+        const int red = __reduce_add_sync(0xffffffffu, v);
+        if (lane == j) my_s = red;
+    }
+    return my_s;
+}
+
 // A listed or unscreened pass streams full rows. After a screen, distribute runs of 32 consecutive rows
 // over the grid to balance the surviving work. Each block sees at most ceil(per_block / 32) runs.
 // Wide: chunked survivor refinement for ncols > 8 (col0 indexes VScratch; keep == 0 is handled by i8p_exact_wide_kernel).
@@ -215,16 +244,17 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
                                                   const VScratch* __restrict__ vs, int col0) {
     __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
     __shared__ float sa[kCols];
+    __shared__ float sthr[kCols];
     __shared__ uint32_t list[kListCap];
     __shared__ int cnt;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int keep = k != nullptr ? __ldg(k) : 0;   // set before the launch
-    i8p::Block cur[2], nxt[2];
     if (keep == 0) {
         if constexpr (Wide) {
             pdl_wait();
             return;
         }
+        i8p::Block cur[2], nxt[2];
         const int row0 = blockIdx.x * WPB + warp, stride = gridDim.x * WPB;
         // the weights are constant: the first row before the wait (a listed row's id may be the launch before's output)
         if (ids == nullptr && row0 < n_rows) load_row<true, true>(w, row0, lane, cur);
@@ -259,43 +289,51 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
     const int stride = gridDim.x * WARP;
     auto row_at = [&](int i) { return warp_start + (i / WARP) * stride + i % WARP; };
     load_x<NC>(x, sx);
-    if (tid < NC) sa[tid] = xs[tid];
+    if (tid < NC) {
+        sa[tid] = xs[tid];
+        sthr[tid] = __ldcg(&vs->thr[c0 + tid]);
+    }
     if (tid == 0) cnt = 0;
     __syncthreads();
-    {
-        float thr[NC];
+    for (int i = tid; i < per_block + WARP - 1; i += blockDim.x) {
+        const int row = row_at(i);
+        if (row >= n_rows) break;
+        uint32_t m = 0u;
+        const float swr = __ldg(sw + row);
 #pragma unroll
-        for (int j = 0; j < NC; ++j) thr[j] = __ldcg(&vs->thr[c0 + j]);
-        for (int i = tid; i < per_block + WARP - 1; i += blockDim.x) {
-            const int row = row_at(i);
-            if (row >= n_rows) break;
-            uint32_t m = 0u;
-            const float swr = __ldg(sw + row);
-#pragma unroll
-            for (int j = 0; j < NC; ++j) {
-                float* dst = y + (size_t) j * ld + row;
-                const float upper = i8_value(__float_as_int(*dst), sa[j], swr);
-                if (!(upper < thr[j])) m |= 1u << j;
-                else *dst = upper;
-            }
-            if (m != 0u) list[atomicAdd(&cnt, 1)] = (uint32_t) i | m << 16;
+        for (int j = 0; j < NC; ++j) {
+            float* dst = y + (size_t) j * ld + row;
+            const float upper = i8_value(__float_as_int(*dst), sa[j], swr);
+            if (!(upper < sthr[j])) m |= 1u << j;
+            else *dst = upper;
         }
+        if (m != 0u) list[atomicAdd(&cnt, 1)] = (uint32_t) i | m << 16;
     }
     __syncthreads();
     const int n = cnt;
     for (int i = warp; i < n; i += WPB) {
         const uint32_t e = list[i];
         const int r = row_at((int) (e & 0xffffu));
-        int s[NC];
-        low_sums<NC>(w, r, sx, lane, s);
-        const float swr = __ldg(sw + r);
-#pragma unroll
-        for (int j = 0; j < NC; ++j)
-            if (lane == j && ((e >> (16 + j)) & 1u)) {
-                float* dst = y + (size_t) j * ld + r;
-                const int exact = __float_as_int(*dst) - vs->high[c0 + j] + s[j];
-                *dst = i8_value(exact, sa[j], swr);
+        if constexpr (Wide) {
+            const int my_s = low_sum_lane<NC>(w, r, sx, lane);
+            const float swr = __ldg(sw + r);
+            if (lane < NC && ((e >> (16 + lane)) & 1u)) {
+                float* dst = y + (size_t) lane * ld + r;
+                const int exact = __float_as_int(*dst) - vs->high[c0 + lane] + my_s;
+                *dst = i8_value(exact, sa[lane], swr);
             }
+        } else {
+            int s[NC];
+            low_sums<NC>(w, r, sx, lane, s);
+            const float swr = __ldg(sw + r);
+#pragma unroll
+            for (int j = 0; j < NC; ++j)
+                if (lane == j && ((e >> (16 + j)) & 1u)) {
+                    float* dst = y + (size_t) j * ld + r;
+                    const int exact = __float_as_int(*dst) - vs->high[c0 + j] + s[j];
+                    *dst = i8_value(exact, sa[j], swr);
+                }
+        }
     }
 }
 
