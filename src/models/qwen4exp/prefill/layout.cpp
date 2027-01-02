@@ -654,6 +654,7 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
     return mixed;
 }
 
+int64_t Prefill::stream_all_min() { return g_stream_all_min; }
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
 void Prefill::set_adapted_experts(bool on) { g_adapted_experts = on; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
